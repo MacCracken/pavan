@@ -33,8 +33,9 @@ All criteria met:
   mass flux 99% of U∞·H, Cl 0.31–0.35, positive drag, symmetric in α)
 - [x] AeroBody finite-wing lift slope: Helmbold's equation replaces the 2D slope 2π
   (AR 7.5: CL_α 4.83/rad; lift and induced drag were 30% and 69% high)
-- [x] Propeller static thrust: thrust capped by momentum theory, (2ρA·P²)^⅓ at rest
-  (was 0 N), never above the actuator-disc bound; cruise unchanged
+- [x] Propeller static thrust and power lapse: thrust capped by momentum theory,
+  (2ρA·P²)^⅓ at rest (was 0 N); Gagg-Ferrar piston power lapse (was full power at any
+  altitude)
 
 ---
 
@@ -48,13 +49,11 @@ Ordered by impact. Items marked **behavior** change results and need a minor ver
   less diffusive advection: MacCormack/BFECC exist in pravash only for wall boundaries, so
   this wants an inflow/outflow boundary in pravash (or advection in pavan), then
   validation against published low-Re NACA 0012 data. **behavior**
-- [ ] **propulsion: power lapse** — the propeller gets full shaft power at any altitude.
-  Piston engines lose power roughly with density (Gagg-Ferrar P/P₀ = σ − (1 − σ)/7.55).
-  **behavior**
-- [ ] **propulsion: figure of merit** — static thrust is the ideal momentum-theory value,
-  an upper bound (fixed-pitch propellers reach ≈ 0.63 of it). A figure of merit needs a
-  new `PropulsionType::Propeller` field, which breaks construction: minor version.
-  **behavior**
+- [ ] **propulsion: figure of merit and charged engines** — static thrust is the ideal
+  momentum-theory value, an upper bound (fixed-pitch propellers reach ≈ 0.63 of it), and
+  every propeller engine lapses as naturally aspirated. A figure of merit or a critical
+  altitude needs a new `PropulsionType::Propeller` field, which breaks construction:
+  minor version. **behavior**
 - [ ] **stability: constructors** — `ControlSurface` and `LongitudinalStability` are
   `#[non_exhaustive]` with no constructor, so downstream crates can only build them via serde.
 - [ ] **stability: trim with CL₀ and CL_δe** — `trim` measures α from the zero-lift line and

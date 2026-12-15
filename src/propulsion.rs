@@ -1,7 +1,8 @@
 //! Propulsion models for thrust, fuel consumption, and efficiency.
 //!
 //! Thrust-specific fuel consumption (TSFC), propeller efficiency and
-//! momentum-theory thrust limits, and jet engine thrust lapse with altitude.
+//! momentum-theory thrust limits, and jet thrust and piston power lapse with
+//! altitude.
 
 use std::f64::consts::PI;
 
@@ -21,9 +22,10 @@ pub enum PropulsionType {
         /// Thrust-specific fuel consumption (kg/(N·s)).
         tsfc: f64,
     },
-    /// Propeller with efficiency model.
+    /// Propeller driven by a naturally aspirated piston engine.
     Propeller {
-        /// Shaft power (W).
+        /// Sea-level shaft power (W); [`compute_thrust`] lapses it with
+        /// density ([`piston_power_at_altitude`]).
         power: f64,
         /// Maximum propeller efficiency (typically 0.7-0.85).
         eta_max: f64,
@@ -78,6 +80,29 @@ pub fn jet_specific_range(velocity: f64, tsfc: f64, thrust: f64) -> f64 {
         return 0.0;
     }
     velocity / fuel_flow
+}
+
+// ── Piston engine ────────────────────────────────────────────────────────
+
+/// Gagg-Ferrar power ratio P/P₀ = σ − (1 − σ)/7.55, floored at zero.
+#[inline]
+fn gagg_ferrar_ratio(sigma: f64) -> f64 {
+    let ratio = sigma - (1.0 - sigma) / 7.55;
+    if ratio <= 0.0 { 0.0 } else { ratio }
+}
+
+/// Shaft power of a naturally aspirated piston engine at altitude, from the
+/// Gagg-Ferrar lapse P = P_sl·(σ − (1 − σ)/7.55), σ = ρ/ρ₀ (ISA).
+///
+/// 70.4% of sea-level power at 3048 m (10 000 ft), the usual "about 3% per
+/// 1000 ft"; zero from σ = 1/8.55 (16.9 km) up. Supercharged and
+/// turbocharged engines, which hold sea-level power to a critical altitude,
+/// are not modelled. NaN propagates.
+#[must_use]
+#[inline]
+pub fn piston_power_at_altitude(power_sl: f64, altitude: f64) -> f64 {
+    let sigma = atmosphere::standard_density(altitude) / atmosphere::SEA_LEVEL_DENSITY;
+    power_sl * gagg_ferrar_ratio(sigma)
 }
 
 // ── Propeller ────────────────────────────────────────────────────────────
@@ -201,15 +226,15 @@ pub fn froude_efficiency_at_density(
 /// - **Jet**: turbofan thrust lapse T = T_sl·σ^0.7 (σ = ρ/ρ₀), independent of
 ///   velocity; fuel flow = TSFC × T. `efficiency` is reported as 1.0 (not
 ///   modelled for jets).
-/// - **Propeller**: constant shaft power (no altitude lapse) at a fixed
-///   2500 RPM; η = η_max·(1 − e^(−5J)) and T = η·P/V, capped by the
+/// - **Propeller**: piston shaft power at a fixed 2500 RPM; η = η_max·(1 − e^(−5J)) and T = η·P/V, capped by the
 ///   momentum-theory thrust [`ideal_propeller_thrust`] at the ISA density.
+///   P is the sea-level shaft power lapsed with density (Gagg-Ferrar,
+///   [`piston_power_at_altitude`]): naturally aspirated, zero above 16.9 km.
 ///   The cap sets the thrust at rest, (2ρA·P²)^⅓, and at low speed, where
 ///   η·P/V would exceed what any propeller of that disc can give (it tends
-///   to η_max·5·P/(nD) as V → 0); it also binds in thin air. The static
-///   value is the ideal one, an upper bound (see [`ideal_propeller_thrust`]).
-///   A negative velocity is treated as rest. Fuel flow from a piston BSFC of
-///   8.5e-8 kg/(W·s) × P.
+///   to η_max·5·P/(nD) as V → 0). The static value is the ideal one, an
+///   upper bound (see [`ideal_propeller_thrust`]). A negative velocity is
+///   treated as rest. Fuel flow from a piston BSFC of 8.5e-8 kg/(W·s) × P.
 ///
 /// # Errors
 ///
@@ -272,6 +297,16 @@ pub fn compute_thrust(
                     "propeller airspeed must be finite, got {velocity}"
                 )));
             }
+            let rho = atmosphere::standard_density(altitude);
+            let power = power * gagg_ferrar_ratio(rho / atmosphere::SEA_LEVEL_DENSITY);
+            if power <= 0.0 {
+                // Above the naturally aspirated engine's ceiling
+                return Ok(ThrustResult {
+                    thrust: 0.0,
+                    fuel_flow: 0.0,
+                    efficiency: 0.0,
+                });
+            }
             let v = velocity.max(0.0);
             // Assume constant RPM, compute J and η
             // Typical cruise RPM for small prop: ~2500 RPM = 41.7 rps
@@ -280,7 +315,6 @@ pub fn compute_thrust(
             let eta = propeller_efficiency(j, eta_max, 5.0);
             let cruise = propeller_thrust(power, eta, v);
             let disc_area = 0.25 * PI * diameter * diameter;
-            let rho = atmosphere::standard_density(altitude);
             // Momentum theory bounds η by the Froude efficiency, which is at
             // least 1/(1 + P/(2ρA·V³)) (vᵢ ≤ P/(2ρA·V²)); below that the
             // exact cap cannot bind and the cube root is skipped.
@@ -642,26 +676,28 @@ mod tests {
         let cruise = compute_thrust(&prop_150kw(), 50.0, 0.0).expect("compute");
         let j = advance_ratio(50.0, 41.7, 2.0);
         let eta = propeller_efficiency(j, 0.85, 5.0);
-        assert_eq!(cruise.thrust, propeller_thrust(P150, eta, 50.0));
+        let p0 = piston_power_at_altitude(P150, 0.0);
+        assert_eq!(cruise.thrust, propeller_thrust(p0, eta, 50.0));
         assert_eq!(cruise.efficiency, eta);
-        assert!((cruise.thrust - 2_422.738_157).abs() < 1e-5);
+        assert!((cruise.thrust - 2_422.738_157).abs() < 1e-3);
     }
 
     #[test]
     fn propeller_thrust_falls_with_speed_and_respects_momentum_theory() {
-        for alt in [0.0, 3_000.0, 10_000.0] {
+        for alt in [0.0, 3_000.0, 10_000.0, 16_000.0] {
             let rho = atmosphere::standard_density(alt);
+            let p = piston_power_at_altitude(P150, alt);
             let mut prev = f64::INFINITY;
             for i in 0..=100 {
                 let v = f64::from(i);
                 let r = compute_thrust(&prop_150kw(), v, alt).expect("compute");
                 assert!(r.thrust < prev, "alt {alt}, V {v}: {} ≥ {prev}", r.thrust);
-                let bound = ideal_propeller_thrust(P150, v, PI, rho);
+                let bound = ideal_propeller_thrust(p, v, PI, rho);
                 assert!(r.thrust <= bound, "alt {alt}, V {v}");
                 // The fast path agrees with the exact min(η·P/V, ideal)
                 let eta = propeller_efficiency(advance_ratio(v, 41.7, 2.0), 0.85, 5.0);
                 let exact = if v > 0.0 {
-                    propeller_thrust(P150, eta, v).min(bound)
+                    propeller_thrust(p, eta, v).min(bound)
                 } else {
                     bound
                 };
@@ -673,13 +709,54 @@ mod tests {
     }
 
     #[test]
-    fn propeller_cap_binds_in_thin_air() {
-        // At 10 km η·P/V = 2422.7 N at 50 m/s would need η above the Froude limit
-        let r = compute_thrust(&prop_150kw(), 50.0, 10_000.0).expect("compute");
-        let rho = atmosphere::standard_density(10_000.0);
-        let ideal = ideal_propeller_thrust(P150, 50.0, PI, rho);
-        assert_eq!(r.thrust, ideal);
-        assert!((ideal - 2_340.64).abs() < 0.05, "got {ideal}");
+    fn piston_power_gagg_ferrar_known_values() {
+        // σ − (1 − σ)/7.55: 70.4% at 10 000 ft, 84.3% at 5 000 ft
+        for (alt, ratio) in [
+            (3_048.0, 0.703_841),
+            (1_524.0, 0.843_349),
+            (10_000.0, 0.249_076),
+        ] {
+            let p = piston_power_at_altitude(1.0, alt);
+            assert!((p - ratio).abs() < 1e-6, "{alt} m: got {p}");
+        }
+        assert!((piston_power_at_altitude(1.0, 0.0) - 1.0).abs() < 1e-7);
+        // More than rated below sea level; nothing left above σ = 1/8.55 (16.9 km)
+        assert!(piston_power_at_altitude(1.0, -500.0) > 1.0);
+        assert!(piston_power_at_altitude(1.0, 16_800.0) > 0.0);
+        assert_eq!(piston_power_at_altitude(1.0, 17_000.0), 0.0);
+        assert!(piston_power_at_altitude(1.0, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn propeller_power_lapses_with_altitude() {
+        // 3000 m: P = 0.707987·150 kW → cruise 1715.27 N (was 2422.74), rest 4008.77 N
+        let p = piston_power_at_altitude(P150, 3_000.0);
+        assert!((p / P150 - 0.707_987).abs() < 1e-6, "got {p}");
+        let cruise = compute_thrust(&prop_150kw(), 50.0, 3_000.0).expect("compute");
+        assert!(
+            (cruise.thrust - 1_715.266).abs() < 1e-2,
+            "got {}",
+            cruise.thrust
+        );
+        assert_eq!(cruise.fuel_flow, 8.5e-8 * p);
+        let rest = compute_thrust(&prop_150kw(), 0.0, 3_000.0).expect("compute");
+        assert!(
+            (rest.thrust - 4_008.774).abs() < 1e-2,
+            "got {}",
+            rest.thrust
+        );
+        // 10 km: a quarter of the power, and the cap still does not bind at 50 m/s
+        let high = compute_thrust(&prop_150kw(), 50.0, 10_000.0).expect("compute");
+        assert!((high.thrust - 603.445).abs() < 1e-2, "got {}", high.thrust);
+        assert_eq!(high.efficiency, cruise.efficiency);
+    }
+
+    #[test]
+    fn propeller_gives_nothing_above_the_engine_ceiling() {
+        for alt in [17_000.0, 30_000.0, f64::INFINITY] {
+            let r = compute_thrust(&prop_150kw(), 50.0, alt).expect("compute");
+            assert_eq!((r.thrust, r.fuel_flow, r.efficiency), (0.0, 0.0, 0.0));
+        }
     }
 
     #[test]

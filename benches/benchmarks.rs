@@ -357,6 +357,7 @@ criterion_group!(
     bench_compute_thrust,
     bench_compute_thrust_propeller,
     bench_ideal_propeller_thrust,
+    bench_piston_power_at_altitude,
 );
 
 // --- Compressible benchmarks ---
@@ -541,6 +542,14 @@ fn bench_compute_thrust_propeller(c: &mut Criterion) {
     c.bench_function("propulsion/compute_thrust_propeller", |b| {
         b.iter(|| {
             pavan::propulsion::compute_thrust(black_box(&prop), black_box(50.0), black_box(2000.0))
+        });
+    });
+}
+
+fn bench_piston_power_at_altitude(c: &mut Criterion) {
+    c.bench_function("propulsion/piston_power_at_altitude", |b| {
+        b.iter(|| {
+            pavan::propulsion::piston_power_at_altitude(black_box(150_000.0), black_box(3000.0))
         });
     });
 }

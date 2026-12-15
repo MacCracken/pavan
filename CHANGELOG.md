@@ -56,20 +56,26 @@ No public item was removed and no signature changed.
   Helmbold's equation was chosen over Prandtl's lifting line
   a₀ / (1 + a₀/(π·e·AR)) because it holds at low aspect ratio (lifting line
   is 25% high at AR 2) and does not borrow the drag polar's Oswald factor.
-- **propulsion**: the propeller in `compute_thrust` has static thrust. It
-  returned 0 N at rest, and just above rest η·P/V tended to η_max·5·P/(nD):
-  7 644 N for 150 kW on a 2 m disc, more than momentum theory allows
-  (5 574 N). Thrust is now the smaller of η·P/V and the ideal actuator-disc
-  thrust at the ISA density (`ideal_propeller_thrust`). For that propeller
-  at sea level: 0 → 5 574 N at rest, 5 749 → 4 888 N at 10 m/s,
-  4 453 → 4 228 N at 20 m/s, and unchanged from 26.6 m/s up (2 423 N at
-  50 m/s). The cap also binds in thin air, where η·P/V would beat the Froude
-  limit: at 50 m/s from about 8 km (2 423 → 2 341 N at 10 km).
-  `ThrustResult::efficiency` is T·V/P: η where the cap does not bind, the
-  Froude efficiency where it does, 0 at rest. A negative airspeed counts as
-  rest. The static value is the ideal one, an upper bound: real propellers
-  reach FM^⅔ of it (about 0.63 for a fixed-pitch propeller, FM ≈ 0.5).
-  Shaft power still does not lapse with altitude.
+- **propulsion**: the propeller in `compute_thrust` has static thrust and
+  loses power with altitude.
+  - Static thrust: it returned 0 N at rest, and just above rest η·P/V tended
+    to η_max·5·P/(nD): 7 644 N for 150 kW on a 2 m disc, more than momentum
+    theory allows (5 574 N). Thrust is now the smaller of η·P/V and the ideal
+    actuator-disc thrust at the ISA density (`ideal_propeller_thrust`). For
+    that propeller at sea level: 0 → 5 574 N at rest, 5 749 → 4 888 N at
+    10 m/s, 4 453 → 4 228 N at 20 m/s, and unchanged from 26.6 m/s up. The
+    static value is the ideal one, an upper bound: real propellers reach
+    FM^⅔ of it (about 0.63 for a fixed-pitch propeller, FM ≈ 0.5). A negative
+    airspeed counts as rest.
+  - Power lapse: `power` is now the sea-level shaft power of a naturally
+    aspirated piston engine, lapsed with density by Gagg-Ferrar,
+    P/P₀ = σ − (1 − σ)/7.55 (`piston_power_at_altitude`); it used to be full
+    power at any altitude. That is 70.4% at 3048 m (10 000 ft), 24.9% at
+    10 km and nothing above 16.9 km. Thrust and fuel flow follow: at 50 m/s,
+    2 423 N at every altitude → 1 715 N at 3 km and 603 N at 10 km; at rest,
+    4 009 N at 3 km. Supercharged and turbocharged engines are not modelled.
+  - `ThrustResult::efficiency` is T·V/P: η where the cap does not bind, the
+    Froude efficiency where it does, 0 at rest and above the engine's ceiling.
 - **cfd**: real throughflow, an airfoil the flow cannot pass through, and
   coefficients that mean something. Under 1.1.0 every domain edge was a
   pravash free-slip wall, so the freestream the inlet column was set to never
@@ -118,21 +124,25 @@ No public item was removed and no signature changed.
   density)`: actuator-disc thrust from momentum theory, in closed form
   (Cardano, written so no term cancels). (2ρA·P²)^⅓ at rest, P/V when fast;
   its T·V/P equals `froude_efficiency_at_density` to 1e-12.
-- 64 net new tests (309 → 373 unit, all features) with reference values:
+- **propulsion** — `piston_power_at_altitude(power_sl, altitude)`: the
+  Gagg-Ferrar piston-engine power lapse, alongside `jet_thrust_at_altitude`.
+- 66 net new tests (309 → 375 unit, all features) with reference values:
   US76 layer table, NACA 1135 shock and Fanno values, inviscid NACA 0012/2412
   panel results, VLM convergence and scale invariance, CG-independent neutral
   point, CFD mass flux / lift fraction / symmetry / positive drag, finite-wing
   lift slope (Helmbold values, both limits, agreement with pavan's VLM within
   4%), propeller static thrust (momentum theory, the hover-power inverse,
-  Froude consistency, continuity at rest, thrust falling with speed). Several
+  Froude consistency, continuity at rest, thrust falling with speed),
+  Gagg-Ferrar power lapse (70.4% at 10 000 ft, zero above 16.9 km). Several
   loose range checks were tightened to reference values. Plus a crate-level
   doctest.
-- 8 benchmarks: `atmosphere/standard_density_15km`, `…_35km`,
+- 9 benchmarks: `atmosphere/standard_density_15km`, `…_35km`,
   `atmosphere/pressure_altitude_stratosphere`,
   `compressible/oblique_shock_angle_strong`,
   `compressible/max_deflection_angle_m2`,
   `coefficients/finite_wing_lift_slope`,
-  `propulsion/compute_thrust_propeller`, `propulsion/ideal_propeller_thrust`.
+  `propulsion/compute_thrust_propeller`, `propulsion/ideal_propeller_thrust`,
+  `propulsion/piston_power_at_altitude`.
 
 ### Changed
 - **toolchain**: MSRV 1.89 → 1.100 (edition 2024, latest stable); CI MSRV job
@@ -219,10 +229,11 @@ baseline) and moved −50% on unchanged code, so they are not used as evidence.
 - vehicle/light_aircraft_forces: 22 / 22 / 22 → 22 / 22 / 20 ns (parity; the
   lift slope adds one square root); coefficients/finite_wing_lift_slope 5 ns
 - propulsion/compute_thrust_propeller (bench added to both trees for the
-  A/B): 12 / 12 / 11 → 41 / 39 / 41 ns (+29 ns) — the propeller now reads the
-  ISA density for its momentum cap. A cheap Froude bound skips the cap's cube
-  root in cruise; ideal_propeller_thrust itself is 25 ns with one cube root
-  (Cardano's second root is (V/3)²/∛t₁; two roots took 40 ns).
+  A/B): 11 / 11 / 11 → 38 / 38 / 38 ns (+27 ns) — the propeller now reads the
+  ISA density for its power lapse and momentum cap. A cheap Froude bound
+  skips the cap's cube root in cruise; ideal_propeller_thrust itself is
+  25 ns with one cube root (Cardano's second root is (V/3)²/∛t₁; two roots
+  took 40 ns); piston_power_at_altitude 17 ns.
   compute_thrust_jet: 39 / 41 / 39 → 39 / 37 / 38 ns (parity)
 - cfd/step_100x50 (feature `cfd`): 15.56 / 15.46 / 15.75 / 15.63 →
   5.88 / 7.03 / 5.92 / 5.89 ms (−60%) — pravash's periodic path (no
