@@ -137,10 +137,11 @@ mod tests {
 
     #[test]
     fn air_viscosity_at_sea_level() {
+        // ICAO standard atmosphere: μ₀ = 1.7894e-5 Pa·s at 288.15 K
         let mu = air_dynamic_viscosity(288.15);
         assert!(
-            (mu - 1.79e-5).abs() < 0.1e-5,
-            "viscosity at sea level should be ~1.79e-5, got {mu}"
+            (mu - 1.7894e-5).abs() < 2e-9,
+            "viscosity at sea level should be 1.7894e-5, got {mu}"
         );
     }
 

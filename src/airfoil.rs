@@ -24,13 +24,16 @@ pub struct NacaProfile {
 
 impl NacaProfile {
     /// Create from NACA 4 digits (e.g., 2412 → camber=0.02, pos=0.4, thickness=0.12).
+    ///
+    /// Each argument is meant to be a single digit (0–9); larger values are
+    /// accepted and scaled the same way, without overflow.
     #[must_use]
     #[inline]
     pub fn from_digits(d1: u8, d2: u8, d3: u8, d4: u8) -> Self {
         Self {
-            max_camber: d1 as f64 / 100.0,
-            camber_position: d2 as f64 / 10.0,
-            max_thickness: (d3 * 10 + d4) as f64 / 100.0,
+            max_camber: f64::from(d1) / 100.0,
+            camber_position: f64::from(d2) / 10.0,
+            max_thickness: (f64::from(d3) * 10.0 + f64::from(d4)) / 100.0,
         }
     }
 
@@ -61,15 +64,41 @@ impl NacaProfile {
 
     /// Generate upper and lower surface coordinates.
     ///
-    /// Returns (upper_points, lower_points), each as Vec<(x, y)> normalized to chord = 1.
+    /// Returns (upper_points, lower_points), each as Vec<(x, y)> normalized to
+    /// chord = 1, ordered from the leading edge (x = 0) to the trailing edge
+    /// (x = 1). Stations use full-cosine spacing, x = ½(1 − cos(πi/(n−1))),
+    /// which clusters points at the leading and trailing edges where the
+    /// curvature is — this is what the panel method needs to converge.
+    ///
+    /// Returns empty vectors if `num_points` points cannot be allocated.
     #[must_use]
     pub fn surface_coordinates(&self, num_points: usize) -> (SurfacePoints, SurfacePoints) {
-        let mut upper = Vec::with_capacity(num_points);
-        let mut lower = Vec::with_capacity(num_points);
+        let mut upper = Vec::new();
+        let mut lower = Vec::new();
+        if upper.try_reserve_exact(num_points).is_err()
+            || lower.try_reserve_exact(num_points).is_err()
+        {
+            tracing::warn!("cannot allocate {num_points} airfoil surface points");
+            return (Vec::new(), Vec::new());
+        }
         let t = self.max_thickness;
+        let last = num_points.saturating_sub(1).max(1) as f64;
+        let symmetric = self.is_symmetric();
+
+        // (cos φ, sin φ) for φ = πi/(n−1), advanced by a rotation each step
+        // instead of one `cos` per point (error grows ~i·ε, ≈1e-13 at 1000).
+        let (sin_d, cos_d) = (std::f64::consts::PI / last).sin_cos();
+        let (mut cos_phi, mut sin_phi) = (1.0_f64, 0.0_f64);
 
         for i in 0..num_points {
-            let x = i as f64 / (num_points - 1).max(1) as f64;
+            let x = if i + 1 == num_points && num_points > 1 {
+                1.0
+            } else {
+                (0.5 * (1.0 - cos_phi)).clamp(0.0, 1.0)
+            };
+            let next_cos = cos_phi * cos_d - sin_phi * sin_d;
+            sin_phi = sin_phi * cos_d + cos_phi * sin_d;
+            cos_phi = next_cos;
 
             // Thickness distribution (NACA formula)
             let yt = 5.0
@@ -77,14 +106,16 @@ impl NacaProfile {
                 * (NACA_A0 * x.sqrt() - NACA_A1 * x - NACA_A2 * x * x + NACA_A3 * x * x * x
                     - NACA_A4 * x * x * x * x);
 
-            if self.is_symmetric() {
+            if symmetric {
                 upper.push((x, yt));
                 lower.push((x, -yt));
             } else {
-                let (yc, dyc_dx) = self.camber_at(x);
-                let theta = dyc_dx.atan();
-                upper.push((x - yt * theta.sin(), yc + yt * theta.cos()));
-                lower.push((x + yt * theta.sin(), yc - yt * theta.cos()));
+                // θ = atan(dyc/dx): sin θ = s/√(1+s²), cos θ = 1/√(1+s²)
+                let (yc, slope) = self.camber_at(x);
+                let cos_t = 1.0 / (1.0 + slope * slope).sqrt();
+                let sin_t = slope * cos_t;
+                upper.push((x - yt * sin_t, yc + yt * cos_t));
+                lower.push((x + yt * sin_t, yc - yt * cos_t));
             }
         }
 
@@ -100,7 +131,9 @@ impl NacaProfile {
             return (0.0, 0.0);
         }
 
-        if x < p {
+        // The forward branch also covers p ≥ 1 (all of the chord ahead of the
+        // max-camber point), where the aft branch would divide by (1 - p)² = 0.
+        if x < p || p >= 1.0 {
             let yc = m / (p * p) * (2.0 * p * x - x * x);
             let dyc = 2.0 * m / (p * p) * (p - x);
             (yc, dyc)
@@ -173,15 +206,51 @@ mod tests {
     }
 
     #[test]
-    fn thickness_at_30_percent() {
+    fn max_thickness_is_twelve_percent() {
+        // NACA 0012: 2·y_t peaks at 0.1200 near x = 0.30
         let profile = NacaProfile::naca0012();
-        let (upper, lower) = profile.surface_coordinates(100);
-        let idx = 30; // 30% chord
-        let thickness = upper[idx].1 - lower[idx].1;
+        let (upper, lower) = profile.surface_coordinates(201);
+        let (x_max, t_max) = upper
+            .iter()
+            .zip(lower.iter())
+            .map(|(u, l)| (u.0, u.1 - l.1))
+            .fold((0.0, 0.0), |acc, v| if v.1 > acc.1 { v } else { acc });
+        assert!((t_max - 0.12).abs() < 2e-4, "max thickness {t_max}");
+        assert!((x_max - 0.30).abs() < 0.02, "at x = {x_max}");
+    }
+
+    #[test]
+    fn cosine_spacing_clusters_at_edges() {
+        let (upper, _) = NacaProfile::naca0012().surface_coordinates(51);
+        assert_eq!(upper[0].0, 0.0);
+        assert!((upper[50].0 - 1.0).abs() < 1e-15);
+        assert!((upper[25].0 - 0.5).abs() < 1e-12);
+        // First interval near the LE is much finer than one at mid-chord
+        assert!(upper[1].0 - upper[0].0 < 0.1 * (upper[26].0 - upper[25].0));
+    }
+
+    #[test]
+    fn from_digits_large_values_do_not_overflow() {
+        let p = NacaProfile::from_digits(0, 0, 30, 0);
+        assert!((p.max_thickness - 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn camber_position_at_trailing_edge_is_finite() {
+        let p = NacaProfile::from_digits(2, 10, 1, 2);
+        let (upper, lower) = p.surface_coordinates(20);
         assert!(
-            thickness > 0.0 && thickness < 0.15,
-            "thickness at 30% should be reasonable, got {thickness}"
+            upper
+                .iter()
+                .chain(lower.iter())
+                .all(|(x, y)| x.is_finite() && y.is_finite())
         );
+    }
+
+    #[test]
+    fn unallocatable_point_count_returns_empty() {
+        let (upper, lower) = NacaProfile::naca0012().surface_coordinates(usize::MAX);
+        assert!(upper.is_empty() && lower.is_empty());
     }
 
     // --- Edge cases ---

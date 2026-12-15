@@ -36,10 +36,12 @@ pub fn lift_to_drag_ratio(cl: f64, cd: f64) -> f64 {
 /// Maximum lift-to-drag ratio for a given configuration.
 ///
 /// (L/D)_max = ½ × √(π × e × AR / Cd0)
+///
+/// Returns 0.0 when Cd0, AR or e is not positive (instead of ∞ or NaN).
 #[must_use]
 #[inline]
 pub fn max_lift_to_drag_ratio(cd0: f64, aspect_ratio: f64, oswald_efficiency: f64) -> f64 {
-    if cd0 <= 0.0 {
+    if cd0 <= 0.0 || aspect_ratio <= 0.0 || oswald_efficiency <= 0.0 {
         return 0.0;
     }
     0.5 * (PI * oswald_efficiency * aspect_ratio / cd0).sqrt()
@@ -48,9 +50,14 @@ pub fn max_lift_to_drag_ratio(cd0: f64, aspect_ratio: f64, oswald_efficiency: f6
 /// Cl at maximum L/D.
 ///
 /// Cl_opt = √(π × e × AR × Cd0)
+///
+/// Returns 0.0 when Cd0, AR or e is not positive (instead of NaN).
 #[must_use]
 #[inline]
 pub fn cl_at_max_ld(cd0: f64, aspect_ratio: f64, oswald_efficiency: f64) -> f64 {
+    if cd0 <= 0.0 || aspect_ratio <= 0.0 || oswald_efficiency <= 0.0 {
+        return 0.0;
+    }
     (PI * oswald_efficiency * aspect_ratio * cd0).sqrt()
 }
 
@@ -190,6 +197,21 @@ mod tests {
             (ld - ld_max).abs() < 0.01,
             "L/D at Cl_opt should equal max L/D: {ld} vs {ld_max}"
         );
+    }
+
+    #[test]
+    fn max_ld_and_cl_opt_guard_non_positive_inputs() {
+        for (cd0, ar, e) in [(0.02, -8.0, 0.8), (0.02, 8.0, -0.8), (-0.02, 8.0, 0.8)] {
+            assert_eq!(max_lift_to_drag_ratio(cd0, ar, e), 0.0);
+            assert_eq!(cl_at_max_ld(cd0, ar, e), 0.0);
+        }
+    }
+
+    #[test]
+    fn max_ld_ratio_known_value() {
+        // ½·√(π·0.85·20/0.01) = 36.54
+        let ld = max_lift_to_drag_ratio(0.01, 20.0, 0.85);
+        assert!((ld - 36.54).abs() < 0.01, "got {ld}");
     }
 
     #[test]

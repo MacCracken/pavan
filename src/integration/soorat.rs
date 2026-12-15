@@ -36,8 +36,19 @@ impl PanelMeshVisualization {
             points.push([last.end.0, last.end.1]);
         }
 
-        let cp_min = solution.cp.iter().cloned().fold(f64::MAX, f64::min);
-        let cp_max = solution.cp.iter().cloned().fold(f64::MIN, f64::max);
+        // An empty Cp list reports a (0, 0) range rather than (f64::MAX, f64::MIN).
+        let (cp_min, cp_max) = if solution.cp.is_empty() {
+            (0.0, 0.0)
+        } else {
+            (
+                solution.cp.iter().copied().fold(f64::INFINITY, f64::min),
+                solution
+                    .cp
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max),
+            )
+        };
 
         Self {
             points,
@@ -75,11 +86,12 @@ impl AirfoilProfile {
         let upper: Vec<[f64; 2]> = upper_pts.iter().map(|&(x, y)| [x, y]).collect();
         let lower: Vec<[f64; 2]> = lower_pts.iter().map(|&(x, y)| [x, y]).collect();
 
-        // Camber line is the average of upper and lower at each x
+        // The upper and lower points of a station are offset ±y_t·(−sin θ, cos θ)
+        // from the camber point, so their midpoint is exactly (x, y_c).
         let camber: Vec<[f64; 2]> = upper
             .iter()
             .zip(lower.iter())
-            .map(|(u, l)| [u[0], (u[1] + l[1]) * 0.5])
+            .map(|(u, l)| [(u[0] + l[0]) * 0.5, (u[1] + l[1]) * 0.5])
             .collect();
 
         let d1 = (profile.max_camber * 100.0).round() as u32;
@@ -120,6 +132,9 @@ pub struct FlowField2D {
 
 impl FlowField2D {
     /// Create a uniform freestream flow field.
+    ///
+    /// If `nx × ny` overflows or cannot be allocated, the field is empty with
+    /// dimensions `[0, 0]`.
     #[must_use]
     pub fn uniform(
         nx: usize,
@@ -129,12 +144,27 @@ impl FlowField2D {
         freestream_u: f64,
         freestream_v: f64,
     ) -> Self {
-        let count = nx * ny;
         let speed = (freestream_u * freestream_u + freestream_v * freestream_v).sqrt();
+        let mut velocities = Vec::new();
+        let mut scalar = Vec::new();
+        let dimensions = match nx.checked_mul(ny) {
+            Some(count)
+                if velocities.try_reserve_exact(count).is_ok()
+                    && scalar.try_reserve_exact(count).is_ok() =>
+            {
+                velocities.resize(count, [freestream_u, freestream_v]);
+                scalar.resize(count, speed);
+                [nx, ny]
+            }
+            _ => {
+                tracing::warn!("flow field {nx} × {ny} is too large; returning an empty field");
+                [0, 0]
+            }
+        };
         Self {
-            velocities: vec![[freestream_u, freestream_v]; count],
-            scalar: vec![speed; count],
-            dimensions: [nx, ny],
+            velocities,
+            scalar,
+            dimensions,
             origin,
             spacing,
             scalar_name: "speed".to_string(),
@@ -163,13 +193,28 @@ impl BoundaryLayerProfile {
     ///
     /// `chord`: plate length (m). `re_chord`: Reynolds number based on chord.
     /// `num_stations`: number of sample points along the chord.
+    /// At least 2 stations are produced; a count that cannot be allocated
+    /// gives an empty profile.
     #[must_use]
     pub fn flat_plate(chord: f64, re_chord: f64, num_stations: usize) -> Self {
         let n = num_stations.max(2);
-        let mut x_stations = Vec::with_capacity(n);
-        let mut thickness = Vec::with_capacity(n);
-        let mut is_laminar = Vec::with_capacity(n);
-        let mut cf = Vec::with_capacity(n);
+        let mut x_stations = Vec::new();
+        let mut thickness = Vec::new();
+        let mut is_laminar = Vec::new();
+        let mut cf = Vec::new();
+        if x_stations.try_reserve_exact(n).is_err()
+            || thickness.try_reserve_exact(n).is_err()
+            || is_laminar.try_reserve_exact(n).is_err()
+            || cf.try_reserve_exact(n).is_err()
+        {
+            tracing::warn!("cannot allocate {n} boundary layer stations");
+            return Self {
+                x_stations: Vec::new(),
+                thickness: Vec::new(),
+                is_laminar: Vec::new(),
+                cf: Vec::new(),
+            };
+        }
 
         for i in 0..n {
             let t = (i as f64 + 0.5) / n as f64; // avoid x=0
@@ -288,6 +333,42 @@ mod tests {
         assert!(!viz.points.is_empty());
         assert!(!viz.cp.is_empty());
         assert!(viz.cp_min <= viz.cp_max);
+    }
+
+    #[test]
+    fn camber_line_matches_naca_mean_line() {
+        // NACA 4415: y_c = m/p²·(2px − x²) ahead of p = 0.4
+        let naca = crate::airfoil::NacaProfile::naca4415();
+        let prof = AirfoilProfile::from_naca(&naca, 40);
+        for c in prof.camber.iter().filter(|c| c[0] > 0.0 && c[0] < 0.4) {
+            let x = c[0];
+            let yc = 0.04 / 0.16 * (0.8 * x - x * x);
+            assert!(
+                (c[1] - yc).abs() < 1e-12,
+                "camber at x={x}: {} vs {yc}",
+                c[1]
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_containers_are_empty_not_panics() {
+        let field = FlowField2D::uniform(usize::MAX, 2, [0.0; 2], 1.0, 5.0, 0.0);
+        assert!(field.velocities.is_empty());
+        assert_eq!(field.dimensions, [0, 0]);
+        let bl = BoundaryLayerProfile::flat_plate(1.0, 1e6, usize::MAX);
+        assert!(bl.x_stations.is_empty());
+    }
+
+    #[test]
+    fn panel_mesh_empty_cp_has_zero_range() {
+        let naca = crate::airfoil::NacaProfile::naca0012();
+        let (upper, lower) = naca.surface_coordinates(20);
+        let panels = crate::panel::panels_from_surface(&upper, &lower);
+        let mut solution = crate::panel::solve(&panels, 0.0).unwrap();
+        solution.cp.clear();
+        let viz = PanelMeshVisualization::from_panels_and_solution(&panels, &solution);
+        assert_eq!((viz.cp_min, viz.cp_max), (0.0, 0.0));
     }
 
     #[test]

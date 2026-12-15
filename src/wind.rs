@@ -181,11 +181,11 @@ mod tests {
 
     #[test]
     fn wind_chill_known_value() {
-        // NWS: -10°C at 30 km/h → approximately -20°C
+        // NWS/MSC formula: -10°C at 30 km/h → -19.52°C (table rounds to -20)
         let wc = wind_chill(-10.0, 30.0);
         assert!(
-            wc > -25.0 && wc < -15.0,
-            "wind chill at -10°C/30kmh should be ~-20°C, got {wc}"
+            (wc + 19.52).abs() < 0.01,
+            "wind chill at -10°C/30kmh should be -19.52°C, got {wc}"
         );
     }
 

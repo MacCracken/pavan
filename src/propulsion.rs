@@ -118,16 +118,35 @@ pub fn propeller_thrust(power: f64, efficiency: f64, velocity: f64) -> f64 {
     efficiency * power / velocity
 }
 
-/// Ideal (Froude) propeller efficiency: η_ideal = 2 / (1 + √(1 + T/(q·A_disc))).
+/// Ideal (Froude) propeller efficiency at ISA sea-level density:
+/// η_ideal = 2 / (1 + √(1 + T/(q·A_disc))), q = ½ρ₀V².
 ///
-/// Upper bound on propeller efficiency from momentum theory.
+/// Upper bound on propeller efficiency from momentum theory. Thrust in N,
+/// velocity in m/s, disc area in m². For other densities use
+/// [`froude_efficiency_at_density`].
 #[must_use]
 #[inline]
 pub fn froude_efficiency(thrust: f64, velocity: f64, disc_area: f64) -> f64 {
-    if velocity <= 0.0 || disc_area <= 0.0 {
+    froude_efficiency_at_density(thrust, velocity, disc_area, atmosphere::SEA_LEVEL_DENSITY)
+}
+
+/// Ideal (Froude) propeller efficiency at air density ρ (kg/m³):
+/// η_ideal = 2 / (1 + √(1 + T_c)), T_c = T / (½ρV²·A_disc).
+///
+/// Returns 0.0 for non-positive velocity, disc area or density, and for
+/// negative thrust.
+#[must_use]
+#[inline]
+pub fn froude_efficiency_at_density(
+    thrust: f64,
+    velocity: f64,
+    disc_area: f64,
+    density: f64,
+) -> f64 {
+    if velocity <= 0.0 || disc_area <= 0.0 || density <= 0.0 {
         return 0.0;
     }
-    let q = 0.5 * velocity * velocity; // per unit density
+    let q = atmosphere::dynamic_pressure(density, velocity);
     let tc = thrust / (q * disc_area);
     if tc < 0.0 {
         return 0.0;
@@ -138,6 +157,21 @@ pub fn froude_efficiency(thrust: f64, velocity: f64, disc_area: f64) -> f64 {
 // ── Combined ─────────────────────────────────────────────────────────────
 
 /// Compute thrust and fuel flow for a propulsion system at given conditions.
+///
+/// Model assumptions:
+/// - **Jet**: turbofan thrust lapse T = T_sl·σ^0.7 (σ = ρ/ρ₀), independent of
+///   velocity; fuel flow = TSFC × T. `efficiency` is reported as 1.0 (not
+///   modelled for jets).
+/// - **Propeller**: constant shaft power (no altitude lapse) at a fixed
+///   2500 RPM; η = η_max·(1 − e^(−5J)), T = η·P/V, so thrust is 0 at V = 0
+///   (no static-thrust model); fuel flow from a piston BSFC of
+///   8.5e-8 kg/(W·s) × P.
+///
+/// # Errors
+///
+/// [`PavanError::InvalidGeometry`] for a non-positive or non-finite
+/// sea-level thrust, shaft power or propeller diameter, a negative or
+/// non-finite TSFC, or η_max outside (0, 1].
 pub fn compute_thrust(
     propulsion: &PropulsionType,
     velocity: f64,
@@ -145,9 +179,14 @@ pub fn compute_thrust(
 ) -> Result<ThrustResult> {
     match *propulsion {
         PropulsionType::Jet { thrust_sl, tsfc } => {
-            if thrust_sl <= 0.0 {
+            if !(thrust_sl.is_finite() && thrust_sl > 0.0) {
                 return Err(PavanError::InvalidGeometry(
                     "sea-level thrust must be positive".into(),
+                ));
+            }
+            if !(tsfc.is_finite() && tsfc >= 0.0) {
+                return Err(PavanError::InvalidGeometry(
+                    "TSFC must be finite and non-negative".into(),
                 ));
             }
             // Turbofan lapse: n=0.7
@@ -164,10 +203,20 @@ pub fn compute_thrust(
             eta_max,
             diameter,
         } => {
-            if power <= 0.0 {
+            if !(power.is_finite() && power > 0.0) {
                 return Err(PavanError::InvalidGeometry(
                     "shaft power must be positive".into(),
                 ));
+            }
+            if !(diameter.is_finite() && diameter > 0.0) {
+                return Err(PavanError::InvalidGeometry(
+                    "propeller diameter must be positive".into(),
+                ));
+            }
+            if !(eta_max > 0.0 && eta_max <= 1.0) {
+                return Err(PavanError::InvalidGeometry(format!(
+                    "propeller η_max must be in (0, 1], got {eta_max}"
+                )));
             }
             // Assume constant RPM, compute J and η
             // Typical cruise RPM for small prop: ~2500 RPM = 41.7 rps
@@ -325,11 +374,43 @@ mod tests {
     #[test]
     fn froude_efficiency_basic() {
         // Upper bound on efficiency
+        // T=2400 N, V=50 m/s, A=π m², ρ₀=1.225: T_c = 0.49889 → η = 0.89916
         let eta = froude_efficiency(2400.0, 50.0, std::f64::consts::PI);
         assert!(
-            eta > 0.5 && eta < 1.0,
-            "Froude efficiency should be 0.5-1.0, got {eta}"
+            (eta - 0.89916).abs() < 1e-5,
+            "Froude efficiency should be 0.89916, got {eta}"
         );
+    }
+
+    #[test]
+    fn froude_efficiency_falls_with_density() {
+        // Same thrust at 10 km (ISA ρ = 0.41271): T_c = 1.4808 → η = 0.77668
+        let rho = atmosphere::standard_density(10_000.0);
+        assert!((rho - 0.41271).abs() < 1e-5, "ISA ρ(10 km) = {rho}");
+        let eta = froude_efficiency_at_density(2400.0, 50.0, std::f64::consts::PI, rho);
+        assert!((eta - 0.77668).abs() < 1e-5, "got {eta}");
+        assert_eq!(froude_efficiency_at_density(2400.0, 50.0, 1.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn compute_thrust_rejects_bad_propeller_and_jet_inputs() {
+        let bad_d = PropulsionType::Propeller {
+            power: 150_000.0,
+            eta_max: 0.8,
+            diameter: 0.0,
+        };
+        assert!(compute_thrust(&bad_d, 50.0, 0.0).is_err());
+        let bad_eta = PropulsionType::Propeller {
+            power: 150_000.0,
+            eta_max: 1.5,
+            diameter: 2.0,
+        };
+        assert!(compute_thrust(&bad_eta, 50.0, 0.0).is_err());
+        let bad_tsfc = PropulsionType::Jet {
+            thrust_sl: 50_000.0,
+            tsfc: -1e-5,
+        };
+        assert!(compute_thrust(&bad_tsfc, 200.0, 0.0).is_err());
     }
 
     #[test]

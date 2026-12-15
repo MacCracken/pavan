@@ -3,7 +3,7 @@
 ## Workflow
 1. Fork and clone
 2. Create a feature branch
-3. Run `make check` (fmt + clippy + test + audit)
+3. Run `make check` (fmt + clippy + test + audit + deny + doc)
 4. Add tests and benchmarks for new code
 5. Submit PR
 

@@ -8,6 +8,18 @@ use std::f64::consts::PI;
 
 use crate::error::{PavanError, Result};
 
+/// Reject a non-finite or non-physical (γ ≤ 1) ratio of specific heats.
+#[inline]
+fn check_gamma(gamma: f64) -> Result<()> {
+    if gamma.is_finite() && gamma > 1.0 {
+        Ok(())
+    } else {
+        Err(PavanError::ComputationError(format!(
+            "ratio of specific heats must be finite and > 1, got {gamma}"
+        )))
+    }
+}
+
 // ── Isentropic Flow ──────────────────────────────────────────────────────
 
 /// Isentropic temperature ratio T/T₀ = (1 + (γ-1)/2 · M²)⁻¹.
@@ -51,10 +63,11 @@ pub fn isentropic_area_ratio(mach: f64, gamma: f64) -> f64 {
 ///
 /// Set `supersonic` to true for the supersonic root (M > 1), false for subsonic.
 pub fn mach_from_area_ratio(area_ratio: f64, gamma: f64, supersonic: bool) -> Result<f64> {
-    if area_ratio < 1.0 {
-        return Err(PavanError::InvalidGeometry(
-            "area ratio must be >= 1.0".into(),
-        ));
+    check_gamma(gamma)?;
+    if !(area_ratio.is_finite() && area_ratio >= 1.0) {
+        return Err(PavanError::InvalidGeometry(format!(
+            "area ratio must be finite and >= 1.0, got {area_ratio}"
+        )));
     }
     if (area_ratio - 1.0).abs() < 1e-10 {
         return Ok(1.0);
@@ -150,78 +163,90 @@ pub fn normal_shock_total_pressure_ratio(m1: f64, gamma: f64) -> f64 {
 
 // ── Oblique Shock ────────────────────────────────────────────────────────
 
+/// Flow deflection θ produced by an oblique shock of angle β (θ-β-M relation):
+/// tan θ = 2·cot β · (M₁²·sin²β − 1) / (M₁²·(γ + cos 2β) + 2).
+#[inline]
+fn theta_from_beta(m1: f64, beta: f64, gamma: f64) -> f64 {
+    let m1_sq = m1 * m1;
+    let sin_b = beta.sin();
+    let cos_b = beta.cos();
+    let num = m1_sq * sin_b * sin_b - 1.0;
+    let den = m1_sq * (gamma + (2.0 * beta).cos()) + 2.0;
+    if den.abs() < f64::EPSILON || sin_b.abs() < f64::EPSILON {
+        return 0.0;
+    }
+    (2.0 * cos_b / sin_b * num / den).atan()
+}
+
+/// Shock angle β at which the deflection θ is maximum (closed form):
+/// sin²β_max = [(γ+1)M² − 4 + √((γ+1)((γ+1)M⁴ + 8(γ−1)M² + 16))] / (4γM²).
+#[inline]
+fn beta_at_max_deflection(m1: f64, gamma: f64) -> f64 {
+    let m_sq = m1 * m1;
+    let gp1 = gamma + 1.0;
+    let root = (gp1 * (gp1 * m_sq * m_sq + 8.0 * (gamma - 1.0) * m_sq + 16.0)).sqrt();
+    let sin_sq = (gp1 * m_sq - 4.0 + root) / (4.0 * gamma * m_sq);
+    sin_sq.clamp(0.0, 1.0).sqrt().asin()
+}
+
 /// Shock wave angle β from upstream Mach, deflection angle θ, and γ.
 ///
-/// Solves the θ-β-M relation numerically. Set `strong` for the strong shock solution.
+/// Solves the θ-β-M relation. The weak root lies in [μ, β_max] and the
+/// strong root in [β_max, π/2], where μ = asin(1/M₁) is the Mach angle and
+/// β_max is the shock angle of maximum deflection. θ = 0 gives μ (weak) or
+/// π/2 (strong, a normal shock).
+///
+/// # Errors
+///
+/// - [`PavanError::InvalidVelocity`] if M₁ < 1 or is not finite.
+/// - [`PavanError::InvalidAngle`] if θ is negative or not finite, or exceeds
+///   the maximum deflection for M₁ (the shock would detach).
+/// - [`PavanError::ComputationError`] if γ is not finite and > 1.
 pub fn oblique_shock_angle(m1: f64, theta_rad: f64, gamma: f64, strong: bool) -> Result<f64> {
-    if m1 < 1.0 {
-        return Err(PavanError::InvalidVelocity(
-            "oblique shock requires M >= 1".into(),
-        ));
+    if !(m1.is_finite() && m1 >= 1.0) {
+        return Err(PavanError::InvalidVelocity(format!(
+            "oblique shock requires finite M >= 1, got {m1}"
+        )));
     }
-    if theta_rad < 0.0 {
-        return Err(PavanError::InvalidAngle(
-            "deflection angle must be non-negative".into(),
-        ));
+    if !(theta_rad.is_finite() && theta_rad >= 0.0) {
+        return Err(PavanError::InvalidAngle(format!(
+            "deflection angle must be finite and non-negative, got {theta_rad}"
+        )));
     }
+    check_gamma(gamma)?;
 
     let mu = (1.0 / m1).asin(); // Mach angle (minimum β)
+    if theta_rad == 0.0 {
+        return Ok(if strong { PI / 2.0 } else { mu });
+    }
 
-    // θ-β-M relation: tan(θ) = 2·cot(β) · (M₁²·sin²β - 1) / (M₁²·(γ + cos2β) + 2)
-    let theta_from_beta = |beta: f64| -> f64 {
-        let m1_sq = m1 * m1;
-        let sin_b = beta.sin();
-        let cos_b = beta.cos();
-        let num = m1_sq * sin_b * sin_b - 1.0;
-        let den = m1_sq * (gamma + (2.0 * beta).cos()) + 2.0;
-        if den.abs() < f64::EPSILON || sin_b.abs() < f64::EPSILON {
-            return 0.0;
-        }
-        (2.0 * cos_b / sin_b * num / den).atan()
-    };
+    let beta_max = beta_at_max_deflection(m1, gamma).max(mu);
+    let theta_max = theta_from_beta(m1, beta_max, gamma);
+    if theta_rad > theta_max {
+        return Err(PavanError::InvalidAngle(format!(
+            "deflection {:.4}° exceeds the maximum {:.4}° at M = {m1}: the shock detaches",
+            theta_rad.to_degrees(),
+            theta_max.to_degrees()
+        )));
+    }
+    if theta_max - theta_rad < 1e-12 {
+        // At the maximum the weak and strong roots coincide.
+        return Ok(beta_max);
+    }
 
     let (lo, hi) = if strong {
-        // Strong shock: between β that gives max θ and π/2
-        (mu + 0.01, PI / 2.0)
+        (beta_max, PI / 2.0)
     } else {
-        // Weak shock: between Mach angle and ~π/2
-        (mu + 0.001, PI / 2.0 - 0.001)
+        (mu, beta_max)
     };
-
-    // For weak shock, search from Mach angle upward
-    // For strong shock, search from near-normal downward
-    // Both satisfy: theta_from_beta(β) = θ
-    if strong {
-        // Search from π/2 downward
-        hisab::num::bisection(|beta| theta_from_beta(beta) - theta_rad, lo, hi, 1e-8, 200).map_err(
-            |e| PavanError::ComputationError(format!("oblique shock angle solve failed: {e}")),
-        )
-    } else {
-        // Find weak shock: the first root above Mach angle
-        // θ rises from 0 at μ to max, then falls back to 0 at π/2
-        // We need the first root (weak shock)
-        // Find β_max first, then search [μ, β_max]
-        let beta_max = hisab::num::bisection(
-            |beta| {
-                let db = 1e-6;
-                (theta_from_beta(beta + db) - theta_from_beta(beta - db)) / (2.0 * db)
-            },
-            mu + 0.01,
-            PI / 2.0 - 0.01,
-            1e-6,
-            100,
-        )
-        .unwrap_or(PI / 4.0);
-
-        hisab::num::bisection(
-            |beta| theta_from_beta(beta) - theta_rad,
-            mu + 0.001,
-            beta_max,
-            1e-8,
-            200,
-        )
-        .map_err(|e| PavanError::ComputationError(format!("oblique shock angle solve failed: {e}")))
-    }
+    hisab::num::bisection(
+        |beta| theta_from_beta(m1, beta, gamma) - theta_rad,
+        lo,
+        hi,
+        1e-12,
+        200,
+    )
+    .map_err(|e| PavanError::ComputationError(format!("oblique shock angle solve failed: {e}")))
 }
 
 /// Downstream Mach number after an oblique shock.
@@ -240,39 +265,17 @@ pub fn oblique_shock_mach(m1: f64, beta_rad: f64, theta_rad: f64, gamma: f64) ->
     m2n / sin_bt
 }
 
-/// Maximum deflection angle for an attached oblique shock at given Mach.
+/// Maximum deflection angle (rad) for an attached oblique shock at given Mach.
+///
+/// θ_max = θ(β_max), with β_max from the closed-form maximum of the
+/// θ-β-M relation. Returns 0.0 for M₁ ≤ 1.
 #[must_use]
+#[inline]
 pub fn max_deflection_angle(m1: f64, gamma: f64) -> f64 {
     if m1 <= 1.0 {
         return 0.0;
     }
-
-    let mu = (1.0 / m1).asin();
-
-    let theta_from_beta = |beta: f64| -> f64 {
-        let m1_sq = m1 * m1;
-        let sin_b = beta.sin();
-        let cos_b = beta.cos();
-        let num = m1_sq * sin_b * sin_b - 1.0;
-        let den = m1_sq * (gamma + (2.0 * beta).cos()) + 2.0;
-        if den.abs() < f64::EPSILON || sin_b.abs() < f64::EPSILON {
-            return 0.0;
-        }
-        (2.0 * cos_b / sin_b * num / den).atan()
-    };
-
-    // Search for maximum θ between Mach angle and π/2
-    // Use golden section or simple scan
-    let n = 1000;
-    let mut max_theta = 0.0;
-    for i in 1..n {
-        let beta = mu + (PI / 2.0 - mu) * i as f64 / n as f64;
-        let theta = theta_from_beta(beta);
-        if theta > max_theta {
-            max_theta = theta;
-        }
-    }
-    max_theta
+    theta_from_beta(m1, beta_at_max_deflection(m1, gamma), gamma)
 }
 
 // ── Prandtl-Meyer Expansion ─────────────────────────────────────────────
@@ -295,11 +298,18 @@ pub fn prandtl_meyer_angle(mach: f64, gamma: f64) -> f64 {
 }
 
 /// Find Mach number from Prandtl-Meyer angle ν (radians).
+///
+/// # Errors
+///
+/// - [`PavanError::InvalidAngle`] if ν is negative, not finite, or at or
+///   above ν_max = (π/2)(√((γ+1)/(γ−1)) − 1) (reached only as M → ∞).
+/// - [`PavanError::ComputationError`] if γ is not finite and > 1.
 pub fn mach_from_prandtl_meyer(nu_rad: f64, gamma: f64) -> Result<f64> {
-    if nu_rad < 0.0 {
-        return Err(PavanError::InvalidAngle(
-            "Prandtl-Meyer angle must be non-negative".into(),
-        ));
+    check_gamma(gamma)?;
+    if !(nu_rad.is_finite() && nu_rad >= 0.0) {
+        return Err(PavanError::InvalidAngle(format!(
+            "Prandtl-Meyer angle must be finite and non-negative, got {nu_rad}"
+        )));
     }
     if nu_rad < 1e-10 {
         return Ok(1.0);
@@ -307,18 +317,24 @@ pub fn mach_from_prandtl_meyer(nu_rad: f64, gamma: f64) -> Result<f64> {
 
     // Max ν at M→∞: ν_max = (π/2) · (√((γ+1)/(γ-1)) - 1)
     let nu_max = (PI / 2.0) * (((gamma + 1.0) / (gamma - 1.0)).sqrt() - 1.0);
-    if nu_rad > nu_max {
+    if nu_rad >= nu_max {
         return Err(PavanError::InvalidAngle(format!(
-            "Prandtl-Meyer angle {nu_rad:.4} exceeds maximum {nu_max:.4}"
+            "Prandtl-Meyer angle {nu_rad:.4} must be below the maximum {nu_max:.4}"
         )));
+    }
+
+    // ν(M) approaches ν_max slowly: grow the bracket until it holds the root.
+    let mut hi = 50.0_f64;
+    while prandtl_meyer_angle(hi, gamma) < nu_rad && hi < 1e12 {
+        hi *= 10.0;
     }
 
     hisab::num::bisection(
         |m| prandtl_meyer_angle(m, gamma) - nu_rad,
         1.0,
-        50.0,
-        1e-10,
-        100,
+        hi,
+        1e-12,
+        200,
     )
     .map_err(|e| PavanError::ComputationError(format!("Prandtl-Meyer inversion failed: {e}")))
 }
@@ -544,8 +560,8 @@ mod tests {
         let beta = oblique_shock_angle(2.0, 10.0_f64.to_radians(), G, false).expect("weak");
         let beta_deg = beta.to_degrees();
         assert!(
-            (beta_deg - 39.3).abs() < 1.0,
-            "weak shock angle at M=2, θ=10° should be ~39.3°, got {beta_deg}"
+            (beta_deg - 39.3139).abs() < 1e-3,
+            "weak shock angle at M=2, θ=10° should be 39.3139°, got {beta_deg}"
         );
     }
 
@@ -554,9 +570,10 @@ mod tests {
         let theta = 10.0_f64.to_radians();
         let beta = oblique_shock_angle(2.0, theta, G, false).expect("weak");
         let m2 = oblique_shock_mach(2.0, beta, theta, G);
+        // NACA 1135: M₂ = 1.6405 behind the weak shock
         assert!(
-            m2 > 1.0,
-            "weak oblique shock at M=2 should leave supersonic flow, got {m2}"
+            (m2 - 1.6405).abs() < 1e-3,
+            "weak oblique shock at M=2, θ=10° should give M₂ = 1.6405, got {m2}"
         );
     }
 
@@ -570,8 +587,8 @@ mod tests {
         let theta_max = max_deflection_angle(2.0, G);
         let deg = theta_max.to_degrees();
         assert!(
-            (deg - 22.97).abs() < 1.0,
-            "max deflection at M=2 should be ~22.97°, got {deg}"
+            (deg - 22.9735).abs() < 1e-3,
+            "max deflection at M=2 should be 22.9735°, got {deg}"
         );
     }
 
@@ -753,13 +770,99 @@ mod tests {
 
     #[test]
     fn oblique_shock_strong_solution() {
-        // Strong shock: the solver may not always converge for all M/θ combos,
-        // but it should not panic. Test that the code path executes.
-        let result = oblique_shock_angle(5.0, 5.0_f64.to_radians(), G, true);
-        // If it succeeds, strong angle should be > weak angle
-        if let Ok(strong) = result {
-            let weak = oblique_shock_angle(5.0, 5.0_f64.to_radians(), G, false).unwrap();
-            assert!(strong > weak);
+        // Strong roots of the θ-β-M relation (γ = 1.4)
+        for (m1, theta_deg, beta_deg) in [
+            (2.0, 10.0, 83.7001),
+            (2.0, 20.0, 74.2701),
+            (3.0, 10.0, 86.4083),
+            (5.0, 5.0, 88.7439),
+        ] {
+            let beta = oblique_shock_angle(m1, f64::to_radians(theta_deg), G, true)
+                .expect("strong solution exists below θ_max");
+            assert!(
+                (beta.to_degrees() - beta_deg).abs() < 1e-3,
+                "strong β at M={m1}, θ={theta_deg}° should be {beta_deg}°, got {}",
+                beta.to_degrees()
+            );
+        }
+    }
+
+    #[test]
+    fn oblique_shock_weak_solutions() {
+        for (m1, theta_deg, beta_deg) in [
+            (2.0, 20.0, 53.4229),
+            (3.0, 10.0, 27.3827),
+            (5.0, 5.0, 15.0727),
+            (2.0, 0.05, 30.0400),
+            (10.0, 0.05, 5.7696),
+        ] {
+            let beta = oblique_shock_angle(m1, f64::to_radians(theta_deg), G, false)
+                .expect("weak solution exists below θ_max");
+            assert!(
+                (beta.to_degrees() - beta_deg).abs() < 1e-3,
+                "weak β at M={m1}, θ={theta_deg}° should be {beta_deg}°, got {}",
+                beta.to_degrees()
+            );
+        }
+    }
+
+    #[test]
+    fn oblique_shock_zero_deflection() {
+        let weak = oblique_shock_angle(2.0, 0.0, G, false).expect("weak");
+        assert!(
+            (weak - (0.5_f64).asin()).abs() < 1e-12,
+            "θ=0 weak is the Mach angle"
+        );
+        let strong = oblique_shock_angle(2.0, 0.0, G, true).expect("strong");
+        assert!(
+            (strong - PI / 2.0).abs() < 1e-12,
+            "θ=0 strong is a normal shock"
+        );
+    }
+
+    #[test]
+    fn oblique_shock_at_max_deflection_roots_meet() {
+        let theta_max = max_deflection_angle(2.0, G);
+        let weak = oblique_shock_angle(2.0, theta_max, G, false).expect("weak");
+        let strong = oblique_shock_angle(2.0, theta_max, G, true).expect("strong");
+        assert!((weak - strong).abs() < 1e-6);
+        assert!((weak.to_degrees() - 64.669).abs() < 1e-3);
+    }
+
+    #[test]
+    fn oblique_shock_detached_errors() {
+        let err = oblique_shock_angle(2.0, 25.0_f64.to_radians(), G, false);
+        assert!(matches!(err, Err(PavanError::InvalidAngle(_))));
+        let err = oblique_shock_angle(1.0, 1.0_f64.to_radians(), G, true);
+        assert!(matches!(err, Err(PavanError::InvalidAngle(_))));
+    }
+
+    #[test]
+    fn compressible_solvers_reject_nan_and_bad_gamma() {
+        assert!(oblique_shock_angle(f64::NAN, 0.1, G, false).is_err());
+        assert!(oblique_shock_angle(2.0, f64::NAN, G, false).is_err());
+        assert!(oblique_shock_angle(2.0, 0.1, 1.0, false).is_err());
+        assert!(mach_from_area_ratio(f64::NAN, G, true).is_err());
+        assert!(mach_from_area_ratio(2.0, f64::NAN, true).is_err());
+        assert!(mach_from_area_ratio(2.0, 0.9, false).is_err());
+        assert!(mach_from_prandtl_meyer(f64::NAN, G).is_err());
+        assert!(mach_from_prandtl_meyer(0.5, 1.0).is_err());
+    }
+
+    #[test]
+    fn fanno_known_values() {
+        // NACA 1135 / gas tables, γ = 1.4: 4fL*/D = 1.06908 at M=0.5, 0.30499 at M=2
+        assert!((fanno_parameter(0.5, G) - 1.06908).abs() < 1e-4);
+        assert!((fanno_parameter(2.0, G) - 0.30499).abs() < 1e-4);
+    }
+
+    #[test]
+    fn prandtl_meyer_inverse_near_nu_max() {
+        // ν between ν(50) = 124.7° and ν_max = 130.45° needs a wider bracket
+        for m in [60.0, 100.0, 1000.0] {
+            let nu = prandtl_meyer_angle(m, G);
+            let back = mach_from_prandtl_meyer(nu, G).expect("below ν_max");
+            assert!((back - m).abs() / m < 1e-6, "M={m} → ν → {back}");
         }
     }
 

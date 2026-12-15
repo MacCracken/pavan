@@ -1,3 +1,14 @@
+//! ISA / US Standard Atmosphere 1976 model (ICAO Doc 7488).
+//!
+//! All altitudes are **geopotential** metres, as in the standard tables. To
+//! convert a geometric altitude z, use h = r₀·z / (r₀ + z) with
+//! r₀ = 6 356 766 m (about 0.3% lower at 20 km).
+//!
+//! The model covers the seven standard layers from sea level to 84.852 km.
+//! Below sea level the troposphere lapse rate is extended downward (the
+//! standard tables start at −5 km); above 84.852 km the top layer is held
+//! isothermal at 186.946 K. A NaN altitude yields NaN.
+
 /// Sea level temperature (K) — ISA standard.
 pub const SEA_LEVEL_TEMPERATURE: f64 = 288.15;
 /// Sea level pressure (Pa) — ISA standard.
@@ -6,8 +17,8 @@ pub const SEA_LEVEL_PRESSURE: f64 = 101_325.0;
 pub const SEA_LEVEL_DENSITY: f64 = 1.225;
 /// Temperature lapse rate (K/m) — troposphere.
 pub const LAPSE_RATE: f64 = 0.0065;
-/// Specific gas constant for dry air (J/(kg·K)).
-pub const GAS_CONSTANT_AIR: f64 = 287.058;
+/// Specific gas constant for dry air (J/(kg·K)) — ICAO Doc 7488 value.
+pub const GAS_CONSTANT_AIR: f64 = 287.052_87;
 /// Ratio of specific heats for air (γ = cp/cv).
 pub const GAMMA: f64 = 1.4;
 /// Gravitational acceleration (m/s²).
@@ -17,46 +28,125 @@ pub const TROPOPAUSE: f64 = 11_000.0;
 /// Temperature at the tropopause (K) — ISA standard.
 pub const TROPOPAUSE_TEMPERATURE: f64 = 216.65;
 
-/// ISA standard temperature at altitude.
+/// One standard-atmosphere layer, with the per-layer constants of the
+/// hydrostatic solution precomputed at compile time so the hot paths do no
+/// divisions.
+struct IsaLayer {
+    /// Base geopotential altitude (m).
+    base_altitude: f64,
+    /// Temperature at the base (K).
+    base_temperature: f64,
+    /// Temperature gradient dT/dh (K/m); 0 for an isothermal layer.
+    lapse: f64,
+    /// Pressure at the base (Pa), from integrating the layers below with
+    /// `GAS_CONSTANT_AIR` and `G` (within 1e-5 of the US 1976 tables).
+    base_pressure: f64,
+    /// Gradient layer: −g/(L·R), the power of T/T_b. Isothermal layer:
+    /// −g/(R·T_b), the rate (1/m) of the exponential.
+    exponent: f64,
+    /// 1 / `exponent`.
+    inv_exponent: f64,
+    /// 1 / `base_temperature`.
+    inv_base_temperature: f64,
+    /// 1 / `base_pressure`.
+    inv_base_pressure: f64,
+    /// 1 / `lapse` (0 for an isothermal layer).
+    inv_lapse: f64,
+}
+
+impl IsaLayer {
+    const fn new(
+        base_altitude: f64,
+        base_temperature: f64,
+        lapse: f64,
+        base_pressure: f64,
+    ) -> Self {
+        let exponent = if lapse == 0.0 {
+            -G / (GAS_CONSTANT_AIR * base_temperature)
+        } else {
+            -G / (lapse * GAS_CONSTANT_AIR)
+        };
+        Self {
+            base_altitude,
+            base_temperature,
+            lapse,
+            base_pressure,
+            exponent,
+            inv_exponent: 1.0 / exponent,
+            inv_base_temperature: 1.0 / base_temperature,
+            inv_base_pressure: 1.0 / base_pressure,
+            inv_lapse: if lapse == 0.0 { 0.0 } else { 1.0 / lapse },
+        }
+    }
+}
+
+/// The seven ISA layers plus the 84.852 km top, which is extended isothermally.
+const ISA_LAYERS: [IsaLayer; 8] = [
+    IsaLayer::new(0.0, 288.15, -0.0065, 101_325.0),
+    IsaLayer::new(11_000.0, 216.65, 0.0, 22_632.040_095_007_793),
+    IsaLayer::new(20_000.0, 216.65, 0.001, 5_474.877_424_281_044),
+    IsaLayer::new(32_000.0, 228.65, 0.0028, 868.015_776_620_215),
+    IsaLayer::new(47_000.0, 270.65, 0.0, 110.905_773_367_310_09),
+    IsaLayer::new(51_000.0, 270.65, -0.0028, 66.938_528_121_179_76),
+    IsaLayer::new(71_000.0, 214.65, -0.002, 3.956_392_160_396_606_4),
+    IsaLayer::new(84_852.0, 186.946, 0.0, 0.373_380_301_882_150_2),
+];
+
+/// The layer containing `altitude_m`. A boundary belongs to the layer below
+/// it; altitudes under sea level (and NaN) use the troposphere.
+#[inline]
+fn isa_layer(altitude_m: f64) -> &'static IsaLayer {
+    let mut i = 0;
+    while i + 1 < ISA_LAYERS.len() && altitude_m > ISA_LAYERS[i + 1].base_altitude {
+        i += 1;
+    }
+    &ISA_LAYERS[i]
+}
+
+/// Temperature and pressure at `altitude_m` within `layer`.
+#[inline]
+fn layer_state(layer: &IsaLayer, altitude_m: f64) -> (f64, f64) {
+    let dh = altitude_m - layer.base_altitude;
+    if layer.lapse == 0.0 {
+        let p = layer.base_pressure * (layer.exponent * dh).exp();
+        (layer.base_temperature, p)
+    } else {
+        let t = layer.base_temperature + layer.lapse * dh;
+        let p = layer.base_pressure * (t * layer.inv_base_temperature).powf(layer.exponent);
+        (t, p)
+    }
+}
+
+/// ISA standard temperature at geopotential altitude (K).
 ///
-/// Troposphere (h ≤ 11 km): T = 288.15 - 0.0065 × h
-/// Stratosphere (h > 11 km): T = 216.65 K (constant)
+/// Piecewise linear over the standard layers: 288.15 K at sea level,
+/// −6.5 K/km to 216.65 K at 11 km, isothermal to 20 km, +1 K/km to 32 km,
+/// +2.8 K/km to 47 km, isothermal to 51 km, −2.8 K/km to 71 km and
+/// −2.0 K/km to 186.946 K at 84.852 km (isothermal above).
 #[must_use]
 #[inline]
 pub fn standard_temperature(altitude_m: f64) -> f64 {
-    if altitude_m <= TROPOPAUSE {
-        SEA_LEVEL_TEMPERATURE - LAPSE_RATE * altitude_m
-    } else {
-        TROPOPAUSE_TEMPERATURE
-    }
+    let layer = isa_layer(altitude_m);
+    layer.base_temperature + layer.lapse * (altitude_m - layer.base_altitude)
 }
 
-/// ISA standard pressure at altitude.
+/// ISA standard pressure at geopotential altitude (Pa).
 ///
-/// Troposphere (h ≤ 11 km): P = P₀ × (T / T₀)^(g / (L × R))
-/// Stratosphere (h > 11 km): exponential decay from tropopause pressure
+/// Gradient layers: P = P_b × (T / T_b)^(−g / (L × R)).
+/// Isothermal layers: P = P_b × exp(−g (h − h_b) / (R × T_b)).
 #[must_use]
 #[inline]
 pub fn standard_pressure(altitude_m: f64) -> f64 {
-    if altitude_m <= TROPOPAUSE {
-        let temp_ratio = standard_temperature(altitude_m) / SEA_LEVEL_TEMPERATURE;
-        SEA_LEVEL_PRESSURE * temp_ratio.powf(G / (LAPSE_RATE * GAS_CONSTANT_AIR))
-    } else {
-        // Above tropopause: exponential decay
-        let p_tropo = standard_pressure(TROPOPAUSE);
-        p_tropo
-            * (-(G * (altitude_m - TROPOPAUSE)) / (GAS_CONSTANT_AIR * TROPOPAUSE_TEMPERATURE)).exp()
-    }
+    layer_state(isa_layer(altitude_m), altitude_m).1
 }
 
-/// ISA standard density at altitude from ideal gas law.
+/// ISA standard density at geopotential altitude from the ideal gas law.
 ///
 /// ρ = P / (R × T)
 #[must_use]
 #[inline]
 pub fn standard_density(altitude_m: f64) -> f64 {
-    let t = standard_temperature(altitude_m);
-    let p = standard_pressure(altitude_m);
+    let (t, p) = layer_state(isa_layer(altitude_m), altitude_m);
     if t <= 0.0 {
         return 0.0;
     }
@@ -91,15 +181,30 @@ pub fn mach_number(velocity: f64, temperature_k: f64) -> f64 {
     velocity / a
 }
 
-/// Pressure altitude from given pressure (inverse of standard_pressure, troposphere).
+/// Pressure altitude (geopotential m) for a static pressure — the exact
+/// inverse of [`standard_pressure`] over every ISA layer.
+///
+/// Pressures above sea-level standard give negative altitudes. Returns 0.0
+/// for a non-positive (invalid) pressure.
 #[must_use]
 #[inline]
 pub fn pressure_altitude(pressure_pa: f64) -> f64 {
     if pressure_pa <= 0.0 {
         return 0.0;
     }
-    let exponent = LAPSE_RATE * GAS_CONSTANT_AIR / G;
-    SEA_LEVEL_TEMPERATURE / LAPSE_RATE * (1.0 - (pressure_pa / SEA_LEVEL_PRESSURE).powf(exponent))
+    // Highest layer whose base pressure is at or above the given pressure.
+    let mut i = 0;
+    while i + 1 < ISA_LAYERS.len() && pressure_pa < ISA_LAYERS[i + 1].base_pressure {
+        i += 1;
+    }
+    let layer = &ISA_LAYERS[i];
+    let ratio = pressure_pa * layer.inv_base_pressure;
+    if layer.lapse == 0.0 {
+        layer.base_altitude + ratio.ln() * layer.inv_exponent
+    } else {
+        let t = layer.base_temperature * ratio.powf(layer.inv_exponent);
+        layer.base_altitude + (t - layer.base_temperature) * layer.inv_lapse
+    }
 }
 
 #[cfg(test)]
@@ -155,8 +260,8 @@ mod tests {
     fn sea_level_density_value() {
         let rho = standard_density(0.0);
         assert!(
-            (rho - 1.225).abs() < 0.01,
-            "sea level density should be ~1.225, got {rho}"
+            (rho - SEA_LEVEL_DENSITY).abs() < 1e-7,
+            "sea level density should be 1.225, got {rho}"
         );
     }
 
@@ -203,8 +308,8 @@ mod tests {
         let p = standard_pressure(h);
         let h_back = pressure_altitude(p);
         assert!(
-            (h_back - h).abs() < 10.0,
-            "pressure altitude roundtrip should be close, got {h_back}"
+            (h_back - h).abs() < 1e-6,
+            "pressure altitude roundtrip should be exact, got {h_back}"
         );
     }
 
@@ -213,10 +318,10 @@ mod tests {
     #[test]
     fn density_at_tropopause() {
         let rho = standard_density(11_000.0);
-        // ISA standard: ~0.3639 kg/m³ at 11km
+        // ISA standard: 0.36392 kg/m³ at 11 km
         assert!(
-            rho > 0.3 && rho < 0.4,
-            "tropopause density should be ~0.36, got {rho}"
+            (rho - 0.36392).abs() < 1e-5,
+            "tropopause density should be 0.36392, got {rho}"
         );
     }
 
@@ -270,15 +375,85 @@ mod tests {
     }
 
     #[test]
-    fn density_negative_temp_guard() {
-        // If temperature drops to zero (impossible physically but test the guard)
-        let rho = standard_density(1_000_000.0); // extreme altitude
-        assert!(rho >= 0.0, "density must never be negative");
+    fn far_above_model_top_is_isothermal_and_tiny() {
+        // Above 84.852 km the top layer is extended isothermally.
+        assert!((standard_temperature(1_000_000.0) - 186.946).abs() < 1e-9);
+        let rho = standard_density(1_000_000.0);
+        assert!((0.0..1e-30).contains(&rho), "got {rho}");
+    }
+
+    /// US Standard Atmosphere 1976 layer bases (geopotential): (h, T, P).
+    const US76_BASES: [(f64, f64, f64); 8] = [
+        (0.0, 288.15, 101_325.0),
+        (11_000.0, 216.65, 22_632.06),
+        (20_000.0, 216.65, 5_474.889),
+        (32_000.0, 228.65, 868.0187),
+        (47_000.0, 270.65, 110.9063),
+        (51_000.0, 270.65, 66.93887),
+        (71_000.0, 214.65, 3.956_420),
+        (84_852.0, 186.946, 0.373_383_6),
+    ];
+
+    #[test]
+    fn matches_us76_layer_bases() {
+        for (h, t_ref, p_ref) in US76_BASES {
+            let t = standard_temperature(h);
+            let p = standard_pressure(h);
+            assert!((t - t_ref).abs() < 1e-9, "T({h}) = {t}, expected {t_ref}");
+            assert!(
+                ((p - p_ref) / p_ref).abs() < 2e-5,
+                "P({h}) = {p}, expected {p_ref}"
+            );
+        }
+    }
+
+    #[test]
+    fn upper_stratosphere_values() {
+        // US76: 32 km → 228.65 K, ρ 0.013225; 47 km → 270.65 K; 50 km ρ 0.00097752
+        assert!((standard_density(32_000.0) - 0.013_225).abs() < 1e-6);
+        assert!((standard_density(50_000.0) - 0.000_977_52).abs() < 2e-8);
+        assert!((standard_temperature(25_000.0) - 221.65).abs() < 1e-9);
+        assert!((standard_temperature(40_000.0) - 251.05).abs() < 1e-9);
+        assert!((standard_temperature(60_000.0) - 245.45).abs() < 1e-9);
+        // Speed of sound at 32 km: √(1.4·R·228.65) = 303.13 m/s
+        assert!((speed_of_sound(standard_temperature(32_000.0)) - 303.13).abs() < 0.01);
+    }
+
+    #[test]
+    fn layers_are_continuous_at_boundaries() {
+        for (h, _, _) in US76_BASES.iter().skip(1) {
+            let below = standard_pressure(h - 1e-6);
+            let above = standard_pressure(h + 1e-6);
+            assert!(((below - above) / below).abs() < 1e-9, "P jumps at {h}");
+            let tb = standard_temperature(h - 1e-6);
+            let ta = standard_temperature(h + 1e-6);
+            assert!((tb - ta).abs() < 1e-6, "T jumps at {h}");
+        }
+    }
+
+    #[test]
+    fn pressure_altitude_inverts_every_layer() {
+        for h in [
+            -2_000.0, 0.0, 5_000.0, 11_000.0, 15_000.0, 20_000.0, 25_000.0, 32_000.0, 40_000.0,
+            47_000.0, 49_000.0, 51_000.0, 60_000.0, 71_000.0, 80_000.0, 84_852.0, 90_000.0,
+        ] {
+            let back = pressure_altitude(standard_pressure(h));
+            assert!((back - h).abs() < 1e-6, "{h} m → {back} m");
+        }
+    }
+
+    #[test]
+    fn nan_altitude_propagates() {
+        assert!(standard_temperature(f64::NAN).is_nan());
+        assert!(standard_pressure(f64::NAN).is_nan());
+        assert!(standard_density(f64::NAN).is_nan());
     }
 
     #[test]
     fn ideal_gas_law_at_multiple_altitudes() {
-        for h in [0.0, 1000.0, 5000.0, 10_000.0, 11_000.0] {
+        for h in [
+            0.0, 1000.0, 5000.0, 10_000.0, 11_000.0, 30_000.0, 60_000.0, 80_000.0,
+        ] {
             let t = standard_temperature(h);
             let p = standard_pressure(h);
             let rho = standard_density(h);
@@ -292,9 +467,9 @@ mod tests {
 
     #[test]
     fn standard_density_extreme_altitude() {
-        // Extremely high altitude where temp could be zero
+        // 100 km is above the 84.852 km model top: isothermal extension
         let rho = standard_density(100_000.0);
-        assert!(rho >= 0.0);
+        assert!(rho > 0.0 && rho < standard_density(84_852.0));
     }
 
     #[test]

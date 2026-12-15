@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{PavanError, Result};
 
-/// Vortex core cutoff to prevent singularity in Biot-Savart.
+/// Relative vortex core cutoff for Biot-Savart: a point whose perpendicular
+/// distance h from a vortex line is at most `√VORTEX_CORE_EPS` (= 1e-4) times
+/// its distance to the nearest end of the vortex is treated as on the line
+/// and induces nothing. Relative (not in m), so solutions do not depend on
+/// the wing's physical scale, and it also absorbs round-off for points that
+/// are collinear with a segment.
 const VORTEX_CORE_EPS: f64 = 1e-8;
-
-/// Far-field truncation length for semi-infinite trailing legs (chord-lengths).
-const TRAILING_LEG_FACTOR: f64 = 50.0;
 
 /// Minimum number of panels for a meaningful solve.
 const MIN_VLM_PANELS: usize = 2;
@@ -99,11 +101,65 @@ impl WingGeometry {
         self.span * self.span / s
     }
 
+    /// Mean aerodynamic chord of the linearly tapered planform (m):
+    /// MAC = ⅔ · c_root · (1 + λ + λ²) / (1 + λ), λ = c_tip / c_root.
+    ///
+    /// Equals the chord for a rectangular wing. Returns 0.0 for a
+    /// non-positive root chord.
+    #[must_use]
+    #[inline]
+    fn mean_aerodynamic_chord(&self) -> f64 {
+        let (cr, ct) = (self.root_chord, self.tip_chord);
+        if cr <= 0.0 || cr + ct <= 0.0 {
+            return 0.0;
+        }
+        (2.0 / 3.0) * (cr * cr + cr * ct + ct * ct) / (cr + ct)
+    }
+
     /// Total number of panels (both semi-spans × chordwise).
+    ///
+    /// Saturates at `usize::MAX` instead of overflowing.
     #[must_use]
     #[inline]
     pub fn total_panels(&self) -> usize {
-        2 * self.n_span * self.n_chord
+        self.n_span.saturating_mul(self.n_chord).saturating_mul(2)
+    }
+
+    /// Check that the planform can be solved: finite, positive span and
+    /// root chord, non-negative tip chord, finite angles, and a panel count
+    /// that matches `panel_count`.
+    fn validate(&self, panel_count: usize) -> Result<()> {
+        let finite = [
+            self.span,
+            self.root_chord,
+            self.tip_chord,
+            self.sweep_le_rad,
+            self.dihedral_rad,
+            self.twist_tip_rad,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite {
+            return Err(PavanError::InvalidGeometry(
+                "wing geometry contains a non-finite value".into(),
+            ));
+        }
+        if self.span <= 0.0 || self.root_chord <= 0.0 || self.tip_chord < 0.0 {
+            return Err(PavanError::InvalidGeometry(format!(
+                "wing needs span > 0, root chord > 0 and tip chord >= 0 \
+                 (span={}, root={}, tip={})",
+                self.span, self.root_chord, self.tip_chord
+            )));
+        }
+        let expected = self.total_panels();
+        if panel_count != expected {
+            return Err(PavanError::InvalidGeometry(format!(
+                "panel count {panel_count} does not match wing lattice \
+                 2 × {} × {} = {expected}; generate panels from this wing",
+                self.n_span, self.n_chord
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -134,7 +190,8 @@ pub struct VlmSolution {
     pub cl: f64,
     /// Induced drag coefficient.
     pub cdi: f64,
-    /// Pitching moment coefficient about root leading edge.
+    /// Pitching moment coefficient about the root leading edge (x = 0),
+    /// nose-up positive, referenced to the mean aerodynamic chord.
     pub cm: f64,
     /// Sectional lift coefficient per spanwise strip.
     pub span_cl: Vec<f64>,
@@ -148,25 +205,47 @@ pub struct VlmSolution {
 ///
 /// Creates a lattice of panels across both semi-spans, with bound vortices
 /// at 1/4 chord and control points at 3/4 chord (Pistolesi's theorem).
+/// Strips are evenly spaced, and the lattice is inset a quarter of a strip
+/// width from each tip (Hough's rule), which makes CL and span efficiency
+/// converge with few strips (within ~0.2% at 10 strips per semi-span).
+///
+/// Returns no panels if the lattice size overflows or cannot be allocated.
 #[must_use]
 pub fn generate_panels(wing: &WingGeometry) -> Vec<VlmPanel> {
-    let n_span_total = 2 * wing.n_span;
     let n_chord = wing.n_chord;
-    let n_total = n_span_total * n_chord;
-    let mut panels = Vec::with_capacity(n_total);
+    let Some((n_span_total, n_total)) = wing
+        .n_span
+        .checked_mul(2)
+        .and_then(|ns| ns.checked_mul(n_chord).map(|nt| (ns, nt)))
+    else {
+        tracing::warn!(
+            "VLM lattice {} × {} overflows usize; no panels generated",
+            wing.n_span,
+            n_chord
+        );
+        return Vec::new();
+    };
+    let mut panels = Vec::new();
+    if panels.try_reserve_exact(n_total).is_err() {
+        tracing::warn!("cannot allocate {n_total} VLM panels; no panels generated");
+        return panels;
+    }
 
     let half_span = wing.span * 0.5;
+    // Hough's quarter-panel tip inset: the lattice stops a quarter of a
+    // strip width inboard of each tip, L = (b/2)/(1 + 1/(2N)).
+    let lattice_half_span = half_span / (1.0 + 0.5 / n_span_total.max(1) as f64);
 
     for i_span in 0..n_span_total {
-        // Spanwise position: -half_span to +half_span
+        // Spanwise position: -lattice_half_span to +lattice_half_span
         let eta_left = (i_span as f64 / n_span_total as f64) * 2.0 - 1.0;
         let eta_right = ((i_span + 1) as f64 / n_span_total as f64) * 2.0 - 1.0;
-        let y_left = eta_left * half_span;
-        let y_right = eta_right * half_span;
+        let y_left = eta_left * lattice_half_span;
+        let y_right = eta_right * lattice_half_span;
 
         // Interpolate chord and twist at each spanwise station
-        let frac_left = eta_left.abs();
-        let frac_right = eta_right.abs();
+        let frac_left = y_left.abs() / half_span;
+        let frac_right = y_right.abs() / half_span;
         let chord_left = wing.root_chord + (wing.tip_chord - wing.root_chord) * frac_left;
         let chord_right = wing.root_chord + (wing.tip_chord - wing.root_chord) * frac_right;
 
@@ -281,20 +360,25 @@ pub fn biot_savart_segment(p: DVec3, a: DVec3, b: DVec3) -> DVec3 {
     let r2 = p - b;
     let r0 = b - a;
 
+    let r0_sq = r0.length_squared();
+    if r0_sq <= 0.0 {
+        // Zero-length segment induces nothing.
+        return DVec3::ZERO;
+    }
+
     let cross = r1.cross(r2);
     let cross_sq = cross.length_squared();
 
-    // Core cutoff: avoid singularity when p is on the vortex line
-    if cross_sq < VORTEX_CORE_EPS {
+    // Core cutoff: avoid the singularity when p is on the vortex line.
+    // |r1 × r2| = |r0|·h, so this tests h ≤ √VORTEX_CORE_EPS · min(|r1|, |r2|)
+    // (scale-free). Past this test h > 0, so |r1| and |r2| are non-zero below.
+    let r_min_sq = r1.length_squared().min(r2.length_squared());
+    if cross_sq <= VORTEX_CORE_EPS * r0_sq * r_min_sq {
         return DVec3::ZERO;
     }
 
     let r1_len = r1.length();
     let r2_len = r2.length();
-
-    if r1_len < VORTEX_CORE_EPS || r2_len < VORTEX_CORE_EPS {
-        return DVec3::ZERO;
-    }
 
     // Biot-Savart: V = Γ/(4π) · (r1×r2)/|r1×r2|² · r0·(r1/|r1| - r2/|r2|)
     let dot_factor = r0.dot(r1 / r1_len - r2 / r2_len);
@@ -302,27 +386,40 @@ pub fn biot_savart_segment(p: DVec3, a: DVec3, b: DVec3) -> DVec3 {
     (1.0 / (4.0 * PI)) * cross * (dot_factor / cross_sq)
 }
 
+/// Velocity induced at `p` by a semi-infinite vortex line (unit circulation)
+/// that starts at `a` and runs to infinity along the unit vector `dir`.
+///
+/// V = (1/4π) · (û × r) / |û × r|² · (1 + û·r/|r|), r = p − a: the limit of
+/// [`biot_savart_segment`] as the far end goes to infinity, with the same
+/// relative core cutoff (h ≤ 1e-4·|r|).
+#[inline]
+fn semi_infinite_vortex(p: DVec3, a: DVec3, dir: DVec3) -> DVec3 {
+    let r = p - a;
+    let cross = dir.cross(r);
+    let cross_sq = cross.length_squared();
+    let r_sq = r.length_squared();
+    if cross_sq <= VORTEX_CORE_EPS * r_sq {
+        return DVec3::ZERO;
+    }
+    let cos_theta = dir.dot(r) / r_sq.sqrt();
+    cross * ((1.0 + cos_theta) / (4.0 * PI * cross_sq))
+}
+
 /// Induced velocity from a horseshoe vortex (unit circulation) at a control point.
 ///
-/// Horseshoe = bound segment + two trailing semi-infinite legs extending downstream (+x).
+/// Horseshoe = bound segment + two semi-infinite trailing legs running
+/// downstream (+x), evaluated exactly (no far-field truncation).
 #[inline]
-fn horseshoe_influence(panel: &VlmPanel, control: DVec3, far_field: f64) -> DVec3 {
+fn horseshoe_influence(panel: &VlmPanel, control: DVec3) -> DVec3 {
     let a = panel.bound[0]; // left end of bound vortex
     let b = panel.bound[1]; // right end of bound vortex
 
-    // Trailing leg direction: downstream (+x)
-    let trail = DVec3::new(far_field, 0.0, 0.0);
-
-    // Left trailing leg: from far upstream-left to bound-left (semi-infinite, approximated)
-    let left_far = a + trail;
-    let v_left = biot_savart_segment(control, left_far, a);
-
-    // Bound segment: from left to right
+    // Left leg runs from +∞ in to `a`: the negative of a leg leaving `a`.
+    let v_left = -semi_infinite_vortex(control, a, DVec3::X);
+    // Bound segment: from left to right.
     let v_bound = biot_savart_segment(control, a, b);
-
-    // Right trailing leg: from bound-right to far downstream-right
-    let right_far = b + trail;
-    let v_right = biot_savart_segment(control, b, right_far);
+    // Right leg runs from `b` out to +∞.
+    let v_right = semi_infinite_vortex(control, b, DVec3::X);
 
     v_left + v_bound + v_right
 }
@@ -338,7 +435,6 @@ fn vlm_post_process(
     let s_ref = wing.reference_area();
     let q_inf = 0.5 * v_inf * v_inf;
     let ar = wing.aspect_ratio();
-    let half_span = wing.span * 0.5;
     let n_span_total = 2 * wing.n_span;
     let n_chord = wing.n_chord;
 
@@ -354,6 +450,7 @@ fn vlm_post_process(
     let mut cl_total = 0.0;
     let mut cm_total = 0.0;
     let mut span_cl = Vec::with_capacity(n_span_total);
+    let c_ref = wing.mean_aerodynamic_chord();
 
     for i_span in 0..n_span_total {
         let idx0 = i_span * n_chord;
@@ -370,9 +467,14 @@ fn vlm_post_process(
         let dcl = strip_gamma[i_span] * dy * v_inf / (q_inf * s_ref);
         cl_total += dcl;
 
-        let x_cp = panels[idx0].control_point.x;
-        let mac = 0.5 * (wing.root_chord + wing.tip_chord);
-        cm_total -= x_cp * dcl / mac;
+        // Each panel's lift acts at its bound vortex (1/4 panel chord), not at
+        // its control point: sum the moment panel by panel about x = 0.
+        for ic in 0..n_chord {
+            let panel = &panels[idx0 + ic];
+            let x_bound = 0.5 * (panel.bound[0].x + panel.bound[1].x);
+            let dcl_panel = gamma[idx0 + ic] * dy * v_inf / (q_inf * s_ref);
+            cm_total -= x_bound * dcl_panel / c_ref;
+        }
     }
 
     // Induced drag via Trefftz plane trailing vortex sheet
@@ -383,11 +485,12 @@ fn vlm_post_process(
     }
     trail_gamma.push(-strip_gamma[n_span_total - 1]);
 
+    // Trailing vortices leave the strip edges (the bound-vortex endpoints).
     let mut trail_y = Vec::with_capacity(n_span_total + 1);
-    for j in 0..=n_span_total {
-        let eta = (j as f64 / n_span_total as f64) * 2.0 - 1.0;
-        trail_y.push(eta * half_span);
+    for i_span in 0..n_span_total {
+        trail_y.push(panels[i_span * n_chord].bound[0].y);
     }
+    trail_y.push(panels[(n_span_total - 1) * n_chord].bound[1].y);
 
     let mut cdi_total = 0.0;
     for i_span in 0..n_span_total {
@@ -421,6 +524,22 @@ fn vlm_post_process(
     }
 }
 
+/// Shared input checks for [`solve`] and [`solve_multi`].
+fn validate_solve_inputs(panels: &[VlmPanel], wing: &WingGeometry, v_inf: f64) -> Result<()> {
+    let n = panels.len();
+    if n < MIN_VLM_PANELS {
+        return Err(PavanError::InvalidGeometry(format!(
+            "need at least {MIN_VLM_PANELS} VLM panels, got {n}"
+        )));
+    }
+    if !(v_inf.is_finite() && v_inf > 0.0) {
+        return Err(PavanError::InvalidVelocity(format!(
+            "freestream velocity must be positive and finite, got {v_inf}"
+        )));
+    }
+    wing.validate(n)
+}
+
 /// Solve the VLM for a single angle of attack.
 ///
 /// Panels should be generated from [`generate_panels`]. Freestream velocity
@@ -433,18 +552,12 @@ pub fn solve(
     v_inf: f64,
 ) -> Result<VlmSolution> {
     let n = panels.len();
-    if n < MIN_VLM_PANELS {
-        return Err(PavanError::InvalidGeometry(format!(
-            "need at least {MIN_VLM_PANELS} VLM panels, got {n}"
+    validate_solve_inputs(panels, wing, v_inf)?;
+    if !alpha_rad.is_finite() {
+        return Err(PavanError::InvalidAngle(format!(
+            "angle of attack must be finite, got {alpha_rad}"
         )));
     }
-    if v_inf <= 0.0 {
-        return Err(PavanError::InvalidVelocity(
-            "freestream velocity must be positive".into(),
-        ));
-    }
-
-    let far_field = wing.root_chord * TRAILING_LEG_FACTOR;
 
     // Freestream velocity vector
     let v_free = DVec3::new(v_inf * alpha_rad.cos(), 0.0, v_inf * alpha_rad.sin());
@@ -455,7 +568,7 @@ pub fn solve(
 
     for i in 0..n {
         for j in 0..n {
-            let v_ind = horseshoe_influence(&panels[j], panels[i].control_point, far_field);
+            let v_ind = horseshoe_influence(&panels[j], panels[i].control_point);
             matrix[i][j] = v_ind.dot(panels[i].normal);
         }
         rhs[i] = -v_free.dot(panels[i].normal);
@@ -481,24 +594,18 @@ pub fn solve_multi(
     v_inf: f64,
 ) -> Result<Vec<VlmSolution>> {
     let n = panels.len();
-    if n < MIN_VLM_PANELS {
-        return Err(PavanError::InvalidGeometry(format!(
-            "need at least {MIN_VLM_PANELS} VLM panels, got {n}"
+    validate_solve_inputs(panels, wing, v_inf)?;
+    if let Some(bad) = alphas.iter().find(|a| !a.is_finite()) {
+        return Err(PavanError::InvalidAngle(format!(
+            "angle of attack must be finite, got {bad}"
         )));
     }
-    if v_inf <= 0.0 {
-        return Err(PavanError::InvalidVelocity(
-            "freestream velocity must be positive".into(),
-        ));
-    }
-
-    let far_field = wing.root_chord * TRAILING_LEG_FACTOR;
 
     // Build influence matrix (angle-independent)
     let mut matrix: Vec<Vec<f64>> = vec![vec![0.0; n]; n];
     for i in 0..n {
         for j in 0..n {
-            let v_ind = horseshoe_influence(&panels[j], panels[i].control_point, far_field);
+            let v_ind = horseshoe_influence(&panels[j], panels[i].control_point);
             matrix[i][j] = v_ind.dot(panels[i].normal);
         }
     }
@@ -634,11 +741,12 @@ mod tests {
     fn rectangular_wing_ar6_at_5deg() {
         let (wing, panels) = rect_wing(10, 2);
         let sol = solve(&panels, &wing, 5.0_f64.to_radians(), 1.0).expect("solve");
-        // Finite wing CL < 2D Cl (0.55). For AR=6, CL ≈ 0.35-0.50
+        // Converged lattice for a flat rectangular AR 6 wing: CL_α ≈ 4.18/rad
+        // (lifting-surface theory gives ≈ 4.1–4.2) → CL(5°) ≈ 0.365.
+        let cl_alpha = sol.cl / 5.0_f64.to_radians();
         assert!(
-            sol.cl > 0.2 && sol.cl < 0.6,
-            "AR=6 wing at 5° should have CL in [0.2, 0.6], got {}",
-            sol.cl
+            (cl_alpha - 4.18).abs() < 0.05,
+            "AR=6 rectangular CL_α should be ~4.18/rad, got {cl_alpha}"
         );
     }
 
@@ -678,10 +786,11 @@ mod tests {
     fn oswald_efficiency_reasonable() {
         let (wing, panels) = rect_wing(10, 2);
         let sol = solve(&panels, &wing, 5.0_f64.to_radians(), 1.0).expect("solve");
-        // Rectangular wing: e ≈ 0.7-1.0
+        // Rectangular AR 6 wing: span efficiency ≈ 0.985, and never above 1
+        // for a planar wing (Munk).
         assert!(
-            sol.oswald_efficiency > 0.5 && sol.oswald_efficiency < 1.5,
-            "Oswald e should be reasonable, got {}",
+            (0.975..1.0).contains(&sol.oswald_efficiency),
+            "Oswald e should be ~0.985, got {}",
             sol.oswald_efficiency
         );
     }
@@ -691,6 +800,108 @@ mod tests {
         let (wing, panels) = rect_wing(10, 2);
         let sol = solve(&panels, &wing, 5.0_f64.to_radians(), 1.0).expect("solve");
         assert_eq!(sol.span_cl.len(), 2 * 10);
+    }
+
+    #[test]
+    fn span_efficiency_never_exceeds_one_and_converges() {
+        let alpha = 5.0_f64.to_radians();
+        let mut last: Option<f64> = None;
+        for n_span in [5, 10, 20, 40] {
+            let wing = WingGeometry::rectangular(6.0, 1.0, n_span, 1);
+            let sol = solve(&generate_panels(&wing), &wing, alpha, 1.0).expect("solve");
+            assert!(sol.oswald_efficiency < 1.0, "e = {}", sol.oswald_efficiency);
+            if let Some(prev) = last {
+                assert!(((sol.cl - prev) / prev).abs() < 0.01, "CL not converged");
+            }
+            last = Some(sol.cl);
+        }
+    }
+
+    #[test]
+    fn near_elliptic_taper_has_high_span_efficiency() {
+        // Taper ratio ~0.4 is close to elliptic loading for an unswept wing
+        let wing = WingGeometry::tapered(8.0, 1.43, 0.57, 20, 1);
+        let sol = solve(&generate_panels(&wing), &wing, 0.08, 1.0).expect("solve");
+        assert!(
+            (0.985..1.0).contains(&sol.oswald_efficiency),
+            "e = {}",
+            sol.oswald_efficiency
+        );
+    }
+
+    #[test]
+    fn moment_about_root_le_is_quarter_chord_for_one_chordwise_panel() {
+        let (wing, panels) = rect_wing(10, 1);
+        let sol = solve(&panels, &wing, 5.0_f64.to_radians(), 1.0).expect("solve");
+        // All lift acts on the bound vortices at c/4: Cm_LE = −CL/4
+        assert!(
+            (sol.cm / sol.cl + 0.25).abs() < 1e-9,
+            "Cm/CL should be -0.25, got {}",
+            sol.cm / sol.cl
+        );
+    }
+
+    #[test]
+    fn solution_is_independent_of_physical_scale() {
+        let alpha = 5.0_f64.to_radians();
+        let solve_at = |scale: f64| {
+            let wing = WingGeometry::rectangular(6.0 * scale, 1.0 * scale, 10, 4);
+            solve(&generate_panels(&wing), &wing, alpha, 30.0).expect("solve")
+        };
+        let base = solve_at(1.0);
+        for scale in [1e-3, 1e-2, 1e2] {
+            let s = solve_at(scale);
+            assert!((s.cl - base.cl).abs() < 1e-9, "CL at scale {scale}");
+            assert!((s.cdi - base.cdi).abs() < 1e-9, "CDi at scale {scale}");
+            assert!((s.cm - base.cm).abs() < 1e-9, "Cm at scale {scale}");
+        }
+    }
+
+    #[test]
+    fn mismatched_or_degenerate_wing_errors_instead_of_panicking() {
+        let (_, panels) = rect_wing(10, 2);
+        let other = WingGeometry::rectangular(6.0, 1.0, 5, 2);
+        assert!(matches!(
+            solve(&panels, &other, 0.05, 1.0),
+            Err(PavanError::InvalidGeometry(_))
+        ));
+        assert!(solve_multi(&panels, &other, &[0.05], 1.0).is_err());
+        let zero_span = WingGeometry::rectangular(0.0, 1.0, 10, 2);
+        assert!(solve(&panels, &zero_span, 0.05, 1.0).is_err());
+        let (wing, _) = rect_wing(10, 2);
+        assert!(matches!(
+            solve(&panels, &wing, f64::NAN, 1.0),
+            Err(PavanError::InvalidAngle(_))
+        ));
+        assert!(solve(&panels, &wing, 0.05, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn overflowing_lattice_generates_no_panels() {
+        let wing = WingGeometry::rectangular(6.0, 1.0, usize::MAX, 2);
+        assert!(generate_panels(&wing).is_empty());
+        assert_eq!(wing.total_panels(), usize::MAX);
+    }
+
+    #[test]
+    fn biot_savart_magnitude() {
+        // Unit segment, point 1 m off its midpoint: V = (1/4π)·2·(0.5/√1.25)
+        let v = biot_savart_segment(
+            DVec3::new(0.5, 1.0, 0.0),
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.0, 0.0, 0.0),
+        );
+        let expected = (1.0 / (4.0 * PI)) * 2.0 * (0.5 / 1.25_f64.sqrt());
+        assert!((v.z - expected).abs() < 1e-12, "got {}", v.z);
+    }
+
+    #[test]
+    fn semi_infinite_leg_matches_long_segment() {
+        let p = DVec3::new(0.3, 0.7, 0.2);
+        let a = DVec3::new(0.0, 0.0, 0.0);
+        let exact = semi_infinite_vortex(p, a, DVec3::X);
+        let long = biot_savart_segment(p, a, DVec3::new(1e7, 0.0, 0.0));
+        assert!((exact - long).length() < 1e-9, "{exact:?} vs {long:?}");
     }
 
     #[test]

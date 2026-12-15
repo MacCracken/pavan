@@ -54,15 +54,22 @@ pub struct TrimSolution {
 
 /// Neutral point location as fraction of MAC.
 ///
-/// x_np = x_ac - Cm_α / CL_α.
-/// Where x_ac is the aerodynamic center (typically 0.25 for thin airfoils).
+/// x_np = x_ref − Cm_α / CL_α, where Cm_α is the pitch-moment slope taken
+/// **about `x_ref`** (fraction of MAC) and CL_α the airplane lift slope.
+///
+/// [`cm_alpha`] returns Cm_α about the CG, so pass the same `x_cg` here; the
+/// result is then independent of CG position and equals the classic
+/// x_ac,w + η·V_H·(CL_α,t / CL_α,w)·(1 − dε/dα). Passing the wing aerodynamic
+/// centre together with a CG-referenced Cm_α is wrong by (x_cg − x_ac).
+///
+/// Returns `x_ref` when CL_α is zero.
 #[must_use]
 #[inline]
-pub fn neutral_point(cl_alpha: f64, cm_alpha: f64, x_ac: f64) -> f64 {
+pub fn neutral_point(cl_alpha: f64, cm_alpha: f64, x_ref: f64) -> f64 {
     if cl_alpha.abs() < f64::EPSILON {
-        return x_ac;
+        return x_ref;
     }
-    x_ac - cm_alpha / cl_alpha
+    x_ref - cm_alpha / cl_alpha
 }
 
 /// Static margin: (x_np - x_cg) / MAC. Positive = stable.
@@ -100,7 +107,8 @@ pub fn cm_alpha(
 
 /// Flap effectiveness factor τ from thin airfoil theory.
 ///
-/// τ = 1 - (θ_f - sin(θ_f)) / π, where θ_f = arccos(1 - 2·cf/c).
+/// τ = 1 - (θ_f - sin(θ_f)) / π, where θ_f = arccos(2·cf/c − 1) is the
+/// Glauert angle of the hinge line at x/c = 1 − cf/c.
 /// cf/c is the flap chord fraction (0 to 1).
 #[must_use]
 #[inline]
@@ -138,6 +146,14 @@ pub fn elevator_effectiveness(
 /// Linear system:
 /// - CL = CL_α · α → α = CL_req / CL_α
 /// - Cm = Cm_0 + Cm_α · α + Cm_δe · δe = 0 → δe = -(Cm_0 + Cm_α · α) / Cm_δe
+///
+/// α is measured from the zero-lift line (no CL₀ term), and the lift of the
+/// elevator deflection itself (CL_δe) is neglected.
+///
+/// # Errors
+///
+/// [`PavanError::ComputationError`] if any input is not finite, or CL_α or
+/// Cm_δe is zero.
 pub fn trim(
     cl_required: f64,
     cm_0: f64,
@@ -145,6 +161,14 @@ pub fn trim(
     cm_delta_e: f64,
     cl_alpha_val: f64,
 ) -> Result<TrimSolution> {
+    if ![cl_required, cm_0, cm_alpha_val, cm_delta_e, cl_alpha_val]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(PavanError::ComputationError(
+            "trim inputs must be finite".into(),
+        ));
+    }
     if cl_alpha_val.abs() < f64::EPSILON {
         return Err(PavanError::ComputationError(
             "zero lift curve slope: cannot trim".into(),
@@ -194,9 +218,15 @@ pub fn trim_at_speed(
         ));
     }
 
+    if !(weight_n.is_finite() && velocity.is_finite() && altitude.is_finite()) {
+        return Err(PavanError::ComputationError(
+            "weight, velocity and altitude must be finite".into(),
+        ));
+    }
+
     let rho = atmosphere::standard_density(altitude);
     let q = atmosphere::dynamic_pressure(rho, velocity);
-    if q <= 0.0 {
+    if !(q > 0.0 && q.is_finite()) {
         return Err(PavanError::ComputationError("zero dynamic pressure".into()));
     }
 
@@ -216,6 +246,28 @@ mod tests {
         // x_np = 0.25 - (-0.5)/5.0 = 0.25 + 0.1 = 0.35
         let xnp = neutral_point(5.0, -0.5, 0.25);
         assert!((xnp - 0.35).abs() < 0.001, "x_np should be 0.35, got {xnp}");
+    }
+
+    #[test]
+    fn neutral_point_from_cm_alpha_is_independent_of_cg() {
+        // a_w=5, x_ac=0.25, V_H=0.7, a_t=4, η=0.9, dε/dα=0.4:
+        // x_np = 0.25 + 0.9·0.7·(4/5)·0.6 = 0.5524
+        for x_cg in [0.20, 0.25, 0.30, 0.35] {
+            let cma = cm_alpha(5.0, 0.25, x_cg, 0.7, 4.0, 0.9, 0.4);
+            let xnp = neutral_point(5.0, cma, x_cg);
+            assert!(
+                (xnp - 0.5524).abs() < 1e-12,
+                "x_np should be 0.5524 for x_cg={x_cg}, got {xnp}"
+            );
+            assert!((static_margin(xnp, x_cg) - (0.5524 - x_cg)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn trim_rejects_non_finite_inputs() {
+        assert!(trim(f64::NAN, 0.05, -0.5, -1.0, 5.0).is_err());
+        assert!(trim(0.5, 0.05, -0.5, -1.0, f64::NAN).is_err());
+        assert!(trim_at_speed(10_000.0, 50.0, f64::NAN, 16.0, 0.05, -0.5, -1.0, 5.0).is_err());
     }
 
     #[test]

@@ -33,6 +33,26 @@ fn bench_pressure_altitude(c: &mut Criterion) {
     });
 }
 
+fn bench_standard_density_upper(c: &mut Criterion) {
+    // 35 km: third ISA layer (+2.8 K/km gradient), exercises the layer search
+    c.bench_function("atmosphere/standard_density_35km", |b| {
+        b.iter(|| pavan::atmosphere::standard_density(black_box(35_000.0)));
+    });
+}
+
+fn bench_standard_density_stratosphere(c: &mut Criterion) {
+    // 15 km: isothermal lower stratosphere (was a recomputed powf + exp)
+    c.bench_function("atmosphere/standard_density_15km", |b| {
+        b.iter(|| pavan::atmosphere::standard_density(black_box(15_000.0)));
+    });
+}
+
+fn bench_pressure_altitude_stratosphere(c: &mut Criterion) {
+    c.bench_function("atmosphere/pressure_altitude_stratosphere", |b| {
+        b.iter(|| pavan::atmosphere::pressure_altitude(black_box(5_000.0)));
+    });
+}
+
 fn bench_mach_number(c: &mut Criterion) {
     c.bench_function("atmosphere/mach_number", |b| {
         b.iter(|| pavan::atmosphere::mach_number(black_box(250.0), black_box(288.15)));
@@ -264,6 +284,9 @@ criterion_group!(
     bench_standard_pressure,
     bench_pressure_altitude,
     bench_mach_number,
+    bench_standard_density_upper,
+    bench_standard_density_stratosphere,
+    bench_pressure_altitude_stratosphere,
     // coefficients
     bench_lift_coefficient,
     bench_drag_coefficient,
@@ -305,6 +328,8 @@ criterion_group!(
     bench_isentropic_ratios,
     bench_normal_shock,
     bench_oblique_shock_angle,
+    bench_oblique_shock_angle_strong,
+    bench_max_deflection_angle,
     bench_prandtl_meyer,
     bench_fanno,
     bench_mach_from_area_ratio,
@@ -360,6 +385,25 @@ fn bench_oblique_shock_angle(c: &mut Criterion) {
                 black_box(false),
             )
         });
+    });
+}
+
+fn bench_oblique_shock_angle_strong(c: &mut Criterion) {
+    c.bench_function("compressible/oblique_shock_angle_strong", |b| {
+        b.iter(|| {
+            pavan::compressible::oblique_shock_angle(
+                black_box(2.0),
+                black_box(0.1745),
+                black_box(1.4),
+                black_box(true),
+            )
+        });
+    });
+}
+
+fn bench_max_deflection_angle(c: &mut Criterion) {
+    c.bench_function("compressible/max_deflection_angle_m2", |b| {
+        b.iter(|| pavan::compressible::max_deflection_angle(black_box(2.0), black_box(1.4)));
     });
 }
 

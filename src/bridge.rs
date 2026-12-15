@@ -28,15 +28,17 @@ pub fn altitude_to_flight_conditions(altitude_m: f64) -> (f64, f64, f64) {
     (rho, p, t)
 }
 
-/// Convert atmospheric wind speed (m/s) and aircraft velocity (m/s)
-/// to effective airspeed (m/s).
+/// Airspeed (m/s) of a vehicle moving at `ground_speed_ms` along its track
+/// into a wind component `headwind_ms`: V_air = V_ground + V_headwind.
 ///
-/// For headwind: effective = TAS + headwind.
-/// `headwind_ms`: positive = headwind, negative = tailwind.
+/// `headwind_ms`: positive = headwind, negative = tailwind. The input is the
+/// **ground** speed: a true airspeed already includes the wind and must not
+/// be passed here. (The result is the true airspeed, not the equivalent
+/// airspeed TAS·√σ.)
 #[must_use]
 #[inline]
-pub fn wind_to_effective_airspeed(true_airspeed_ms: f64, headwind_ms: f64) -> f64 {
-    true_airspeed_ms + headwind_ms
+pub fn wind_to_effective_airspeed(ground_speed_ms: f64, headwind_ms: f64) -> f64 {
+    ground_speed_ms + headwind_ms
 }
 
 // ── Pravash bridges (fluid dynamics) ───────────────────────────────────────
@@ -44,10 +46,13 @@ pub fn wind_to_effective_airspeed(true_airspeed_ms: f64, headwind_ms: f64) -> f6
 /// Convert surface pressure coefficient (Cp) distribution to a net
 /// pressure force per unit span (N/m).
 ///
-/// Integrates Cp around the airfoil using the trapezoidal rule.
+/// Sums the constant-Cp panel contributions F_y = −Σ Cp·q·n_y·ℓ (pressure
+/// acts against the outward normal). This is the force along the y axis of
+/// the panel geometry — lift when x is aligned with the freestream.
 /// `cp_values`: Cp at each panel, `panel_lengths`: length of each panel,
 /// `panel_normals_y`: y-component of each panel's outward normal.
-/// `dynamic_pressure`: q = 0.5 × ρ × V².
+/// `dynamic_pressure`: q = 0.5 × ρ × V². If the slices differ in length,
+/// only the first `min(len)` panels are summed.
 #[must_use]
 pub fn cp_to_lift_per_span(
     cp_values: &[f64],
@@ -90,6 +95,10 @@ pub fn flow_to_reynolds(
 ///
 /// Based on Lighthill's analogy: P ∝ ρ × V⁸ / c⁵.
 /// `turbulent_intensity`: fraction (typically 0.01–0.1).
+///
+/// The proportionality constant is not calibrated: use the result for
+/// relative levels (dB differences between conditions), not absolute SPL.
+/// Returns 0.0 when the estimated power is zero or the inputs are invalid.
 #[must_use]
 pub fn flow_to_aeroacoustic_power_db(
     velocity_ms: f64,
@@ -138,6 +147,10 @@ pub fn mach_to_shock_noise_db(mach: f64) -> f64 {
 ///
 /// T_stag = T_static × (1 + (γ-1)/2 × M²)
 /// Heat flux ≈ h × (T_stag - T_wall) where h is convective coefficient.
+///
+/// Using T₀ gives an upper bound: a boundary layer drives heating with the
+/// adiabatic-wall (recovery) temperature T_aw = T·(1 + r·(γ−1)/2·M²),
+/// r ≈ 0.85 (laminar) – 0.89 (turbulent). Pass T_aw for a closer estimate.
 #[must_use]
 #[inline]
 pub fn stagnation_to_heat_flux(

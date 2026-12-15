@@ -3,6 +3,11 @@
 //! Solves for pressure distribution, lift, drag, and moment coefficients
 //! using constant-strength source panels with a uniform vortex distribution
 //! and the Kutta condition at the trailing edge.
+//!
+//! Coordinates are chord-normalized: the leading edge at x = 0 and the
+//! trailing edge at x = 1 (as [`crate::airfoil::NacaProfile::surface_coordinates`]
+//! produces). Coefficients are referenced to unit chord and Cm is taken
+//! about x = 0.25, so other chords must be scaled to 1 first.
 
 use std::f64::consts::PI;
 
@@ -41,7 +46,9 @@ pub struct PanelSolution {
     pub cm: f64,
     /// Pressure coefficient at each panel center.
     pub cp: Vec<f64>,
-    /// Total vortex strength (circulation).
+    /// Uniform vortex-sheet strength per unit length (counter-clockwise
+    /// positive, freestream speed 1). Total circulation is `gamma` × the
+    /// panel perimeter, and Cl = −2 × that (negative γ means positive lift).
     pub gamma: f64,
 }
 
@@ -89,7 +96,7 @@ pub fn panels_from_surface(upper: &SurfacePoints, lower: &SurfacePoints) -> Vec<
 
         let tx = dx / len;
         let ty = dy / len;
-        // Outward normal: for clockwise ordering, normal points outward (right of tangent)
+        // Outward normal: for counter-clockwise ordering, the right of the tangent is outward
         let nx = ty;
         let ny = -tx;
 
@@ -202,8 +209,10 @@ fn panel_post_process(
         cn += cp_i * dx;
         ca -= cp_i * dy;
 
-        // Moment about quarter-chord: Cm = -∮ Cp·(x - 0.25)·dx (nose-up positive)
-        cm -= cp_i * (panels[i].center.0 - 0.25) * dx;
+        // Moment about quarter-chord, nose-up positive, from both the normal
+        // and the axial pressure force: Cm = -∮ Cp·[(x - 0.25)·dx + y·dy]
+        let (cx, cy) = panels[i].center;
+        cm -= cp_i * ((cx - 0.25) * dx + cy * dy);
     }
 
     let (cl, cd) = crate::forces::body_to_wind(cn, ca, alpha_rad);
@@ -217,17 +226,70 @@ fn panel_post_process(
     }
 }
 
+/// Twice the signed area enclosed by the panel loop (shoelace), closed
+/// across the trailing-edge gap. Positive for counter-clockwise panels.
+fn signed_area_x2(panels: &[Panel]) -> f64 {
+    let mut a2: f64 = panels
+        .iter()
+        .map(|p| p.start.0 * p.end.1 - p.end.0 * p.start.1)
+        .sum();
+    if let (Some(first), Some(last)) = (panels.first(), panels.last()) {
+        a2 += last.end.0 * first.start.1 - first.start.0 * last.end.1;
+    }
+    a2
+}
+
+/// Shared geometry checks for [`solve`] and [`solve_multi`].
+fn validate_panels(panels: &[Panel]) -> Result<()> {
+    let n = panels.len();
+    if n < MIN_PANELS {
+        return Err(PavanError::InvalidGeometry(format!(
+            "need at least {MIN_PANELS} panels, got {n}"
+        )));
+    }
+    let perimeter: f64 = panels.iter().map(|p| p.length).sum();
+    let a2 = signed_area_x2(panels);
+    if !(perimeter.is_finite() && a2.is_finite()) {
+        return Err(PavanError::InvalidGeometry(
+            "panel geometry contains non-finite coordinates".into(),
+        ));
+    }
+    // A closed body has area of order thickness × chord; a zero-thickness
+    // (flat-plate) or self-cancelling loop cannot carry this source model.
+    if a2.abs() < 1e-9 * perimeter * perimeter {
+        return Err(PavanError::InvalidGeometry(
+            "panels enclose no area (zero-thickness body)".into(),
+        ));
+    }
+    if a2 < 0.0 {
+        return Err(PavanError::InvalidGeometry(
+            "panels run clockwise (normals point inward); build them with \
+             panels_from_surface(upper, lower)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Solve the Hess-Smith panel method for a single angle of attack.
 ///
 /// Panels should be generated from [`panels_from_surface`]. The angle of attack
 /// is in radians. Freestream velocity is normalized to 1.
 ///
 /// Returns a [`PanelSolution`] with Cl, Cd, Cm, Cp distribution, and circulation.
+///
+/// # Errors
+///
+/// - [`PavanError::InvalidGeometry`] for fewer than 4 panels, non-finite
+///   coordinates, a zero-area (zero-thickness) body, or clockwise panels.
+/// - [`PavanError::InvalidAngle`] for a non-finite angle of attack.
+/// - [`PavanError::ComputationError`] if the influence system is singular.
 pub fn solve(panels: &[Panel], alpha_rad: f64) -> Result<PanelSolution> {
     let n = panels.len();
-    if n < MIN_PANELS {
-        return Err(PavanError::InvalidGeometry(format!(
-            "need at least {MIN_PANELS} panels, got {n}"
+    validate_panels(panels)?;
+    if !alpha_rad.is_finite() {
+        return Err(PavanError::InvalidAngle(format!(
+            "angle of attack must be finite, got {alpha_rad}"
         )));
     }
 
@@ -302,11 +364,16 @@ pub fn solve(panels: &[Panel], alpha_rad: f64) -> Result<PanelSolution> {
 ///
 /// The influence matrix is decomposed once (LU) and reused for each angle,
 /// since only the RHS changes with angle of attack.
+///
+/// # Errors
+///
+/// As for [`solve`]; any non-finite angle fails the whole call.
 pub fn solve_multi(panels: &[Panel], alphas: &[f64]) -> Result<Vec<PanelSolution>> {
     let n = panels.len();
-    if n < MIN_PANELS {
-        return Err(PavanError::InvalidGeometry(format!(
-            "need at least {MIN_PANELS} panels, got {n}"
+    validate_panels(panels)?;
+    if let Some(bad) = alphas.iter().find(|a| !a.is_finite()) {
+        return Err(PavanError::InvalidAngle(format!(
+            "angle of attack must be finite, got {bad}"
         )));
     }
 
@@ -396,7 +463,7 @@ mod tests {
     #[test]
     fn panels_from_surface_count() {
         let panels = naca0012_panels(50);
-        // ~2*(50-1) panels (upper + lower, minus shared LE point, plus closing panel)
+        // 2*(50-1) panels (upper + lower, minus the shared LE point; open TE)
         assert!(
             panels.len() > 80,
             "should have ~98 panels, got {}",
@@ -470,12 +537,70 @@ mod tests {
         let panels = naca0012_panels(100);
         let alpha = 5.0_f64.to_radians();
         let sol = solve(&panels, alpha).expect("solve");
-        // Thin airfoil theory: Cl ≈ 0.55. Panel method should be close.
+        // Inviscid 12% section: Cl ≈ 2π·sin α·(1 + 0.77·t/c) = 0.599
         assert!(
-            (sol.cl - 0.55).abs() < 0.10,
-            "NACA 0012 at 5° Cl should be ~0.55, got {}",
+            (sol.cl - 0.599).abs() < 0.01,
+            "NACA 0012 at 5° Cl should be ~0.60, got {}",
             sol.cl
         );
+        // Symmetric section: aerodynamic centre near c/4, so Cm_c/4 ≈ 0
+        assert!(sol.cm.abs() < 0.01, "Cm_c/4 should be ~0, got {}", sol.cm);
+        // Inviscid: no pressure drag (d'Alembert), up to discretization
+        assert!(sol.cd.abs() < 0.005, "Cd should be ~0, got {}", sol.cd);
+    }
+
+    #[test]
+    fn naca0012_lift_slope() {
+        let panels = naca0012_panels(100);
+        let sols = solve_multi(&panels, &[0.0, 4.0_f64.to_radians()]).expect("solve");
+        let cl_alpha = (sols[1].cl - sols[0].cl) / 4.0_f64.to_radians();
+        // Thin-airfoil 2π raised ~8% by 12% thickness in potential flow
+        assert!(
+            (6.7..7.0).contains(&cl_alpha),
+            "Cl_α should be ~6.8/rad, got {cl_alpha}"
+        );
+    }
+
+    #[test]
+    fn naca2412_zero_lift_and_moment() {
+        let sol = solve(&naca2412_panels(100), 0.0).expect("solve");
+        // Thin-airfoil theory: α_L0 = −2.08° → Cl(0) ≈ 0.23, ≈ 0.25 with thickness;
+        // Cm_c/4 = −0.053 (thin), ≈ −0.06 from the panel method.
+        assert!((0.22..0.29).contains(&sol.cl), "Cl(0) = {}", sol.cl);
+        assert!((-0.07..-0.045).contains(&sol.cm), "Cm_c/4 = {}", sol.cm);
+    }
+
+    #[test]
+    fn swapped_surfaces_are_rejected() {
+        let (upper, lower) = NacaProfile::naca0012().surface_coordinates(50);
+        let panels = panels_from_surface(&lower, &upper);
+        assert!(matches!(
+            solve(&panels, 0.05),
+            Err(PavanError::InvalidGeometry(_))
+        ));
+    }
+
+    #[test]
+    fn zero_thickness_body_is_rejected() {
+        let (upper, lower) = NacaProfile::from_digits(0, 0, 0, 0).surface_coordinates(50);
+        let panels = panels_from_surface(&upper, &lower);
+        assert!(matches!(
+            solve(&panels, 0.05),
+            Err(PavanError::InvalidGeometry(_))
+        ));
+    }
+
+    #[test]
+    fn non_finite_alpha_is_rejected() {
+        let panels = naca0012_panels(50);
+        assert!(matches!(
+            solve(&panels, f64::NAN),
+            Err(PavanError::InvalidAngle(_))
+        ));
+        assert!(matches!(
+            solve_multi(&panels, &[0.0, f64::INFINITY]),
+            Err(PavanError::InvalidAngle(_))
+        ));
     }
 
     #[test]
