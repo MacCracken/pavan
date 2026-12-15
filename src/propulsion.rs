@@ -1,7 +1,9 @@
 //! Propulsion models for thrust, fuel consumption, and efficiency.
 //!
-//! Thrust-specific fuel consumption (TSFC), propeller efficiency,
-//! and jet engine thrust lapse with altitude.
+//! Thrust-specific fuel consumption (TSFC), propeller efficiency and
+//! momentum-theory thrust limits, and jet engine thrust lapse with altitude.
+
+use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +40,7 @@ pub struct ThrustResult {
     pub thrust: f64,
     /// Fuel flow rate (kg/s).
     pub fuel_flow: f64,
-    /// Propulsive efficiency (0-1).
+    /// Propulsive efficiency T·V/P (0–1); 0 at rest. Jets report 1.0.
     pub efficiency: f64,
 }
 
@@ -108,7 +110,9 @@ pub fn propeller_efficiency(advance_ratio_j: f64, eta_max: f64, k: f64) -> f64 {
 
 /// Propeller thrust from shaft power: T = η × P / V.
 ///
-/// Returns 0 at static (V=0) since this model doesn't cover static thrust.
+/// Returns 0 at static (V=0) since this model doesn't cover static thrust;
+/// see [`ideal_propeller_thrust`] for the momentum-theory thrust at and near
+/// rest, which [`compute_thrust`] uses.
 #[must_use]
 #[inline]
 pub fn propeller_thrust(power: f64, efficiency: f64, velocity: f64) -> f64 {
@@ -116,6 +120,41 @@ pub fn propeller_thrust(power: f64, efficiency: f64, velocity: f64) -> f64 {
         return 0.0;
     }
     efficiency * power / velocity
+}
+
+/// Ideal (actuator-disc) thrust for shaft power P at airspeed V, from momentum
+/// theory: P = T·(V + vᵢ) with T = 2ρA·vᵢ·(V + vᵢ).
+///
+/// At rest this is the static thrust (2ρA·P²)^⅓; it falls with speed towards
+/// P/V. It is the upper bound for any propeller of disc area A absorbing P:
+/// the propulsive efficiency T·V/P it implies is exactly the Froude efficiency
+/// ([`froude_efficiency_at_density`]). Real propellers reach FM^⅔ of the static
+/// value, where the figure of merit FM is about 0.5 for fixed-pitch cruise
+/// propellers and 0.7–0.8 for good static designs; pass FM·P as the power to
+/// model that.
+///
+/// Power in W, velocity in m/s, disc area in m², density in kg/m³. A negative
+/// velocity is treated as rest. Returns 0.0 for non-positive power, disc area
+/// or density; NaN propagates.
+#[must_use]
+#[inline]
+pub fn ideal_propeller_thrust(power: f64, velocity: f64, disc_area: f64, density: f64) -> f64 {
+    if power <= 0.0 || disc_area <= 0.0 || density <= 0.0 {
+        return 0.0;
+    }
+    let v = if velocity < 0.0 { 0.0 } else { velocity };
+    // With u = V + vᵢ the velocity through the disc: u³ − V·u² − P/(2ρA) = 0,
+    // which has one real root (Cardano, discriminant > 0). Written so that no
+    // term cancels: u = V/3 + ∛t₁ + ∛t₂ with t₁·t₂ = (V/3)⁶, so the second
+    // cube root is (V/3)²/∛t₁.
+    let third = v / 3.0;
+    let a = third * third * third;
+    if !a.is_finite() {
+        return power / v; // V³ overflows: vᵢ is negligible
+    }
+    let b = power / (4.0 * density * disc_area);
+    let r = (a + b + (b * (b + 2.0 * a)).sqrt()).cbrt();
+    power / (third + r + third * third / r)
 }
 
 /// Ideal (Froude) propeller efficiency at ISA sea-level density:
@@ -163,8 +202,13 @@ pub fn froude_efficiency_at_density(
 ///   velocity; fuel flow = TSFC × T. `efficiency` is reported as 1.0 (not
 ///   modelled for jets).
 /// - **Propeller**: constant shaft power (no altitude lapse) at a fixed
-///   2500 RPM; η = η_max·(1 − e^(−5J)), T = η·P/V, so thrust is 0 at V = 0
-///   (no static-thrust model); fuel flow from a piston BSFC of
+///   2500 RPM; η = η_max·(1 − e^(−5J)) and T = η·P/V, capped by the
+///   momentum-theory thrust [`ideal_propeller_thrust`] at the ISA density.
+///   The cap sets the thrust at rest, (2ρA·P²)^⅓, and at low speed, where
+///   η·P/V would exceed what any propeller of that disc can give (it tends
+///   to η_max·5·P/(nD) as V → 0); it also binds in thin air. The static
+///   value is the ideal one, an upper bound (see [`ideal_propeller_thrust`]).
+///   A negative velocity is treated as rest. Fuel flow from a piston BSFC of
 ///   8.5e-8 kg/(W·s) × P.
 ///
 /// # Errors
@@ -172,11 +216,16 @@ pub fn froude_efficiency_at_density(
 /// [`PavanError::InvalidGeometry`] for a non-positive or non-finite
 /// sea-level thrust, shaft power or propeller diameter, a negative or
 /// non-finite TSFC, or η_max outside (0, 1].
+/// [`PavanError::InvalidAltitude`] for a NaN altitude, and
+/// [`PavanError::InvalidVelocity`] for a non-finite propeller airspeed.
 pub fn compute_thrust(
     propulsion: &PropulsionType,
     velocity: f64,
     altitude: f64,
 ) -> Result<ThrustResult> {
+    if altitude.is_nan() {
+        return Err(PavanError::InvalidAltitude("altitude is NaN".into()));
+    }
     match *propulsion {
         PropulsionType::Jet { thrust_sl, tsfc } => {
             if !(thrust_sl.is_finite() && thrust_sl > 0.0) {
@@ -218,12 +267,34 @@ pub fn compute_thrust(
                     "propeller η_max must be in (0, 1], got {eta_max}"
                 )));
             }
+            if !velocity.is_finite() {
+                return Err(PavanError::InvalidVelocity(format!(
+                    "propeller airspeed must be finite, got {velocity}"
+                )));
+            }
+            let v = velocity.max(0.0);
             // Assume constant RPM, compute J and η
             // Typical cruise RPM for small prop: ~2500 RPM = 41.7 rps
             let rps = 41.7;
-            let j = advance_ratio(velocity, rps, diameter);
+            let j = advance_ratio(v, rps, diameter);
             let eta = propeller_efficiency(j, eta_max, 5.0);
-            let thrust = propeller_thrust(power, eta, velocity);
+            let cruise = propeller_thrust(power, eta, v);
+            let disc_area = 0.25 * PI * diameter * diameter;
+            let rho = atmosphere::standard_density(altitude);
+            // Momentum theory bounds η by the Froude efficiency, which is at
+            // least 1/(1 + P/(2ρA·V³)) (vᵢ ≤ P/(2ρA·V²)); below that the
+            // exact cap cannot bind and the cube root is skipped.
+            let v3 = v * v * v;
+            let (thrust, eta) = if v > 0.0 && eta * (v3 + power / (2.0 * rho * disc_area)) <= v3 {
+                (cruise, eta)
+            } else {
+                let ideal = ideal_propeller_thrust(power, v, disc_area, rho);
+                if v > 0.0 && cruise <= ideal {
+                    (cruise, eta)
+                } else {
+                    (ideal, ideal * v / power)
+                }
+            };
             // Simple fuel model: SFC for piston ≈ 8.5e-8 kg/(W·s)
             let sfc_piston = 8.5e-8;
             let fuel_flow = sfc_piston * power;
@@ -460,6 +531,177 @@ mod tests {
             diameter: 2.0,
         };
         assert!(compute_thrust(&prop, 50.0, 0.0).is_err());
+    }
+
+    // ── Momentum-theory (static) thrust ──
+
+    const P150: f64 = 150_000.0;
+
+    fn prop_150kw() -> PropulsionType {
+        PropulsionType::Propeller {
+            power: P150,
+            eta_max: 0.85,
+            diameter: 2.0,
+        }
+    }
+
+    #[test]
+    fn ideal_static_thrust_known_value() {
+        // (2ρA·P²)^⅓ for 150 kW on a 2 m disc at sea level = 5573.99 N
+        let t = ideal_propeller_thrust(P150, 0.0, PI, 1.225);
+        assert!((t - 5_573.989_655).abs() < 1e-5, "got {t}");
+        // Inverse: the ideal hover/static power T^1.5 / √(2ρA) recovers P
+        let p = t.powf(1.5) / (2.0 * 1.225 * PI).sqrt();
+        assert!((p - P150).abs() < 1e-6, "got {p}");
+    }
+
+    #[test]
+    fn ideal_thrust_known_values_in_flight() {
+        for (v, expected) in [
+            (10.0, 4_887.517_574),
+            (20.0, 4_227.649_735),
+            (50.0, 2_670.198_059),
+        ] {
+            let t = ideal_propeller_thrust(P150, v, PI, 1.225);
+            assert!((t - expected).abs() < 1e-5, "V {v}: got {t}");
+        }
+    }
+
+    #[test]
+    fn ideal_thrust_efficiency_is_the_froude_efficiency() {
+        for v in [1.0, 5.0, 20.0, 50.0, 80.0, 200.0] {
+            for rho in [1.225, 0.41271] {
+                let t = ideal_propeller_thrust(P150, v, PI, rho);
+                let froude = froude_efficiency_at_density(t, v, PI, rho);
+                assert!((t * v / P150 - froude).abs() < 1e-12, "V {v}, ρ {rho}");
+            }
+        }
+    }
+
+    #[test]
+    fn ideal_thrust_limits_and_guards() {
+        // Fast flight → P/V
+        let t = ideal_propeller_thrust(P150, 1e4, PI, 1.225);
+        assert!((t / 15.0 - 1.0).abs() < 1e-7, "got {t}");
+        assert_eq!(ideal_propeller_thrust(P150, f64::INFINITY, PI, 1.225), 0.0);
+        let huge = ideal_propeller_thrust(P150, 1e200, PI, 1.225);
+        assert!((huge * 1e200 / P150 - 1.0).abs() < 1e-12, "got {huge}");
+        // Reverse airspeed is treated as rest
+        assert_eq!(
+            ideal_propeller_thrust(P150, -5.0, PI, 1.225),
+            ideal_propeller_thrust(P150, 0.0, PI, 1.225)
+        );
+        // Static thrust scales as ρ^⅓
+        let ratio = ideal_propeller_thrust(P150, 0.0, PI, 0.909_122)
+            / ideal_propeller_thrust(P150, 0.0, PI, 1.225);
+        assert!((ratio - 0.905_375).abs() < 1e-6, "got {ratio}");
+        for (p, a, rho) in [
+            (0.0, PI, 1.225),
+            (-1.0, PI, 1.225),
+            (P150, 0.0, 1.225),
+            (P150, PI, 0.0),
+        ] {
+            assert_eq!(ideal_propeller_thrust(p, 10.0, a, rho), 0.0);
+        }
+        assert!(ideal_propeller_thrust(f64::NAN, 10.0, PI, 1.225).is_nan());
+        assert!(ideal_propeller_thrust(P150, f64::NAN, PI, 1.225).is_nan());
+        let tiny = ideal_propeller_thrust(1e-300, 0.0, PI, 1.225);
+        assert!(tiny > 0.0 && tiny.is_finite());
+    }
+
+    #[test]
+    fn propeller_has_static_thrust() {
+        let r = compute_thrust(&prop_150kw(), 0.0, 0.0).expect("compute");
+        // ISA ρ₀ from P/(RT) is 1.225 to 2e-8
+        assert!((r.thrust - 5_573.989_655).abs() < 1e-3, "got {}", r.thrust);
+        assert_eq!(r.efficiency, 0.0);
+        // Continuous at rest (1.1.0 jumped from 0 N to 7644 N)
+        let creep = compute_thrust(&prop_150kw(), 1e-6, 0.0).expect("compute");
+        assert!(
+            (creep.thrust - r.thrust).abs() < 0.01,
+            "got {}",
+            creep.thrust
+        );
+        let reverse = compute_thrust(&prop_150kw(), -3.0, 0.0).expect("compute");
+        assert_eq!(reverse.thrust, r.thrust);
+    }
+
+    #[test]
+    fn propeller_thrust_is_capped_at_low_speed_and_unchanged_in_cruise() {
+        // Below ≈ 26.6 m/s η·P/V exceeds the momentum bound and is capped
+        let slow = compute_thrust(&prop_150kw(), 20.0, 0.0).expect("compute");
+        assert!(
+            (slow.thrust - 4_227.649_735).abs() < 1e-3,
+            "got {}",
+            slow.thrust
+        );
+        let rho0 = atmosphere::standard_density(0.0);
+        let froude = froude_efficiency_at_density(slow.thrust, 20.0, PI, rho0);
+        assert!((slow.efficiency - froude).abs() < 1e-12);
+        // Cruise keeps η·P/V exactly
+        let cruise = compute_thrust(&prop_150kw(), 50.0, 0.0).expect("compute");
+        let j = advance_ratio(50.0, 41.7, 2.0);
+        let eta = propeller_efficiency(j, 0.85, 5.0);
+        assert_eq!(cruise.thrust, propeller_thrust(P150, eta, 50.0));
+        assert_eq!(cruise.efficiency, eta);
+        assert!((cruise.thrust - 2_422.738_157).abs() < 1e-5);
+    }
+
+    #[test]
+    fn propeller_thrust_falls_with_speed_and_respects_momentum_theory() {
+        for alt in [0.0, 3_000.0, 10_000.0] {
+            let rho = atmosphere::standard_density(alt);
+            let mut prev = f64::INFINITY;
+            for i in 0..=100 {
+                let v = f64::from(i);
+                let r = compute_thrust(&prop_150kw(), v, alt).expect("compute");
+                assert!(r.thrust < prev, "alt {alt}, V {v}: {} ≥ {prev}", r.thrust);
+                let bound = ideal_propeller_thrust(P150, v, PI, rho);
+                assert!(r.thrust <= bound, "alt {alt}, V {v}");
+                // The fast path agrees with the exact min(η·P/V, ideal)
+                let eta = propeller_efficiency(advance_ratio(v, 41.7, 2.0), 0.85, 5.0);
+                let exact = if v > 0.0 {
+                    propeller_thrust(P150, eta, v).min(bound)
+                } else {
+                    bound
+                };
+                assert_eq!(r.thrust, exact, "alt {alt}, V {v}");
+                assert!((0.0..=0.85).contains(&r.efficiency));
+                prev = r.thrust;
+            }
+        }
+    }
+
+    #[test]
+    fn propeller_cap_binds_in_thin_air() {
+        // At 10 km η·P/V = 2422.7 N at 50 m/s would need η above the Froude limit
+        let r = compute_thrust(&prop_150kw(), 50.0, 10_000.0).expect("compute");
+        let rho = atmosphere::standard_density(10_000.0);
+        let ideal = ideal_propeller_thrust(P150, 50.0, PI, rho);
+        assert_eq!(r.thrust, ideal);
+        assert!((ideal - 2_340.64).abs() < 0.05, "got {ideal}");
+    }
+
+    #[test]
+    fn compute_thrust_rejects_nan_altitude_and_non_finite_airspeed() {
+        let jet = PropulsionType::Jet {
+            thrust_sl: 50_000.0,
+            tsfc: 2e-5,
+        };
+        assert!(matches!(
+            compute_thrust(&jet, 200.0, f64::NAN),
+            Err(PavanError::InvalidAltitude(_))
+        ));
+        assert!(matches!(
+            compute_thrust(&prop_150kw(), 50.0, f64::NAN),
+            Err(PavanError::InvalidAltitude(_))
+        ));
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                compute_thrust(&prop_150kw(), v, 0.0),
+                Err(PavanError::InvalidVelocity(_))
+            ));
+        }
     }
 
     // ── Serde ──

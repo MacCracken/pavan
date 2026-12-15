@@ -355,6 +355,8 @@ criterion_group!(
     bench_jet_thrust,
     bench_propeller_efficiency,
     bench_compute_thrust,
+    bench_compute_thrust_propeller,
+    bench_ideal_propeller_thrust,
 );
 
 // --- Compressible benchmarks ---
@@ -526,6 +528,32 @@ fn bench_compute_thrust(c: &mut Criterion) {
     c.bench_function("propulsion/compute_thrust_jet", |b| {
         b.iter(|| {
             pavan::propulsion::compute_thrust(black_box(&jet), black_box(250.0), black_box(10000.0))
+        });
+    });
+}
+
+fn bench_compute_thrust_propeller(c: &mut Criterion) {
+    let prop = pavan::propulsion::PropulsionType::Propeller {
+        power: 150_000.0,
+        eta_max: 0.85,
+        diameter: 2.0,
+    };
+    c.bench_function("propulsion/compute_thrust_propeller", |b| {
+        b.iter(|| {
+            pavan::propulsion::compute_thrust(black_box(&prop), black_box(50.0), black_box(2000.0))
+        });
+    });
+}
+
+fn bench_ideal_propeller_thrust(c: &mut Criterion) {
+    c.bench_function("propulsion/ideal_propeller_thrust", |b| {
+        b.iter(|| {
+            pavan::propulsion::ideal_propeller_thrust(
+                black_box(150_000.0),
+                black_box(30.0),
+                black_box(std::f64::consts::PI),
+                black_box(1.225),
+            )
         });
     });
 }

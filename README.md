@@ -15,7 +15,7 @@
 - **Vortex Lattice** — 3D VLM for tapered/swept/twisted wings: CL, CDi, Cm, span loading, Oswald e
 - **Compressible Flow** — isentropic relations, normal and oblique (weak/strong) shocks, Prandtl-Meyer, Fanno, Rayleigh
 - **Stability** — neutral point, static margin, Cm_α, flap/elevator effectiveness, trim
-- **Propulsion** — jet thrust lapse and TSFC, propeller efficiency, Froude efficiency
+- **Propulsion** — jet thrust lapse and TSFC, propeller efficiency, momentum-theory static and low-speed thrust, Froude efficiency
 - **Bridges** — primitive-value conversions for badal, pravash, goonj and ushma
 - **Optional** — `cfd` (pravash Navier-Stokes airfoil flow with a body-aware cut-cell projection; laminar, effective Re ~ 10²), `soorat-compat` (visualization data), `logging`
 

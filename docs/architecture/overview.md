@@ -16,7 +16,7 @@ pavan
 ├── vlm.rs            — 3D Vortex Lattice Method (span loading, CDi, Cm, Oswald e)
 ├── compressible.rs   — isentropic flow, normal/oblique shocks, Prandtl-Meyer, Fanno, Rayleigh
 ├── stability.rs      — neutral point, static margin, Cm_α, flap/elevator, trim
-├── propulsion.rs     — jet thrust lapse, TSFC, propeller efficiency, Froude efficiency
+├── propulsion.rs     — jet thrust lapse, TSFC, propeller efficiency, momentum-theory thrust, Froude efficiency
 ├── bridge.rs         — primitive-value bridges for badal, pravash, goonj, ushma
 ├── integration/
 │   └── soorat.rs     — visualization data (feature: soorat-compat)
@@ -48,6 +48,9 @@ Mach, θ, γ ──> compressible
   relative, so results do not depend on physical scale.
 - **Finite-wing lift slope** — Helmbold's equation CL_α = a₀A / (a₀/π + √(A² + (a₀/π)²)):
   a₀ at infinite span, the slender-wing πA/2 at small span; used by `AeroBody`.
+- **Propeller thrust** — η·P/V capped by the actuator-disc thrust for the shaft power,
+  from the cubic u³ − V·u² = P/(2ρA) for the disc velocity u (Cardano, one real root);
+  (2ρA·P²)^⅓ at rest.
 - **Oblique shocks** — bisection on the θ-β-M relation, bracketed by the closed-form β_max.
 - **CFD** — pravash `FluidGrid` step (semi-Lagrangian advection, diffusion, body-blind
   projection) on a periodic domain, then pavan: fringe/sponge relaxation to the freestream,
