@@ -31,6 +31,8 @@ All criteria met:
 - [x] CFD throughflow and body: periodic domain with fringe/sponge far field, body-aware
   cut-cell projection, coverage rasterization, control-volume drag (NACA 0012 at 5°:
   mass flux 99% of U∞·H, Cl 0.31–0.35, positive drag, symmetric in α)
+- [x] AeroBody finite-wing lift slope: Helmbold's equation replaces the 2D slope 2π
+  (AR 7.5: CL_α 4.83/rad; lift and induced drag were 30% and 69% high)
 
 ---
 
@@ -44,9 +46,6 @@ Ordered by impact. Items marked **behavior** change results and need a minor ver
   less diffusive advection: MacCormack/BFECC exist in pravash only for wall boundaries, so
   this wants an inflow/outflow boundary in pravash (or advection in pavan), then
   validation against published low-Re NACA 0012 data. **behavior**
-- [ ] **vehicle: finite-wing lift slope** — `AeroBody::compute_forces` uses the 2D
-  thin-airfoil Cl = 2π·sin α with the 3D induced-drag polar, overstating CL by ~33% for
-  AR 7.5 (and induced drag by ~78%). Use CL_α = a₀ / (1 + a₀/(π·e·AR)). **behavior**
 - [ ] **propulsion: static thrust and power lapse** — the propeller gives zero thrust at
   V = 0 (no takeoff roll from rest) and full shaft power at any altitude.
   Momentum-theory static thrust (2ρA·P²)^⅓ and a σ-based power lapse. **behavior**

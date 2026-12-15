@@ -46,6 +46,16 @@ No public item was removed and no signature changed.
   2400 N, 50 m/s, π m²).
 - **compressible**: `max_deflection_angle` uses the closed-form β_max (was a
   1000-point scan).
+- **vehicle**: `AeroBody::compute_forces` uses the finite-wing lift slope
+  instead of the 2D thin-airfoil slope 2π: CL = CL_α·sin α, with CL_α from
+  Helmbold's equation. The 2D slope overstated lift by 30% for the
+  light-aircraft preset (AR 7.5: CL_α 6.28 → 4.83/rad) and, through the drag
+  polar, induced drag by 69%; for the glider (AR 23) by 9% and 19%. Light
+  aircraft at 60 m/s, sea level, 5°: lift 19 561 → 15 029 N. A non-positive
+  aspect ratio keeps the 2D slope, as it already dropped the induced drag.
+  Helmbold's equation was chosen over Prandtl's lifting line
+  a₀ / (1 + a₀/(π·e·AR)) because it holds at low aspect ratio (lifting line
+  is 25% high at AR 2) and does not borrow the drag polar's Oswald factor.
 - **cfd**: real throughflow, an airfoil the flow cannot pass through, and
   coefficients that mean something. Under 1.1.0 every domain edge was a
   pravash free-slip wall, so the freestream the inlet column was set to never
@@ -82,16 +92,26 @@ No public item was removed and no signature changed.
 ### Added
 - **propulsion** — `froude_efficiency_at_density` for altitudes other than
   sea level.
-- 45 net new tests (309 → 354 unit, all features) with reference values:
+- **coefficients** — `finite_wing_lift_slope(section_lift_slope,
+  aspect_ratio)`: Helmbold's equation, a₀·A / (a₀/π + √(A² + (a₀/π)²)). Tends
+  to a₀ at infinite span and to the slender-wing πA/2 at small span. With
+  a₀ = 2π it is 2.5–4% above lifting-surface theory for elliptic wings of
+  AR 2–7.5 and 5–7% above it for rectangular wings (checked against an
+  independent converged vortex lattice).
+- **vehicle** — `AeroBody::lift_curve_slope()`, the wing CL_α the force model
+  uses.
+- 55 net new tests (309 → 364 unit, all features) with reference values:
   US76 layer table, NACA 1135 shock and Fanno values, inviscid NACA 0012/2412
   panel results, VLM convergence and scale invariance, CG-independent neutral
-  point, CFD mass flux / lift fraction / symmetry / positive drag. Several
-  loose range checks were tightened to reference values. Plus a crate-level
-  doctest.
-- 5 benchmarks: `atmosphere/standard_density_15km`, `…_35km`,
+  point, CFD mass flux / lift fraction / symmetry / positive drag, finite-wing
+  lift slope (Helmbold values, both limits, agreement with pavan's VLM within
+  4%). Several loose range checks were tightened to reference values. Plus a
+  crate-level doctest.
+- 6 benchmarks: `atmosphere/standard_density_15km`, `…_35km`,
   `atmosphere/pressure_altitude_stratosphere`,
   `compressible/oblique_shock_angle_strong`,
-  `compressible/max_deflection_angle_m2`.
+  `compressible/max_deflection_angle_m2`,
+  `coefficients/finite_wing_lift_slope`.
 
 ### Changed
 - **toolchain**: MSRV 1.89 → 1.100 (edition 2024, latest stable); CI MSRV job
@@ -173,6 +193,8 @@ baseline) and moved −50% on unchanged code, so they are not used as evidence.
   price of the layer search; it now inverts all eight layers
 - panel/naca0012_solve_100panels: 1.126 / 1.113 → 1.143 / 1.116 ms (parity;
   the new geometry validation is O(n))
+- vehicle/light_aircraft_forces: 22 / 22 / 22 → 22 / 22 / 20 ns (parity; the
+  lift slope adds one square root); coefficients/finite_wing_lift_slope 5 ns
 - cfd/step_100x50 (feature `cfd`): 15.56 / 15.46 / 15.75 / 15.63 →
   5.88 / 7.03 / 5.92 / 5.89 ms (−60%) — pravash's periodic path (no
   MacCormack, CG instead of DST), even with pavan's body projection added

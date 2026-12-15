@@ -9,6 +9,32 @@ pub fn lift_coefficient_thin_airfoil(angle_of_attack_rad: f64) -> f64 {
     2.0 * PI * angle_of_attack_rad.sin()
 }
 
+/// Lift-curve slope of a finite wing (per radian), from Helmbold's equation.
+///
+/// CL_α = a₀ · A / (a₀/π + √(A² + (a₀/π)²))
+///
+/// where a₀ is the section (2D) lift slope (2π for a thin airfoil) and A the aspect
+/// ratio. This is the unswept, incompressible form of the DATCOM wing lift-slope
+/// relation. It tends to a₀ as A → ∞ and to the slender-wing value πA/2 as A → 0, so
+/// unlike Prandtl's lifting-line result a₀ / (1 + a₀/(πA)), which is 25% too high at
+/// A = 2, it holds for low-aspect-ratio wings and fins too.
+///
+/// With a₀ = 2π it reads 2.5–4% above lifting-surface theory for elliptic wings of
+/// A = 2–7.5 and 5–7% above it for rectangular wings.
+///
+/// Returns a₀ unchanged when the aspect ratio is not positive (no finite-span
+/// correction, as [`drag_coefficient`] drops the induced drag there). NaN propagates.
+#[must_use]
+#[inline]
+pub fn finite_wing_lift_slope(section_lift_slope: f64, aspect_ratio: f64) -> f64 {
+    if aspect_ratio <= 0.0 {
+        return section_lift_slope;
+    }
+    // Divided through by A, so an infinite aspect ratio gives a₀ rather than ∞/∞.
+    let k = section_lift_slope / (PI * aspect_ratio);
+    section_lift_slope / (k + (1.0 + k * k).sqrt())
+}
+
 /// Total drag coefficient (parasitic + induced).
 ///
 /// Cd = Cd0 + Cl² / (π × e × AR)
@@ -223,5 +249,70 @@ mod tests {
             (cl + 0.548).abs() < 0.01,
             "magnitude should match positive 5°"
         );
+    }
+
+    // --- Finite-wing lift slope ---
+
+    const TWO_PI: f64 = 2.0 * PI;
+
+    #[test]
+    fn finite_wing_lift_slope_known_values() {
+        // Helmbold, a₀ = 2π: 2π·A / (2 + √(A² + 4))
+        for (ar, expected) in [(7.5, 4.827_235), (6.0, 4.528_664), (2.0, 2.602_581)] {
+            let a = finite_wing_lift_slope(TWO_PI, ar);
+            assert!((a - expected).abs() < 1e-6, "AR {ar}: got {a}");
+        }
+        // DATCOM-style κ = a₀/2π = 0.9 section, AR 6 → 4.2074
+        let a = finite_wing_lift_slope(0.9 * TWO_PI, 6.0);
+        assert!((a - 4.207_394).abs() < 1e-6, "got {a}");
+    }
+
+    #[test]
+    fn finite_wing_lift_slope_limits() {
+        // Infinite span → section slope
+        assert_eq!(finite_wing_lift_slope(TWO_PI, f64::INFINITY), TWO_PI);
+        // a₀ / (1 + 2/A) to first order in 1/A
+        let a = finite_wing_lift_slope(TWO_PI, 1e9);
+        assert!((a - TWO_PI * (1.0 - 2e-9)).abs() < 1e-12, "got {a}");
+        // Slender wing → πA/2, independent of the section slope
+        for a0 in [TWO_PI, 5.0] {
+            let a = finite_wing_lift_slope(a0, 1e-3);
+            let slender = PI * 1e-3 / 2.0;
+            assert!((a / slender - 1.0).abs() < 1e-3, "a₀ {a0}: got {a}");
+        }
+        // Vanishing span gives zero, not NaN
+        assert_eq!(finite_wing_lift_slope(TWO_PI, 1e-320), 0.0);
+    }
+
+    #[test]
+    fn finite_wing_lift_slope_meets_lifting_line_only_at_high_aspect_ratio() {
+        let lifting_line = |ar: f64| TWO_PI / (1.0 + TWO_PI / (PI * ar));
+        let high = finite_wing_lift_slope(TWO_PI, 20.0);
+        assert!(
+            (high / lifting_line(20.0) - 1.0).abs() < 0.005,
+            "got {high}"
+        );
+        // Lifting line is 25% too high at AR 2 (lifting-surface theory ≈ 2.50)
+        let low = finite_wing_lift_slope(TWO_PI, 2.0);
+        assert!(lifting_line(2.0) / low > 1.2, "got {low}");
+        assert!((low / 2.50 - 1.0).abs() < 0.05, "got {low}");
+    }
+
+    #[test]
+    fn finite_wing_lift_slope_increases_with_aspect_ratio() {
+        let mut prev = 0.0;
+        for ar in [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+            let a = finite_wing_lift_slope(TWO_PI, ar);
+            assert!(a > prev && a < TWO_PI, "AR {ar}: got {a}");
+            prev = a;
+        }
+    }
+
+    #[test]
+    fn finite_wing_lift_slope_non_positive_and_nan_aspect_ratio() {
+        assert_eq!(finite_wing_lift_slope(TWO_PI, 0.0), TWO_PI);
+        assert_eq!(finite_wing_lift_slope(TWO_PI, -3.0), TWO_PI);
+        assert!(finite_wing_lift_slope(TWO_PI, f64::NAN).is_nan());
+        assert_eq!(finite_wing_lift_slope(0.0, 7.5), 0.0);
     }
 }

@@ -11,7 +11,7 @@ pavan
 ├── forces.rs         — lift, drag, Reynolds, Sutherland viscosity, AeroForce, body_to_wind
 ├── boundary.rs       — Blasius/turbulent BL thickness, transition, skin friction
 ├── wind.rs           — WindField, log/power law profiles, wind chill
-├── vehicle.rs        — AeroBody presets, altitude-dependent force computation
+├── vehicle.rs        — AeroBody presets, altitude-dependent forces (finite-wing CL_α)
 ├── panel.rs          — 2D Hess-Smith panel method (Cp, Cl, Cd, Cm), unit-chord convention
 ├── vlm.rs            — 3D Vortex Lattice Method (span loading, CDi, Cm, Oswald e)
 ├── compressible.rs   — isentropic flow, normal/oblique shocks, Prandtl-Meyer, Fanno, Rayleigh
@@ -46,6 +46,8 @@ Mach, θ, γ ──> compressible
   semi-infinite trailing legs along +x, lattice inset ¼ strip from the tips (Hough),
   Kutta-Joukowski forces, Trefftz-plane induced drag. The Biot-Savart core cutoff is
   relative, so results do not depend on physical scale.
+- **Finite-wing lift slope** — Helmbold's equation CL_α = a₀A / (a₀/π + √(A² + (a₀/π)²)):
+  a₀ at infinite span, the slender-wing πA/2 at small span; used by `AeroBody`.
 - **Oblique shocks** — bisection on the θ-β-M relation, bracketed by the closed-form β_max.
 - **CFD** — pravash `FluidGrid` step (semi-Lagrangian advection, diffusion, body-blind
   projection) on a periodic domain, then pavan: fringe/sponge relaxation to the freestream,

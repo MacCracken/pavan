@@ -80,6 +80,17 @@ fn bench_drag_coefficient(c: &mut Criterion) {
     });
 }
 
+fn bench_finite_wing_lift_slope(c: &mut Criterion) {
+    c.bench_function("coefficients/finite_wing_lift_slope", |b| {
+        b.iter(|| {
+            pavan::coefficients::finite_wing_lift_slope(
+                black_box(std::f64::consts::TAU),
+                black_box(7.5),
+            )
+        });
+    });
+}
+
 fn bench_max_lift_to_drag_ratio(c: &mut Criterion) {
     c.bench_function("coefficients/max_ld_ratio", |b| {
         b.iter(|| {
@@ -290,6 +301,7 @@ criterion_group!(
     // coefficients
     bench_lift_coefficient,
     bench_drag_coefficient,
+    bench_finite_wing_lift_slope,
     bench_max_lift_to_drag_ratio,
     bench_cl_at_max_ld,
     // forces
