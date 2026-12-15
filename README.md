@@ -4,7 +4,7 @@
 
 ## Features
 
-- **ISA Atmosphere** — seven-layer ISA / US Standard Atmosphere 1976 to 84.852 km (geopotential): temperature, pressure, density, pressure altitude, speed of sound, Mach number
+- **ISA Atmosphere** — seven-layer ISA / US Standard Atmosphere 1976 to 84.852 km (geopotential): temperature, pressure, density, pressure altitude, geometric ↔ geopotential altitude, speed of sound, Mach number
 - **NACA Airfoils** — 4-digit profiles with camber and thickness, cosine-spaced surface coordinates
 - **Coefficients** — thin airfoil lift (Cl = 2π·sin α), finite-wing lift slope (Helmbold), drag polar with induced drag, L/D optimization
 - **Forces** — lift, drag, Reynolds number, Sutherland viscosity, body → wind frame
@@ -12,7 +12,7 @@
 - **Wind** — uniform fields, logarithmic and power-law profiles, wind chill
 - **Vehicle** — AeroBody presets (light aircraft, glider), altitude-dependent forces with the finite-wing lift slope
 - **Panel Method** — 2D Hess-Smith source + vortex panels: Cp, Cl, Cd, Cm, multi-α solve
-- **Vortex Lattice** — 3D VLM for tapered/swept/twisted wings: CL, CDi, Cm, span loading, Oswald e
+- **Vortex Lattice** — 3D VLM for tapered/swept/twisted/dihedral wings: CL, CDi (non-planar Trefftz plane), Cm, span loading, Oswald e
 - **Compressible Flow** — isentropic relations, normal and oblique (weak/strong) shocks, Prandtl-Meyer, Fanno, Rayleigh
 - **Stability** — neutral point, static margin, Cm_α, flap/elevator effectiveness, trim
 - **Propulsion** — jet thrust lapse and TSFC, piston power lapse (Gagg-Ferrar), propeller efficiency, momentum-theory static and low-speed thrust, Froude efficiency

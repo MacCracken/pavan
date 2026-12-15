@@ -4,7 +4,7 @@
 //! distribution via Biot-Savart influence coefficients. Produces span loading,
 //! lift coefficient, induced drag, and Oswald efficiency factor.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use hisab::DVec3;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,11 @@ const VORTEX_CORE_EPS: f64 = 1e-8;
 /// Minimum number of panels for a meaningful solve.
 const MIN_VLM_PANELS: usize = 2;
 
+/// Most panels [`solve`] and [`solve_multi`] accept (e.g. 2 × 64 strips ×
+/// 32 chordwise). The solve holds two dense n × n matrices (the system and
+/// its LU factors), ≈ 270 MB at this limit.
+pub const MAX_VLM_PANELS: usize = 4096;
+
 /// Wing planform definition for VLM analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -34,7 +39,8 @@ pub struct WingGeometry {
     pub tip_chord: f64,
     /// Leading edge sweep angle (rad). 0 for unswept.
     pub sweep_le_rad: f64,
-    /// Dihedral angle (rad). 0 for flat wing.
+    /// Dihedral angle (rad), |Γ| < 90°. 0 for flat wing. `span` stays the
+    /// projected (y) span, so a tip sits (span/2)·tan Γ above the root.
     pub dihedral_rad: f64,
     /// Geometric twist at tip relative to root (rad). Negative = washout.
     pub twist_tip_rad: f64,
@@ -144,6 +150,12 @@ impl WingGeometry {
                 "wing geometry contains a non-finite value".into(),
             ));
         }
+        if self.sweep_le_rad.abs() >= FRAC_PI_2 || self.dihedral_rad.abs() >= FRAC_PI_2 {
+            return Err(PavanError::InvalidGeometry(format!(
+                "sweep and dihedral must be within ±90° (sweep={}, dihedral={})",
+                self.sweep_le_rad, self.dihedral_rad
+            )));
+        }
         if self.span <= 0.0 || self.root_chord <= 0.0 || self.tip_chord < 0.0 {
             return Err(PavanError::InvalidGeometry(format!(
                 "wing needs span > 0, root chord > 0 and tip chord >= 0 \
@@ -235,6 +247,8 @@ pub fn generate_panels(wing: &WingGeometry) -> Vec<VlmPanel> {
     // Hough's quarter-panel tip inset: the lattice stops a quarter of a
     // strip width inboard of each tip, L = (b/2)/(1 + 1/(2N)).
     let lattice_half_span = half_span / (1.0 + 0.5 / n_span_total.max(1) as f64);
+    // Dihedral raises the panels over the projected span
+    let tan_dihedral = wing.dihedral_rad.tan();
 
     for i_span in 0..n_span_total {
         // Spanwise position: -lattice_half_span to +lattice_half_span
@@ -254,8 +268,8 @@ pub fn generate_panels(wing: &WingGeometry) -> Vec<VlmPanel> {
         let x_le_right = frac_right * half_span * wing.sweep_le_rad.tan();
 
         // Dihedral z-offset
-        let z_left = y_left.abs() * wing.dihedral_rad.sin();
-        let z_right = y_right.abs() * wing.dihedral_rad.sin();
+        let z_left = y_left.abs() * tan_dihedral;
+        let z_right = y_right.abs() * tan_dihedral;
 
         // Twist (linear from root to tip)
         let twist_left = wing.twist_tip_rad * frac_left;
@@ -308,7 +322,7 @@ pub fn generate_panels(wing: &WingGeometry) -> Vec<VlmPanel> {
             let frac_mid = y_mid.abs() / half_span;
             let chord_mid = wing.root_chord + (wing.tip_chord - wing.root_chord) * frac_mid;
             let x_le_mid = frac_mid * half_span * wing.sweep_le_rad.tan();
-            let z_mid = y_mid.abs() * wing.dihedral_rad.sin();
+            let z_mid = y_mid.abs() * tan_dihedral;
             let twist_mid = wing.twist_tip_rad * frac_mid;
             let cp = DVec3::new(
                 x_le_mid + cp_frac * chord_mid,
@@ -485,27 +499,41 @@ fn vlm_post_process(
     }
     trail_gamma.push(-strip_gamma[n_span_total - 1]);
 
-    // Trailing vortices leave the strip edges (the bound-vortex endpoints).
-    let mut trail_y = Vec::with_capacity(n_span_total + 1);
+    // Trailing vortices leave the strip edges (the bound-vortex endpoints) and
+    // trace a polyline in the Trefftz (y–z) plane. With dihedral that trace is
+    // not flat, so each strip's normal-wash uses the full y–z distance to every
+    // trailing vortex and the strip's own trace normal, and the drag integral
+    // runs along the trace length. (Velocities are those at the lifting line,
+    // half the far-wake values, as D = ρ·Σ Γ·(−w)·Δs.)
+    let mut trail = Vec::with_capacity(n_span_total + 1);
     for i_span in 0..n_span_total {
-        trail_y.push(panels[i_span * n_chord].bound[0].y);
+        let a = panels[i_span * n_chord].bound[0];
+        trail.push((a.y, a.z));
     }
-    trail_y.push(panels[(n_span_total - 1) * n_chord].bound[1].y);
+    let tip = panels[(n_span_total - 1) * n_chord].bound[1];
+    trail.push((tip.y, tip.z));
 
     let mut cdi_total = 0.0;
     for i_span in 0..n_span_total {
-        let idx0 = i_span * n_chord;
-        let y_i = panels[idx0].control_point.y;
-        let dy = panels[idx0].dy;
+        let (y0, z0) = trail[i_span];
+        let (y1, z1) = trail[i_span + 1];
+        let (dy, dz) = (y1 - y0, z1 - z0);
+        let ds = dy.hypot(dz);
+        if ds <= 0.0 {
+            continue;
+        }
+        let (n_y, n_z) = (-dz / ds, dy / ds);
+        let (y_i, z_i) = (0.5 * (y0 + y1), 0.5 * (z0 + z1));
 
-        let mut w_i = 0.0;
-        for j in 0..trail_gamma.len() {
-            let dist = y_i - trail_y[j];
-            if dist.abs() > 1e-10 {
-                w_i -= trail_gamma[j] / (4.0 * PI * dist);
+        let mut w_n = 0.0;
+        for (j, &(y_j, z_j)) in trail.iter().enumerate() {
+            let (ry, rz) = (y_i - y_j, z_i - z_j);
+            let r_sq = ry * ry + rz * rz;
+            if r_sq > 0.0 {
+                w_n -= trail_gamma[j] * (ry * n_z - rz * n_y) / (4.0 * PI * r_sq);
             }
         }
-        cdi_total -= strip_gamma[i_span] * w_i * dy / (q_inf * s_ref);
+        cdi_total -= strip_gamma[i_span] * w_n * ds / (q_inf * s_ref);
     }
 
     let oswald = if cdi_total.abs() > f64::EPSILON && ar > 0.0 {
@@ -532,6 +560,11 @@ fn validate_solve_inputs(panels: &[VlmPanel], wing: &WingGeometry, v_inf: f64) -
             "need at least {MIN_VLM_PANELS} VLM panels, got {n}"
         )));
     }
+    if n > MAX_VLM_PANELS {
+        return Err(PavanError::InvalidGeometry(format!(
+            "at most {MAX_VLM_PANELS} VLM panels are supported, got {n}"
+        )));
+    }
     if !(v_inf.is_finite() && v_inf > 0.0) {
         return Err(PavanError::InvalidVelocity(format!(
             "freestream velocity must be positive and finite, got {v_inf}"
@@ -544,6 +577,16 @@ fn validate_solve_inputs(panels: &[VlmPanel], wing: &WingGeometry, v_inf: f64) -
 ///
 /// Panels should be generated from [`generate_panels`]. Freestream velocity
 /// `v_inf` in m/s; angle of attack in radians.
+///
+/// # Errors
+///
+/// - [`PavanError::InvalidGeometry`] for fewer than 2 or more than
+///   [`MAX_VLM_PANELS`] panels, panels that do not match `wing`, or a wing
+///   with a non-finite value, a non-positive span or root chord, a negative
+///   tip chord, or sweep or dihedral of ±90° or more.
+/// - [`PavanError::InvalidVelocity`] for a non-positive or non-finite `v_inf`.
+/// - [`PavanError::InvalidAngle`] for a non-finite angle of attack.
+/// - [`PavanError::ComputationError`] if the influence system is singular.
 #[allow(clippy::needless_range_loop)]
 pub fn solve(
     panels: &[VlmPanel],
@@ -586,6 +629,10 @@ pub fn solve(
 /// Solve VLM for multiple angles of attack efficiently.
 ///
 /// The influence matrix is LU-decomposed once and reused for each angle.
+///
+/// # Errors
+///
+/// As for [`solve`]; any non-finite angle fails the whole call.
 #[allow(clippy::needless_range_loop)]
 pub fn solve_multi(
     panels: &[VlmPanel],
@@ -968,6 +1015,20 @@ mod tests {
     // --- Error cases ---
 
     #[test]
+    fn too_many_panels_errors_before_allocating() {
+        // 2 × 33 × 64 = 4224 panels > MAX_VLM_PANELS; the lattice itself is cheap
+        let wing = WingGeometry::rectangular(6.0, 1.0, 33, 64);
+        let panels = generate_panels(&wing);
+        assert_eq!(panels.len(), 4224);
+        let err = solve(&panels, &wing, 0.05, 1.0);
+        assert!(
+            matches!(err, Err(PavanError::InvalidGeometry(_))),
+            "{err:?}"
+        );
+        assert!(solve_multi(&panels, &wing, &[0.05], 1.0).is_err());
+    }
+
+    #[test]
     fn too_few_panels_errors() {
         let wing = WingGeometry::rectangular(6.0, 1.0, 1, 1);
         let panels = vec![]; // empty
@@ -1070,6 +1131,90 @@ mod tests {
         let json = serde_json::to_string(&wing).expect("serialize");
         let back: WingGeometry = serde_json::from_str(&json).expect("deserialize");
         assert!((back.span - wing.span).abs() < f64::EPSILON);
+    }
+
+    // --- Dihedral ---
+
+    fn dihedral_wing(deg: f64) -> (WingGeometry, Vec<VlmPanel>) {
+        let mut wing = WingGeometry::rectangular(8.0, 1.0, 20, 1);
+        wing.dihedral_rad = deg.to_radians();
+        let panels = generate_panels(&wing);
+        (wing, panels)
+    }
+
+    /// Near-field induced drag: Kutta–Joukowski on every bound vortex with the
+    /// velocity all horseshoes induce at its midpoint.
+    fn near_field_cdi(panels: &[VlmPanel], sol: &VlmSolution, wing: &WingGeometry) -> f64 {
+        let mut drag = 0.0;
+        for (i, p) in panels.iter().enumerate() {
+            let mid = 0.5 * (p.bound[0] + p.bound[1]);
+            let mut v = DVec3::ZERO;
+            for (j, q) in panels.iter().enumerate() {
+                v += horseshoe_influence(q, mid) * sol.circulation[j];
+            }
+            drag += sol.circulation[i] * v.cross(p.bound[1] - p.bound[0]).x;
+        }
+        drag / (0.5 * wing.reference_area())
+    }
+
+    #[test]
+    fn dihedral_trefftz_drag_matches_near_field() {
+        // Unswept, untwisted, one chordwise panel: the Trefftz-plane and near-field
+        // drags are the same integral, so they must agree to rounding. The flat
+        // Trefftz formula was 8.8% high at 30° and 34% high at 45°.
+        for deg in [0.0, 10.0, 30.0, 45.0] {
+            let (wing, panels) = dihedral_wing(deg);
+            let sol = solve(&panels, &wing, 5.0_f64.to_radians(), 1.0).expect("solve");
+            let near = near_field_cdi(&panels, &sol, &wing);
+            assert!(
+                ((sol.cdi - near) / near).abs() < 1e-9,
+                "Γ {deg}°: Trefftz {} vs near field {near}",
+                sol.cdi
+            );
+        }
+    }
+
+    #[test]
+    fn dihedral_wing_known_values() {
+        // AR 8, 20 strips per semi-span, α = 5°. Span efficiency is referenced to
+        // the projected span, so a non-planar wing can exceed 1.
+        let (wing, panels) = dihedral_wing(30.0);
+        let sol = solve(&panels, &wing, 5.0_f64.to_radians(), 1.0).expect("solve");
+        assert!((sol.cl - 0.367_039).abs() < 1e-6, "CL {}", sol.cl);
+        assert!((sol.cdi - 0.005_240_6).abs() < 1e-7, "CDi {}", sol.cdi);
+        assert!(
+            (sol.oswald_efficiency - 1.0228).abs() < 1e-4,
+            "e {}",
+            sol.oswald_efficiency
+        );
+        // Small dihedral barely changes a flat wing
+        let (flat_wing, flat_panels) = dihedral_wing(0.0);
+        let flat = solve(&flat_panels, &flat_wing, 5.0_f64.to_radians(), 1.0).expect("solve");
+        let (w5, p5) = dihedral_wing(5.0);
+        let five = solve(&p5, &w5, 5.0_f64.to_radians(), 1.0).expect("solve");
+        assert!((five.cl / flat.cl - 1.0).abs() < 0.005);
+    }
+
+    #[test]
+    fn dihedral_angle_is_measured_on_the_projected_span() {
+        let deg = 30.0_f64;
+        let (_, panels) = dihedral_wing(deg);
+        for p in panels.iter().filter(|p| p.bound[0].y >= 0.0) {
+            let d = p.bound[1] - p.bound[0];
+            let angle = d.z.atan2(d.y).to_degrees();
+            assert!((angle - deg).abs() < 1e-9, "strip angle {angle}°");
+        }
+    }
+
+    #[test]
+    fn sweep_or_dihedral_at_ninety_degrees_is_rejected() {
+        for (sweep, dihedral) in [(FRAC_PI_2, 0.0), (0.0, -FRAC_PI_2), (0.0, 2.0)] {
+            let mut wing = WingGeometry::rectangular(8.0, 1.0, 4, 1);
+            wing.sweep_le_rad = sweep;
+            wing.dihedral_rad = dihedral;
+            let panels = generate_panels(&wing);
+            assert!(solve(&panels, &wing, 0.05, 1.0).is_err());
+        }
     }
 
     #[test]

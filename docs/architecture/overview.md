@@ -37,15 +37,18 @@ Mach, θ, γ ──> compressible
 
 - **Atmosphere** — piecewise-linear temperature per layer; hydrostatic pressure from
   precomputed layer-base pressures (gradient layers: power law; isothermal: exponential).
-  R = 287.05287 J/(kg·K), g₀ = 9.80665 m/s². Altitudes are geopotential.
+  R = 287.05287 J/(kg·K), g₀ = 9.80665 m/s². Altitudes are geopotential; convert with
+  h = r₀·z/(r₀ + z), r₀ = 6 356 766 m (`geopotential_altitude` / `geometric_altitude`).
 - **Panel** — constant-strength sources plus one uniform vortex sheet, Kutta condition on
-  the two trailing-edge panels, LU solve via hisab (factored once in `solve_multi`).
+  the two trailing-edge panels, LU solve via hisab (factored once in `solve_multi`),
+  at most `MAX_PANELS` = 2048 panels.
   Panels run counter-clockwise (upper TE → LE → lower TE); clockwise or zero-area loops
   are rejected.
 - **VLM** — horseshoe vortices (bound at ¼ panel chord, control point at ¾), exact
   semi-infinite trailing legs along +x, lattice inset ¼ strip from the tips (Hough),
-  Kutta-Joukowski forces, Trefftz-plane induced drag. The Biot-Savart core cutoff is
-  relative, so results do not depend on physical scale.
+  Kutta-Joukowski forces, Trefftz-plane induced drag along the wake's y–z trace (non-planar
+  with dihedral, which rises over the projected span). The Biot-Savart core cutoff is
+  relative, so results do not depend on physical scale. At most `MAX_VLM_PANELS` = 4096.
 - **Finite-wing lift slope** — Helmbold's equation CL_α = a₀A / (a₀/π + √(A² + (a₀/π)²)):
   a₀ at infinite span, the slender-wing πA/2 at small span; used by `AeroBody`.
 - **Propeller thrust** — η·P/V capped by the actuator-disc thrust for the shaft power,

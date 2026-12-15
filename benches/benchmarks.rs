@@ -47,6 +47,12 @@ fn bench_standard_density_stratosphere(c: &mut Criterion) {
     });
 }
 
+fn bench_geopotential_altitude(c: &mut Criterion) {
+    c.bench_function("atmosphere/geopotential_altitude", |b| {
+        b.iter(|| pavan::atmosphere::geopotential_altitude(black_box(11_019.0)));
+    });
+}
+
 fn bench_pressure_altitude_stratosphere(c: &mut Criterion) {
     c.bench_function("atmosphere/pressure_altitude_stratosphere", |b| {
         b.iter(|| pavan::atmosphere::pressure_altitude(black_box(5_000.0)));
@@ -298,6 +304,7 @@ criterion_group!(
     bench_standard_density_upper,
     bench_standard_density_stratosphere,
     bench_pressure_altitude_stratosphere,
+    bench_geopotential_altitude,
     // coefficients
     bench_lift_coefficient,
     bench_drag_coefficient,

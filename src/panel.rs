@@ -55,6 +55,12 @@ pub struct PanelSolution {
 /// Minimum panels required for a meaningful solve.
 const MIN_PANELS: usize = 4;
 
+/// Most panels [`solve`] and [`solve_multi`] accept. The solve holds about
+/// four dense n × n matrices (the system, its LU factors and the tangential
+/// influence stores), ≈ 135 MB at this limit; a few hundred panels already
+/// converge Cl to 0.1%.
+pub const MAX_PANELS: usize = 2048;
+
 /// Build panels from upper and lower surface coordinates.
 ///
 /// Merges into a single closed counterclockwise loop:
@@ -247,6 +253,11 @@ fn validate_panels(panels: &[Panel]) -> Result<()> {
             "need at least {MIN_PANELS} panels, got {n}"
         )));
     }
+    if n > MAX_PANELS {
+        return Err(PavanError::InvalidGeometry(format!(
+            "at most {MAX_PANELS} panels are supported, got {n}"
+        )));
+    }
     let perimeter: f64 = panels.iter().map(|p| p.length).sum();
     let a2 = signed_area_x2(panels);
     if !(perimeter.is_finite() && a2.is_finite()) {
@@ -280,8 +291,9 @@ fn validate_panels(panels: &[Panel]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// - [`PavanError::InvalidGeometry`] for fewer than 4 panels, non-finite
-///   coordinates, a zero-area (zero-thickness) body, or clockwise panels.
+/// - [`PavanError::InvalidGeometry`] for fewer than 4 or more than
+///   [`MAX_PANELS`] panels, non-finite coordinates, a zero-area
+///   (zero-thickness) body, or clockwise panels.
 /// - [`PavanError::InvalidAngle`] for a non-finite angle of attack.
 /// - [`PavanError::ComputationError`] if the influence system is singular.
 pub fn solve(panels: &[Panel], alpha_rad: f64) -> Result<PanelSolution> {
@@ -731,6 +743,25 @@ mod tests {
     #[test]
     fn solve_multi_too_few_panels_errors() {
         assert!(solve_multi(&[], &[0.0]).is_err());
+    }
+
+    #[test]
+    fn too_many_panels_errors_before_allocating() {
+        // 2 × 1100 − 2 = 2198 panels > MAX_PANELS
+        let (upper, lower) = crate::airfoil::NacaProfile::naca0012().surface_coordinates(1100);
+        let panels = panels_from_surface(&upper, &lower);
+        assert!(panels.len() > MAX_PANELS);
+        let err = solve(&panels, 0.05);
+        assert!(
+            matches!(err, Err(PavanError::InvalidGeometry(_))),
+            "{err:?}"
+        );
+        assert!(solve_multi(&panels, &[0.05]).is_err());
+        // Exactly MAX_PANELS passes validation (2 × 1025 − 2 = 2048)
+        let (upper, lower) = crate::airfoil::NacaProfile::naca0012().surface_coordinates(1025);
+        let at_limit = panels_from_surface(&upper, &lower);
+        assert_eq!(at_limit.len(), MAX_PANELS);
+        assert!(validate_panels(&at_limit).is_ok());
     }
 
     #[test]

@@ -36,12 +36,19 @@ All criteria met:
 - [x] Propeller static thrust and power lapse: thrust capped by momentum theory,
   (2ρA·P²)^⅓ at rest (was 0 N); Gagg-Ferrar piston power lapse (was full power at any
   altitude)
+- [x] VLM dihedral in the Trefftz plane (matches near-field drag to 1e-15), dihedral
+  geometry over the projected span
+- [x] Panel/VLM size limits (`MAX_PANELS` 2048, `MAX_VLM_PANELS` 4096)
+- [x] Stability constructors (`LongitudinalStability::new`, `ControlSurface::new`)
+- [x] Geometric ↔ geopotential altitude helpers
 
 ---
 
-## Backlog (found in the 1.1.1 review, not yet done)
+## Backlog (deferred to after the Cyrius port)
 
-Ordered by impact. Items marked **behavior** change results and need a minor version.
+1.1.1 is the last Rust release. These items change the public API or depend on pravash,
+so they will be designed in the Cyrius port once it reproduces 1.1.1's results. Ordered
+by impact; **behavior** marks items that change results.
 
 - [ ] **cfd: higher effective Reynolds number** — semi-Lagrangian interpolation acts as a
   viscosity ~V·dx, so the grid flow is laminar at Re ~ 10² and Cl is about half the
@@ -54,13 +61,8 @@ Ordered by impact. Items marked **behavior** change results and need a minor ver
   every propeller engine lapses as naturally aspirated. A figure of merit or a critical
   altitude needs a new `PropulsionType::Propeller` field, which breaks construction:
   minor version. **behavior**
-- [ ] **stability: constructors** — `ControlSurface` and `LongitudinalStability` are
-  `#[non_exhaustive]` with no constructor, so downstream crates can only build them via serde.
 - [ ] **stability: trim with CL₀ and CL_δe** — `trim` measures α from the zero-lift line and
   ignores elevator lift.
-- [ ] **vlm: dihedral in the Trefftz plane** — induced drag uses spanwise distances only.
-- [ ] **atmosphere: geometric ↔ geopotential helper** (documented formula today).
-- [ ] **panel/vlm: size limits** — n² influence matrices are allocated without a bound.
 
 ## Future (demand-gated)
 

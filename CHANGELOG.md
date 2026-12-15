@@ -38,6 +38,16 @@ No public item was removed and no signature changed.
   used the leading panel's ¾-chord control point: Cm/CL = −0.75 instead of
   −0.25 with one chordwise panel) and is referenced to the mean aerodynamic
   chord (was the mean geometric chord; equal for rectangular wings).
+- **vlm**: wings with dihedral. The Trefftz-plane induced drag treated the
+  wake as flat (spanwise distances only), and the panels were raised by
+  |y|·sin Γ over the projected span, so a 30° wing was built at 26.6°. The
+  wake trace now uses full y–z distances and each strip's own normal, and
+  panels rise by |y|·tan Γ. CDi now equals a near-field Kutta–Joukowski
+  integration to 1e-15 at any dihedral. AR 8 rectangular, α = 5°, 30°
+  dihedral: CL 0.3738 → 0.3670, CDi 0.005702 → 0.005241 (was 8.8% high),
+  e 0.975 → 1.023; at 10°: CDi 0.006342 → 0.006308. Span efficiency is
+  referenced to the projected span, so a non-planar wing can exceed 1. Flat
+  wings are unchanged.
 - **panel**: Cm includes the moment of the axial pressure force,
   −∮Cp·[(x − 0.25)dx + y·dy] (the y·dy term was missing: −0.0033 → −0.0059
   for NACA 0012 at 5°).
@@ -126,18 +136,31 @@ No public item was removed and no signature changed.
   its T·V/P equals `froude_efficiency_at_density` to 1e-12.
 - **propulsion** — `piston_power_at_altitude(power_sl, altitude)`: the
   Gagg-Ferrar piston-engine power lapse, alongside `jet_thrust_at_altitude`.
-- 66 net new tests (309 → 375 unit, all features) with reference values:
+- **atmosphere** — `geopotential_altitude` and `geometric_altitude` convert
+  between geometric and geopotential metres with the US76 radius
+  `EARTH_RADIUS` = 6 356 766 m (geometric 86 km = 84 852 m geopotential).
+- **stability** — `LongitudinalStability::new(cl_alpha, cm_alpha, x_cg)`
+  derives the neutral point and static margin from the slopes, and
+  `ControlSurface::new` checks its chord fraction, span range and maximum
+  deflection. Both types are `#[non_exhaustive]`, so other crates could
+  only build them through serde.
+- **panel / vlm** — `MAX_PANELS` (2048) and `MAX_VLM_PANELS` (4096), the
+  largest systems the solvers accept.
+- 76 net new tests (309 → 385 unit, all features) with reference values:
   US76 layer table, NACA 1135 shock and Fanno values, inviscid NACA 0012/2412
   panel results, VLM convergence and scale invariance, CG-independent neutral
   point, CFD mass flux / lift fraction / symmetry / positive drag, finite-wing
   lift slope (Helmbold values, both limits, agreement with pavan's VLM within
   4%), propeller static thrust (momentum theory, the hover-power inverse,
   Froude consistency, continuity at rest, thrust falling with speed),
-  Gagg-Ferrar power lapse (70.4% at 10 000 ft, zero above 16.9 km). Several
+  Gagg-Ferrar power lapse (70.4% at 10 000 ft, zero above 16.9 km), dihedral
+  VLM drag against a near-field integration, US76 geometric/geopotential
+  pairs, the panel-count limits and the stability constructors. Several
   loose range checks were tightened to reference values. Plus a crate-level
   doctest.
-- 9 benchmarks: `atmosphere/standard_density_15km`, `…_35km`,
+- 10 benchmarks: `atmosphere/standard_density_15km`, `…_35km`,
   `atmosphere/pressure_altitude_stratosphere`,
+  `atmosphere/geopotential_altitude`,
   `compressible/oblique_shock_angle_strong`,
   `compressible/max_deflection_angle_m2`,
   `coefficients/finite_wing_lift_slope`,
@@ -177,6 +200,12 @@ No public item was removed and no signature changed.
 - **vlm**: `solve`/`solve_multi` indexed out of bounds (panic) when the panels
   came from a different wing; they now check the panel count, span, chords,
   angles and velocity. `generate_panels` no longer overflows on huge lattices.
+  Sweep or dihedral of ±90° or more is `InvalidGeometry`.
+- **panel / vlm**: the dense influence matrices were allocated with no
+  bound, so a large request aborted the process on allocation failure
+  (2 × 100 × 50 VLM panels asked for 1.6 GB). `solve`/`solve_multi` now
+  return `InvalidGeometry` above `MAX_PANELS` (2048; ≈ 135 MB) and
+  `MAX_VLM_PANELS` (4096; ≈ 270 MB) before allocating.
 - **panel**: clockwise (swapped upper/lower) panels returned Cl ≈ 0 and a
   zero-thickness body returned Ok(≈0); both are now `InvalidGeometry`.
   Non-finite α is `InvalidAngle` in panel and VLM solves.
@@ -235,6 +264,13 @@ baseline) and moved −50% on unchanged code, so they are not used as evidence.
   25 ns with one cube root (Cardano's second root is (V/3)²/∛t₁; two roots
   took 40 ns); piston_power_at_altitude 17 ns.
   compute_thrust_jet: 39 / 41 / 39 → 39 / 37 / 38 ns (parity)
+- Non-planar Trefftz drag, size limits and dihedral geometry, A/B against the
+  preceding 1.1.1 tree: vlm/rect_20x2_solve 62.5 / 60.0 / 61.0 →
+  60.6 / 57.6 / 60.1 µs, vlm/solve_multi_5_alphas_20x2 71.8 / 70.7 / 70.6 →
+  72.7 / 68.2 / 68.1 µs, vlm/generate_panels_40x4 4.34 / 4.31 / 4.34 →
+  4.31 / 4.34 / 4.38 µs, panel/naca0012_solve_100panels 1.120 / 1.126 /
+  1.106 → 1.126 / 1.125 / 1.054 ms (all parity);
+  atmosphere/geopotential_altitude 1 ns
 - cfd/step_100x50 (feature `cfd`): 15.56 / 15.46 / 15.75 / 15.63 →
   5.88 / 7.03 / 5.92 / 5.89 ms (−60%) — pravash's periodic path (no
   MacCormack, CG instead of DST), even with pavan's body projection added

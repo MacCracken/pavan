@@ -36,6 +36,68 @@ pub struct ControlSurface {
     pub max_deflection_rad: f64,
 }
 
+impl LongitudinalStability {
+    /// Stability summary from the airplane lift slope CL_α, the pitch-moment
+    /// slope Cm_α about the CG (as [`cm_alpha`] returns it) and the CG as a
+    /// fraction of MAC.
+    ///
+    /// The neutral point comes from [`neutral_point`] and the static margin is
+    /// x_np − x_cg = −Cm_α / CL_α, so the four fields always agree. With
+    /// CL_α = 0 the neutral point is the CG and the margin is zero.
+    #[must_use]
+    #[inline]
+    pub fn new(cl_alpha: f64, cm_alpha: f64, x_cg: f64) -> Self {
+        let x_np = neutral_point(cl_alpha, cm_alpha, x_cg);
+        Self {
+            neutral_point: x_np,
+            static_margin: static_margin(x_np, x_cg),
+            cm_alpha,
+            cl_alpha,
+        }
+    }
+}
+
+impl ControlSurface {
+    /// Control surface of flap chord ratio cf/c `chord_fraction`, spanning
+    /// `span_start`..`span_end` of the semi-span, deflecting up to
+    /// `max_deflection_rad` either way.
+    ///
+    /// # Errors
+    ///
+    /// [`PavanError::InvalidGeometry`] unless 0 < cf/c ≤ 1 and
+    /// 0 ≤ `span_start` < `span_end` ≤ 1; [`PavanError::InvalidAngle`] unless
+    /// 0 ≤ `max_deflection_rad` ≤ π/2. NaN fails every check.
+    pub fn new(
+        chord_fraction: f64,
+        span_start: f64,
+        span_end: f64,
+        max_deflection_rad: f64,
+    ) -> Result<Self> {
+        if !(chord_fraction > 0.0 && chord_fraction <= 1.0) {
+            return Err(PavanError::InvalidGeometry(format!(
+                "control surface chord fraction must be in (0, 1], got {chord_fraction}"
+            )));
+        }
+        if !(0.0 <= span_start && span_start < span_end && span_end <= 1.0) {
+            return Err(PavanError::InvalidGeometry(format!(
+                "control surface span must satisfy 0 <= start < end <= 1, \
+                 got {span_start}..{span_end}"
+            )));
+        }
+        if !(0.0..=std::f64::consts::FRAC_PI_2).contains(&max_deflection_rad) {
+            return Err(PavanError::InvalidAngle(format!(
+                "maximum deflection must be in [0, π/2] rad, got {max_deflection_rad}"
+            )));
+        }
+        Ok(Self {
+            chord_fraction,
+            span_start,
+            span_end,
+            max_deflection_rad,
+        })
+    }
+}
+
 /// Trim solution at a given flight condition.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -426,14 +488,68 @@ mod tests {
         assert!((back.alpha_rad - sol.alpha_rad).abs() < f64::EPSILON);
     }
 
+    // ── Constructors ──
+
+    #[test]
+    fn longitudinal_stability_new_derives_consistent_fields() {
+        // Same airplane as neutral_point_from_cm_alpha_is_independent_of_cg
+        let cma = cm_alpha(5.0, 0.25, 0.30, 0.7, 4.0, 0.9, 0.4);
+        let ls = LongitudinalStability::new(5.0, cma, 0.30);
+        assert!(
+            (ls.neutral_point - 0.5524).abs() < 1e-12,
+            "{}",
+            ls.neutral_point
+        );
+        assert!(
+            (ls.static_margin - 0.2524).abs() < 1e-12,
+            "{}",
+            ls.static_margin
+        );
+        assert!((ls.static_margin + cma / 5.0).abs() < 1e-12);
+        assert_eq!((ls.cl_alpha, ls.cm_alpha), (5.0, cma));
+        // Zero lift slope: NP at the CG, no margin
+        let flat = LongitudinalStability::new(0.0, -0.5, 0.3);
+        assert_eq!((flat.neutral_point, flat.static_margin), (0.3, 0.0));
+    }
+
+    #[test]
+    fn control_surface_new_accepts_and_rejects() {
+        let cs = ControlSurface::new(0.25, 0.3, 0.9, 25.0_f64.to_radians()).expect("valid");
+        assert_eq!(
+            (cs.chord_fraction, cs.span_start, cs.span_end),
+            (0.25, 0.3, 0.9)
+        );
+        assert!((flap_effectiveness(cs.chord_fraction) - 0.6090).abs() < 1e-4);
+        assert!(ControlSurface::new(1.0, 0.0, 1.0, 0.0).is_ok());
+        for (cf, a, b) in [
+            (0.0, 0.3, 0.9),
+            (1.2, 0.3, 0.9),
+            (f64::NAN, 0.3, 0.9),
+            (0.25, 0.9, 0.3),
+            (0.25, 0.5, 0.5),
+            (0.25, -0.1, 0.9),
+            (0.25, 0.3, 1.1),
+            (0.25, f64::NAN, 0.9),
+        ] {
+            assert!(
+                matches!(
+                    ControlSurface::new(cf, a, b, 0.3),
+                    Err(PavanError::InvalidGeometry(_))
+                ),
+                "cf {cf}, span {a}..{b}"
+            );
+        }
+        for max in [-0.1, 1.6, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                ControlSurface::new(0.25, 0.3, 0.9, max),
+                Err(PavanError::InvalidAngle(_))
+            ));
+        }
+    }
+
     #[test]
     fn serde_longitudinal_stability() {
-        let ls = LongitudinalStability {
-            neutral_point: 0.35,
-            static_margin: 0.10,
-            cm_alpha: -1.0,
-            cl_alpha: 5.0,
-        };
+        let ls = LongitudinalStability::new(5.0, -0.5, 0.25);
         let json = serde_json::to_string(&ls).expect("serialize");
         let back: LongitudinalStability = serde_json::from_str(&json).expect("deserialize");
         assert!((back.neutral_point - ls.neutral_point).abs() < f64::EPSILON);
@@ -441,12 +557,7 @@ mod tests {
 
     #[test]
     fn serde_control_surface() {
-        let cs = ControlSurface {
-            chord_fraction: 0.25,
-            span_start: 0.3,
-            span_end: 0.9,
-            max_deflection_rad: 25.0_f64.to_radians(),
-        };
+        let cs = ControlSurface::new(0.25, 0.3, 0.9, 25.0_f64.to_radians()).expect("valid");
         let json = serde_json::to_string(&cs).expect("serialize");
         let back: ControlSurface = serde_json::from_str(&json).expect("deserialize");
         assert!((back.chord_fraction - cs.chord_fraction).abs() < f64::EPSILON);

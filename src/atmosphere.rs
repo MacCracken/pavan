@@ -1,8 +1,8 @@
 //! ISA / US Standard Atmosphere 1976 model (ICAO Doc 7488).
 //!
-//! All altitudes are **geopotential** metres, as in the standard tables. To
-//! convert a geometric altitude z, use h = r₀·z / (r₀ + z) with
-//! r₀ = 6 356 766 m (about 0.3% lower at 20 km).
+//! All altitudes are **geopotential** metres, as in the standard tables.
+//! Convert a geometric altitude with [`geopotential_altitude`] (0.3% lower at
+//! 20 km) and back with [`geometric_altitude`].
 //!
 //! The model covers the seven standard layers from sea level to 84.852 km.
 //! Below sea level the troposphere lapse rate is extended downward (the
@@ -27,6 +27,9 @@ pub const G: f64 = 9.80665;
 pub const TROPOPAUSE: f64 = 11_000.0;
 /// Temperature at the tropopause (K) — ISA standard.
 pub const TROPOPAUSE_TEMPERATURE: f64 = 216.65;
+/// Earth radius r₀ (m) that relates geometric and geopotential altitude in
+/// the US Standard Atmosphere 1976.
+pub const EARTH_RADIUS: f64 = 6_356_766.0;
 
 /// One standard-atmosphere layer, with the per-layer constants of the
 /// hydrostatic solution precomputed at compile time so the hot paths do no
@@ -207,9 +210,69 @@ pub fn pressure_altitude(pressure_pa: f64) -> f64 {
     }
 }
 
+/// Geopotential altitude h (m) for a geometric altitude z (m) above mean
+/// sea level: h = r₀·z / (r₀ + z), r₀ = [`EARTH_RADIUS`]. This is the
+/// altitude the other functions in this module take.
+///
+/// US76: geometric 86 km is the model top, 84 852 m geopotential. Returns NaN
+/// for z ≤ −r₀ (no altitude there) and propagates NaN.
+#[must_use]
+#[inline]
+pub fn geopotential_altitude(geometric_m: f64) -> f64 {
+    if geometric_m <= -EARTH_RADIUS {
+        return f64::NAN;
+    }
+    EARTH_RADIUS * geometric_m / (EARTH_RADIUS + geometric_m)
+}
+
+/// Geometric altitude z (m) above mean sea level for a geopotential altitude
+/// h (m): z = r₀·h / (r₀ − h), the inverse of [`geopotential_altitude`].
+///
+/// US76: the 11 000 m (geopotential) tropopause is at 11 019 m geometric.
+/// Returns NaN for h ≥ r₀ (no finite altitude reaches it) and propagates NaN.
+#[must_use]
+#[inline]
+pub fn geometric_altitude(geopotential_m: f64) -> f64 {
+    if geopotential_m >= EARTH_RADIUS {
+        return f64::NAN;
+    }
+    EARTH_RADIUS * geopotential_m / (EARTH_RADIUS - geopotential_m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geometric_geopotential_known_values() {
+        // US76: Z = 86 km ↔ H = 84 852 m (model top); H = 11 km ↔ Z = 11 019.07 m
+        let h = geopotential_altitude(86_000.0);
+        assert!((h - 84_852.046).abs() < 1e-3, "got {h}");
+        let z = geometric_altitude(11_000.0);
+        assert!((z - 11_019.068).abs() < 1e-3, "got {z}");
+        // 0.3% lower at 20 km
+        let h20 = geopotential_altitude(20_000.0);
+        assert!((h20 - 19_937.272).abs() < 1e-3, "got {h20}");
+        assert_eq!(geopotential_altitude(0.0), 0.0);
+        assert_eq!(geometric_altitude(0.0), 0.0);
+    }
+
+    #[test]
+    fn geometric_geopotential_round_trip_and_domain() {
+        for z in [-5_000.0, 0.0, 1.0, 11_019.068, 50_000.0, 86_000.0, 1e6] {
+            let back = geometric_altitude(geopotential_altitude(z));
+            assert!((back - z).abs() <= 1e-9 * z.abs().max(1.0), "{z} → {back}");
+        }
+        // Geopotential is never above geometric (and equal at sea level)
+        assert!(geopotential_altitude(10_000.0) < 10_000.0);
+        assert!(geopotential_altitude(-EARTH_RADIUS).is_nan());
+        assert!(geometric_altitude(EARTH_RADIUS).is_nan());
+        assert!(geopotential_altitude(f64::NAN).is_nan());
+        assert!(geometric_altitude(f64::NAN).is_nan());
+        // ISA at a geometric altitude: 86 km geometric is the top-layer base
+        let t = standard_temperature(geopotential_altitude(86_000.0));
+        assert!((t - 186.946).abs() < 1e-3, "got {t}");
+    }
 
     #[test]
     fn sea_level_temperature() {
