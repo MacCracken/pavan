@@ -1,0 +1,305 @@
+# pavan.fcyr — numbers of every kind through every function, and damaged JSON through every reader, for
+# `cyrius fuzz --poison=ab --bounds`.
+#
+# A function is called with infinities, NaNs, zeros, subnormals, the greatest numbers, any bits at all and ordinary
+# values. It has to return, give the same bits when called again, and leave no block behind. A document is read and
+# written back to one that reads the same, or refused with a reason and the record as it was. One in four is read with
+# memory that runs out.
+
+include "tests/truth_code.cyr"
+
+const NUMBERS = 60000;
+const DOCUMENTS = 60000;
+const ROOM = 700;
+const RECORD = 512;                       # past the size of every record
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var read = 0;
+var short_of = 0;
+
+# The next pseudo-random 64 bits (xorshift64*).
+fn random(): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return state * 0x2545F4914F6CDD1D;
+}
+
+fn below(n): i64 {
+    return (random() >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring, id): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) {
+        print(what, strlen(what));
+        print(" ", 1);
+        print_num(id);
+        println("");
+    }
+    return 0;
+}
+
+# The bits of a number: half the time an ordinary one.
+fn number(): i64 {
+    var k = below(24);
+    if (k == 0) { return 0x7FF0000000000000; }
+    if (k == 1) { return 0xFFF0000000000000; }
+    if (k == 2) { return 0x7FF8000000000000; }
+    if (k == 3) { return 0; }
+    if (k == 4) { return 0x8000000000000000; }
+    if (k == 5) { return 1 + below(1000); }                        # subnormal
+    if (k == 6) { return 0x7FEFFFFFFFFFFFFF; }
+    if (k == 7) { return 0x3FF0000000000000 + below(3) - 1; }      # 1 and its neighbours
+    if (k < 12) { return random(); }
+    var x: f64 = f64_from(below(2000001) - 1000000) / 1000000.0;
+    if (k < 16) { x = x * 10.0; }
+    if (k == 16) { x = x * 100000.0; }
+    return load64(&x);
+}
+
+# One call of the function `id`, twice.
+fn round_number(id): i64 {
+    var x: i64[11];
+    var first: i64[4];
+    var again: i64[4];
+    var i = 0;
+    while (i < 11) {
+        x[i] = number();
+        i = i + 1;
+    }
+    if (id == 110) {                                               # a surface's points, and which of them
+        var n = 1 + below(40);
+        x[3] = f64_bits(n);
+        x[4] = f64_bits(below(n));
+    }
+    if (id == 130) {
+        x[6] = f64_bits(below(5));
+        x[7] = f64_bits(below(4));
+    }
+    memset(&first, 0, 32);
+    memset(&again, 0, 32);
+    var live = fl_live_count();
+    var e = truth_record(id, &x, &first);
+    if (id != 118 && id != 120 && id != 130) { expect(fl_live_count() == live, "a block is left by", id); }
+    expect(e >= PAVAN_ERR_NONE && e <= PAVAN_ERR_DESERIALIZE, "no code of pavan's from", id);
+    if (id == 118 || id == 119) { return 0; }
+    expect(truth_record(id, &x, &again) == e, "another code the second time from", id);
+    if (e == PAVAN_ERR_NONE) { expect(memeq(&first, &again, 32), "other bits the second time from", id); }
+    return 0;
+}
+
+# The bits of the f64 of an integer.
+fn f64_bits(n): i64 {
+    var x: f64 = f64_from(n);
+    return load64(&x);
+}
+
+# The readers: each with its writer, its record's size, and where in it which number of lists are; and a document.
+struct Reader { from; to; size; at; lists; text; }
+
+var READERS: i64[144];
+var readers = 0;
+
+#must_use
+fn reader(k): *Reader {
+    return &READERS + k * sizeof(Reader);
+}
+
+fn add(from, to, size, at, lists, text): i64 {
+    var r: *Reader = reader(readers);
+    r.from = from;
+    r.to = to;
+    r.size = size;
+    r.at = at;
+    r.lists = lists;
+    r.text = text;
+    readers = readers + 1;
+    return 0;
+}
+
+fn add_all(): i64 {
+    add(&pavan_naca_from_json, &pavan_naca_to_json, sizeof(PavanNacaProfile), 0, 0,
+      "{\"max_camber\":0.02,\"camber_position\":0.4,\"max_thickness\":0.12}");
+    add(&pavan_aero_force_from_json, &pavan_aero_force_to_json, sizeof(PavanAeroForce), 0, 0, "[30625.0,5e-324,-0.0]");
+    add(&pavan_wind_field_from_json, &pavan_wind_field_to_json, sizeof(PavanWindField), 0, 0,
+      "{\"velocity\":[13.163737421858904,1e999,0]}");
+    add(&pavan_aero_body_from_json, &pavan_aero_body_to_json, sizeof(PavanAeroBody), 0, 0,
+      "{\"reference_area\":16.2,\"cd0\":0.027,\"aspect_ratio\":7.5,\"oswald_efficiency\":0.8,\"chord\":1.5}");
+    add(&pavan_propulsion_from_json, &pavan_propulsion_to_json, sizeof(PavanPropulsion), 0, 0,
+      "{\"Propeller\":{\"power\":150000.0,\"eta_max\":0.85,\"diameter\":2.0}}");
+    add(&pavan_propulsion_from_json, &pavan_propulsion_to_json, sizeof(PavanPropulsion), 0, 0, "{\"Jet\":[5e4,2e-5]}");
+    add(&pavan_thrust_result_from_json, &pavan_thrust_result_to_json, sizeof(PavanThrustResult), 0, 0,
+      "{\"thrust\":2423.043,\"fuel_flow\":1e-300,\"efficiency\":0.8,\"x\":[{\"\":[]},null]}");
+    add(&pavan_longitudinal_stability_from_json, &pavan_longitudinal_stability_to_json,
+      sizeof(PavanLongitudinalStability), 0, 0, "[0.35,0.1,-0.5,5]");
+    add(&pavan_control_surface_from_json, &pavan_control_surface_to_json, sizeof(PavanControlSurface), 0, 0,
+      "{\"chord_fraction\":0.25,\"span_start\":0.3,\"span_end\":0.9,\"max_deflection_rad\":0.4}");
+    add(&pavan_trim_solution_from_json, &pavan_trim_solution_to_json, sizeof(PavanTrimSolution), 0, 0,
+      "{\"alpha_rad\":0.1,\"elevator_rad\":-0.03,\"cl\":0.5,\"cd\":0.0,\"cm_residual\":-6.9e-18}");
+    add(&pavan_panel_from_json, &pavan_panel_to_json, sizeof(PavanPanel), 0, 0,
+      "{\"start\":[1,0],\"end\":[0.5,0.25],\"center\":[0.75,0.125],\"normal\":[0,1],\"tangent\":[-1,0],\"length\":1}");
+    add(&pavan_wing_from_json, &pavan_wing_to_json, sizeof(PavanWingGeometry), 0, 0,
+      "{\"span\":10.0,\"root_chord\":2.0,\"tip_chord\":1.0,\"sweep_le_rad\":0.1,\"dihedral_rad\":0.05,"
+      + "\"twist_tip_rad\":-0.03,\"n_span\":8,\"n_chord\":2}");
+    add(&pavan_panel_solution_from_json, &pavan_panel_solution_to_json, sizeof(PavanPanelSolution),
+      offsetof(PavanPanelSolution, cp), 1, "{\"cl\":0.5,\"cd\":0.001,\"cm\":-0.05,\"cp\":[1.0,-0.7],\"gamma\":0.3}");
+    add(&pavan_vlm_solution_from_json, &pavan_vlm_solution_to_json, sizeof(PavanVlmSolution),
+      offsetof(PavanVlmSolution, span_cl), 2,
+      "{\"cl\":0.36,\"cdi\":0.007,\"cm\":-0.1,\"span_cl\":[0.3],\"circulation\":[0.1,0.2],\"oswald_efficiency\":1}");
+    add(&pavan_panel_mesh_from_json, &pavan_panel_mesh_to_json, sizeof(PavanPanelMesh), 0, 2,
+      "{\"points\":[[1.0,0.0],[0.0,0.0]],\"cp\":[0.5],\"cl\":0.6,\"cd\":0.01,\"cp_min\":-1.5,\"cp_max\":0.5}");
+    add(&pavan_airfoil_profile_from_json, &pavan_airfoil_profile_to_json, sizeof(PavanAirfoilProfile), 0, 4,
+      "{\"upper\":[[0,0]],\"lower\":[[0,0]],\"camber\":[],\"designation\":\"\\u00e9\\ud83d\\ude00\\\"\",\"chord\":1}");
+    add(&pavan_flow_field_from_json, &pavan_flow_field_to_json, sizeof(PavanFlowField2D), 0, 3,
+      "{\"velocities\":[[5.0,3.0]],\"scalar\":[5.8],\"dimensions\":[1,1],\"origin\":[0.0,-1.0],\"spacing\":0.5,"
+      + "\"scalar_name\":\"speed\",\"max_speed\":5.8}");
+    add(&pavan_boundary_layer_from_json, &pavan_boundary_layer_to_json, sizeof(PavanBoundaryLayerProfile), 0, 4,
+      "{\"x_stations\":[0.25,0.75],\"thickness\":[0.002],\"is_laminar\":[true,false],\"cf\":[0.001]}");
+    add(&pavan_vortex_filament_from_json, &pavan_vortex_filament_to_json, sizeof(PavanVortexFilament), 0, 0,
+      "{\"start\":[0.0,-1.5,0.0],\"end\":[1.0,0.0,2.0],\"gamma\":5.0}");
+    add(&pavan_vortex_set_from_json, &pavan_vortex_set_to_json, sizeof(PavanVortexSet), 0, 1,
+      "{\"filaments\":[{\"start\":[0,0,0],\"end\":[1,0,0],\"gamma\":5},[[1,0,0],[2,0,0],-2.5]]}");
+    add(&pavan_airfoil_cfd_config_from_json, &pavan_airfoil_cfd_config_to_json, sizeof(PavanAirfoilCfdConfig), 0, 0,
+      "{\"grid_nx\":200,\"grid_ny\":100,\"domain_size\":[10.0,5.0],\"dt\":0.0,\"freestream_velocity\":60.0,"
+      + "\"altitude\":2000.0,\"angle_of_attack_rad\":0.0,\"pressure_iterations\":40,\"use_multigrid\":true,"
+      + "\"surface_points\":80}");
+    add(&pavan_cfd_snapshot_from_json, &pavan_cfd_snapshot_to_json, sizeof(PavanCfdSnapshot), 0, 0,
+      "{\"step\":10,\"time\":0.01,\"cl\":0.5,\"cd\":0.03,\"cm\":-0.05,\"max_speed\":55.0,\"kinetic_energy\":1e3}");
+    add(&pavan_bl_mesh_params_from_json, &pavan_bl_mesh_params_to_json, sizeof(PavanBlMeshParams), 0, 0,
+      "{\"first_cell_height\":1e-5,\"bl_cells\":25,\"growth_ratio\":1.2,\"bl_thickness\":0.018}");
+    return 0;
+}
+
+# Fills `buf` with an input for `r`: its document under up to four edits, or one time in eight random bytes. Returns
+# its length.
+fn document(buf, r: *Reader): i64 {
+    var n = 0;
+    if (below(8) == 0) {
+        n = below(40);
+        var i = 0;
+        while (i < n) {
+            store8(buf + i, below(256));
+            i = i + 1;
+        }
+        return n;
+    }
+    n = strlen(r.text);
+    memcpy(buf, r.text, n);
+    var edits = below(5);
+    while (edits > 0) {
+        var at = below(n + 1);
+        var what = below(4);
+        var c = below(256);
+        if (below(4) > 0) { c = load8("{}[]:,\"\\0123456789.eE+-ntua= \t" + below(31)); }
+        if (what == 0 && at < n) { store8(buf + at, c); }
+        if (what == 1 && at < n) {
+            memmove(buf + at, buf + at + 1, n - at - 1);
+            n = n - 1;
+        }
+        if (what == 2 && n < ROOM) {
+            memmove(buf + at + 1, buf + at, n - at);
+            store8(buf + at, c);
+            n = n + 1;
+        }
+        if (what == 3 && below(4) == 0) { n = at; }
+        edits = edits - 1;
+    }
+    return n;
+}
+
+# One document: read, written, read again and written again.
+fn round_document(k): i64 {
+    var r: *Reader = reader(k);
+    var buf[ROOM + 8];
+    var record[RECORD];
+    var before[RECORD];
+    var err: PavanError;
+    var first: PavanBuf;
+    var second: PavanBuf;
+    var n = document(&buf, r);
+    var starve = -1;
+    if (below(4) == 0) { starve = below(12); }
+    var live = fl_live_count();
+    pavan_error_init(&err, 0);
+    pavan_buf_init(&first, 0);
+    pavan_buf_init(&second, 0);
+    memset(&record, 0, RECORD);                                    # empty lists, and marked where there are none
+    if (r.lists == 0) { memset(&record, 7, RECORD); }
+    memcpy(&before, &record, RECORD);
+    if (starve >= 0) { fl_fail_after(starve); }
+    var e = fncall4(r.from, &record, &buf, n, &err);
+    fl_fail_after(-1);
+    expect(memeq(&record + r.size, &before + r.size, RECORD - r.size), "bytes past the record are written by", k);
+    if (e == PAVAN_ERR_NONE) {
+        read = read + 1;
+        expect(fncall2(r.to, &record, &first) == PAVAN_ERR_NONE, "a value is not written by", k);
+        _pavan_lists_drop(&record + r.at, r.lists);
+        # What is written has null for a number past the finite ones, and that is not read.
+        if (fncall4(r.from, &record, first.ptr, first.len, 0) == PAVAN_ERR_NONE) {
+            fncall2(r.to, &record, &second);
+            expect(first.len == second.len && memeq(first.ptr, second.ptr, first.len) == 1, "other bytes by", k);
+            _pavan_lists_drop(&record + r.at, r.lists);
+        } else {
+            expect(has_null(&first), "what is written is not read by", k);
+        }
+    } else {
+        expect(memeq(&record, &before, r.size), "a refused record is changed by", k);
+        if (starve >= 0 && e == PAVAN_ERR_OUT_OF_MEMORY) {
+            short_of = short_of + 1;
+        } else {
+            expect(e == PAVAN_ERR_DESERIALIZE && err.code == e, "another refusal by", k);
+            expect(starve >= 0 || err.msg.len > 0, "no reason by", k);
+        }
+    }
+    pavan_error_drop(&err);
+    pavan_buf_drop(&first);
+    pavan_buf_drop(&second);
+    expect(fl_live_count() == live, "a block is left behind by", k);
+    return 0;
+}
+
+# 1 when the text has a null.
+fn has_null(b: *PavanBuf): i64 {
+    var i = 0;
+    while (i + 4 <= b.len) {
+        if (memeq(b.ptr + i, "null", 4) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    add_all();
+    var k = 0;
+    while (k < NUMBERS) {
+        round_number(1 + below(133));
+        k = k + 1;
+    }
+    k = 0;
+    while (k < DOCUMENTS) {
+        round_document(k % readers);
+        k = k + 1;
+    }
+    expect(read > DOCUMENTS / 10 && short_of > DOCUMENTS / 200, "not every way through was taken", 0);
+    expect(fl_poison_violations() == 0, "something was written outside a block or after its free", 0);
+    print_num(NUMBERS);
+    print(" calls, ", 8);
+    print_num(DOCUMENTS);
+    print(" documents, ", 12);
+    print_num(read);
+    print(" read, ", 7);
+    print_num(short_of);
+    print(" out of memory; ", 16);
+    print_num(bad);
+    println(" promises broken");
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

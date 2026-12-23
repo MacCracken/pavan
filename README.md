@@ -1,49 +1,61 @@
 # Pavan
 
-**Pavan** (पवन — Sanskrit for "wind, breeze") — aerodynamics engine for the [AGNOS](https://github.com/MacCracken/agnosticos) ecosystem.
+**Pavan** (पवन — Sanskrit for "wind, breeze") — aerodynamics engine for the [AGNOS](https://github.com/MacCracken/agnosticos) ecosystem, in
+[Cyrius](https://github.com/MacCracken/cyrius).
+
+Every function is within one fixed limit of its exact value ([ADR 002](docs/adr/002-accuracy-and-the-error-limit.md)), and results are the same to the bit
+on x86-64, aarch64 and Windows. The CFD has no exact value to compare with: it is checked by what its flow must satisfy.
 
 ## Features
 
-- **ISA Atmosphere** — seven-layer ISA / US Standard Atmosphere 1976 to 84.852 km (geopotential): temperature, pressure, density, pressure altitude, geometric ↔ geopotential altitude, speed of sound, Mach number
-- **NACA Airfoils** — 4-digit profiles with camber and thickness, cosine-spaced surface coordinates
+- **ISA atmosphere** — seven-layer ISA / US Standard Atmosphere 1976 to 84.852 km (geopotential): temperature, pressure, density, pressure altitude, geometric ↔ geopotential altitude, speed of sound, Mach number
+- **NACA airfoils** — 4-digit profiles with camber and thickness, cosine-spaced surface coordinates
 - **Coefficients** — thin airfoil lift (Cl = 2π·sin α), finite-wing lift slope (Helmbold), drag polar with induced drag, L/D optimization
 - **Forces** — lift, drag, Reynolds number, Sutherland viscosity, body → wind frame
-- **Boundary Layer** — Blasius laminar, turbulent (1/7th power), transition, skin friction
+- **Boundary layer** — Blasius laminar, turbulent, transition, skin friction
 - **Wind** — uniform fields, logarithmic and power-law profiles, wind chill
-- **Vehicle** — AeroBody presets (light aircraft, glider), altitude-dependent forces with the finite-wing lift slope
-- **Panel Method** — 2D Hess-Smith source + vortex panels: Cp, Cl, Cd, Cm, multi-α solve
-- **Vortex Lattice** — 3D VLM for tapered/swept/twisted/dihedral wings: CL, CDi (non-planar Trefftz plane), Cm, span loading, Oswald e
-- **Compressible Flow** — isentropic relations, normal and oblique (weak/strong) shocks, Prandtl-Meyer, Fanno, Rayleigh
+- **Vehicle** — body presets (light aircraft, glider), altitude-dependent forces with the finite-wing lift slope
+- **Panel method** — 2D Hess-Smith source + vortex panels: Cp, Cl, Cd, Cm, many angles at once
+- **Vortex lattice** — 3D, for tapered, swept, twisted and dihedral wings: CL, CDi (non-planar Trefftz plane), Cm, span loading, Oswald e
+- **Compressible flow** — isentropic relations, normal and oblique (weak/strong) shocks, Prandtl-Meyer, Fanno, Rayleigh
 - **Stability** — neutral point, static margin, Cm_α, flap/elevator effectiveness, trim
 - **Propulsion** — jet thrust lapse and TSFC, piston power lapse (Gagg-Ferrar), propeller efficiency, momentum-theory static and low-speed thrust, Froude efficiency
-- **Bridges** — primitive-value conversions for badal, pravash, goonj and ushma
-- **Optional** — `cfd` (pravash Navier-Stokes airfoil flow with a body-aware cut-cell projection; laminar, effective Re ~ 10²), `soorat-compat` (visualization data), `logging`
+- **Bridges** — primitive-value conversions for badal, pravash, goonj and ushma; visualization data for soorat
+- **CFD** — a bundle of its own on pravash: Navier-Stokes airfoil flow with a body-aware cut-cell projection (laminar, effective Re ~ 10²)
 
-## Quick Start
+## Quick start
 
-```rust
-use pavan::{airfoil::NacaProfile, atmosphere, coefficients, forces, panel};
+In `cyrius.cyml`:
 
-let rho = atmosphere::standard_density(0.0);  // sea level: 1.225 kg/m³
-let q = atmosphere::dynamic_pressure(rho, 100.0);  // 6125 Pa at 100 m/s
-
-let alpha = 5.0_f64.to_radians();
-let cl = coefficients::lift_coefficient_thin_airfoil(alpha);  // ~0.548
-let l = forces::lift(q, 16.0, cl);  // lift on 16 m² wing
-
-// Inviscid NACA 0012 at 5° with the panel method: Cl ≈ 0.60
-let (upper, lower) = NacaProfile::naca0012().surface_coordinates(100);
-let panels = panel::panels_from_surface(&upper, &lower);
-let sol = panel::solve(&panels, alpha).expect("valid geometry");
+```toml
+[deps.pavan]
+git = "https://github.com/MacCracken/pavan.git"
+tag = "2.0.0"
+modules = ["dist/pavan.cyr"]
 ```
 
-## Dependency Stack
+```cyrius
+include "lib/pavan.cyr"
 
-- [hisab](https://crates.io/crates/hisab) — linear algebra, root finding, vectors
-- [pravash](https://crates.io/crates/pravash) — grid Navier-Stokes (feature `cfd`)
-- serde, thiserror, tracing
+alloc_init();
+var rho: f64 = pavan_standard_density(0.0);                       # 1.225 kg/m³ at sea level
+var q: f64 = pavan_dynamic_pressure(rho, 100.0);                  # 6125 Pa at 100 m/s
+var alpha: f64 = 0.08726646259971647;                             # 5°
+var cl: f64 = pavan_lift_coefficient_thin_airfoil(alpha);         # 0.548
+var lift: f64 = pavan_lift(q, 16.0, cl);                          # N, on 16 m²
+```
 
-MSRV: Rust 1.100 (edition 2024).
+[docs/examples](docs/examples) has a flight at 3000 m and a CFD run, and [the guide](docs/guides/getting-started.md) the panel method, errors, memory and logging.
+
+## Documentation
+
+- [Getting started](docs/guides/getting-started.md), and coming from the Rust crate
+- [Where pavan differs from the Rust crate](docs/development/conflicts.md), with both values
+- [Architecture](docs/architecture/overview.md), [decisions](docs/adr/README.md), [benchmarks](docs/benchmarks.md), [roadmap](docs/development/roadmap.md)
+
+## Dependencies
+
+The Cyrius stdlib (6.7.24). The CFD bundle needs [pravash](https://github.com/MacCracken/pravash) 2.0.1.
 
 ## Consumers
 

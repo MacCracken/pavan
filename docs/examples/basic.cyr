@@ -1,0 +1,44 @@
+# basic.cyr — a flight at 3000 m: the air, the speed of sound, a section, an aircraft and the wind near the ground.
+#
+#   cyrius run docs/examples/basic.cyr
+
+include "dist/pavan.cyr"
+
+# "name: x unit", x to `digits` decimals.
+fn line(name, x: f64, digits, unit): i64 {
+    var text[64];
+    print(name, strlen(name));
+    print(": ", 2);
+    print(&text, fmt_float_fixed_buf(load64(&x), &text, digits));
+    println(unit);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var altitude: f64 = 3000.0;
+    var speed: f64 = 80.0;
+    var t: f64 = pavan_standard_temperature(altitude);
+    line("temperature at 3000 m", t, 1, " K");
+    line("pressure", pavan_standard_pressure(altitude), 0, " Pa");
+    line("density", pavan_standard_density(altitude), 3, " kg/m³");
+    line("speed of sound", pavan_speed_of_sound(t), 1, " m/s");
+    line("Mach number at 80 m/s", pavan_mach_number(speed, t), 3, "");
+
+    var alpha: f64 = 0.08726646259971647;                          # 5°
+    line("lift coefficient of a thin airfoil at 5°", pavan_lift_coefficient_thin_airfoil(alpha), 3, "");
+
+    var body: PavanAeroBody;
+    var force: PavanAeroForce;
+    pavan_aero_body_light_aircraft(&body);
+    pavan_aero_body_compute_forces(&force, &body, speed, altitude, alpha);
+    line("lift of a light aircraft", force.lift, 0, " N");
+    line("its drag", force.drag, 0, " N");
+    line("their ratio", pavan_lift_to_drag_ratio(force.lift, force.drag), 1, "");
+
+    line("wind at 100 m, for 10 m/s at 10 m", pavan_log_wind_profile(10.0, 100.0, 10.0, 0.03), 1, " m/s");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

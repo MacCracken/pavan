@@ -1,0 +1,69 @@
+# cfd.bcyr — the twins of 1.1.1's criterion benches of the cfd feature: NACA 0012 on 100 by 50 cells.
+
+include "lib/thread.cyr"
+include "lib/pravash.cyr"
+include "tests/lib.cyr"
+include "src/cfd.cyr"
+include "tests/lib_bench.cyr"
+
+var OUT: i64[8];
+var SETTINGS: i64[16];
+
+#must_use
+fn settings(): *PavanAirfoilCfdConfig {
+    return &SETTINGS;
+}
+
+# A new simulation, freed again; `steps` steps are timed when `b` is a bench.
+fn once(steps, b): i64 {
+    var p: PavanNacaProfile;
+    var s: PavanAirfoilCfd;
+    pavan_naca0012(&p);
+    var e = pavan_airfoil_cfd_new(&s, &p, settings(), 0);
+    if (b != 0) {
+        bench_batch_start(b);
+        while (steps > 0) {
+            e = e | pavan_airfoil_cfd_step(&s, 0, 0);
+            steps = steps - 1;
+        }
+        bench_batch_stop(b, 1);
+    }
+    pavan_airfoil_cfd_drop(&s);
+    return e;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var c: *PavanAirfoilCfdConfig = settings();
+    pavan_airfoil_cfd_config_default_for(c, 50.0, 0.0);
+    c.grid_nx = 100;
+    c.grid_ny = 50;
+    c.domain_width = 10.0;
+    c.domain_height = 5.0;
+    c.dt = 0.001;
+    c.pressure_iterations = 20;
+    c.use_multigrid = 0;
+    c.surface_points = 60;
+    var e = once(0, 0);                    # it is one the library takes
+    A[0] = 0;
+    A[1] = 0;
+    measure("cfd/airfoil_new_100x50", &once, 8);
+    var b = bench_new("cfd/step_100x50");  # the first step of a new simulation, as criterion's iter_batched
+    var w = 0;
+    while (w < WINDOWS) {
+        e = e | once(1, b);
+        w = w + 1;
+    }
+    bench_report(b);
+    A[0] = &OUT;
+    arg(1, 1.0);
+    arg(2, 50.0);
+    arg(3, 0.0);
+    arg(4, 1.0);
+    arg(5, 1.2);
+    measure("cfd/bl_mesh_params", &pavan_bl_mesh_params, 16384);
+    return e;
+}
+
+var r = main();
+sys_exit_group(r);

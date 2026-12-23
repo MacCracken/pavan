@@ -1,0 +1,149 @@
+# airfoil.cyr — NACA four-digit sections: thickness, camber line and surface points (airfoil.rs).
+#
+# The thickness is NACA's y_t = 5t (0.2969√x − 0.1260x − 0.3516x² + 0.2843x³ − 0.1015x⁴), its open trailing edge
+# included, and the camber line two parabolas that meet at the greatest camber.
+
+# A section, as fractions of the chord: greatest camber (first digit/100), its position (second digit/10) and greatest
+# thickness (the last two digits/100).
+struct PavanNacaProfile { max_camber: f64; camber_position: f64; max_thickness: f64; }
+
+# A point on or beside a section, the chord 1.
+struct PavanPoint { x: f64; y: f64; }
+
+# Point i of a buffer of PavanPoints.
+#must_use
+fn pavan_point_at(points: *PavanBuf, i): *PavanPoint {
+    var p = points.ptr;
+    return p + 16 * i;
+}
+
+# Puts at `out` the section of four digits: 2, 4, 1, 2 is NACA 2412. Each is meant to be 0 to 9; a larger one is scaled
+# the same way. Returns PAVAN_ERR_NONE.
+fn pavan_naca_from_digits(out: *PavanNacaProfile, d1, d2, d3, d4): i64 {
+    out.max_camber = f64_from(d1) / 100.0;
+    out.camber_position = f64_from(d2) / 10.0;
+    out.max_thickness = f64_from(d3 * 10 + d4) / 100.0;
+    return PAVAN_ERR_NONE;
+}
+
+# Puts these three fractions at `out`. Returns PAVAN_ERR_NONE.
+fn pavan_naca_new(out: *PavanNacaProfile, max_camber: f64, camber_position: f64, max_thickness: f64): i64 {
+    out.max_camber = max_camber;
+    out.camber_position = camber_position;
+    out.max_thickness = max_thickness;
+    return PAVAN_ERR_NONE;
+}
+
+# NACA 0012: symmetric, 12 % thick.
+fn pavan_naca0012(out: *PavanNacaProfile): i64 {
+    return pavan_naca_from_digits(out, 0, 0, 1, 2);
+}
+
+# NACA 2412: 2 % camber at 40 % of the chord, 12 % thick.
+fn pavan_naca2412(out: *PavanNacaProfile): i64 {
+    return pavan_naca_from_digits(out, 2, 4, 1, 2);
+}
+
+# NACA 4415: 4 % camber at 40 % of the chord, 15 % thick.
+fn pavan_naca4415(out: *PavanNacaProfile): i64 {
+    return pavan_naca_from_digits(out, 4, 4, 1, 5);
+}
+
+# true when the section has no camber.
+#must_use
+#pure
+fn pavan_naca_is_symmetric(p: *PavanNacaProfile): bool {
+    return p.max_camber == 0.0;
+}
+
+# (x, 1 − x) of station i of n, by full-cosine spacing, x = ½(1 − cos(πi/(n − 1))) = sin²(πi/(2(n − 1))): each of the
+# two is accurate however small it is. The points crowd at the edges, which the panel method needs to converge.
+#must_use
+fn _pavan_naca_station(i, n): (f64, f64) {
+    var last = n - 1;
+    if (last < 1) { last = 1; }
+    var half: f64 = _PAVAN_HALF_PI / f64_from(last);
+    var s: f64 = _pavan_sin(half * f64_from(i));
+    var c: f64 = _pavan_sin(half * f64_from(last - i));
+    return (s * s, c * c);
+}
+
+# The half thickness of a section of thickness t at x = 1 − u. NACA's coefficients are whole ten-thousandths; behind
+# mid-chord the polynomial is taken in u, where its large terms do not cancel: 21 of them are left at the trailing edge.
+#must_use
+#pure
+fn _pavan_naca_half_thickness(t: f64, x: f64, u: f64): f64 {
+    var root: f64 = f64_sqrt(x);
+    var sum: f64 = 0.0;
+    if (x < 0.5) {
+        sum = 2969.0 * root - x * (1260.0 + x * (3516.0 - x * (2843.0 - 1015.0 * x)));
+    } else {
+        sum = 21.0 + u * (3823.0 - 2969.0 / (1.0 + root) - u * (1077.0 - u * (1217.0 - 1015.0 * u)));
+    }
+    return t * sum / 2000.0;
+}
+
+# (y_c, dy_c/dx) of the camber line at x = 1 − u. A camber position of 0 has no line, and one of 1 or more a single
+# parabola over the whole chord.
+#must_use
+#pure
+fn _pavan_naca_camber(p: *PavanNacaProfile, x: f64, u: f64): (f64, f64) {
+    var m: f64 = p.max_camber;
+    var at: f64 = p.camber_position;
+    if (m == 0.0 || at == 0.0) { return (0.0, 0.0); }
+    var side: f64 = at;
+    var from: f64 = x;
+    if (x >= at && at < 1.0) {
+        side = 1.0 - at;
+        from = u;
+    }
+    # Both parabolas are m z (2 − z), z the distance from their own end over its length.
+    var z: f64 = from / side;
+    return (m * z * (2.0 - z), 2.0 * m * (at - x) / (side * side));
+}
+
+# Fills the buffers `upper` and `lower` with the `num_points` PavanPoints of each surface, from the leading edge at
+# x = 0 to the trailing edge at x = 1; they must be initialised, and what they held is written over. A point is the
+# camber line's, half a thickness up or down its normal. PAVAN_ERR_OUT_OF_MEMORY, with both empty, when they cannot be
+# had; a count below 1 gives none.
+fn pavan_naca_surface_coordinates(p: *PavanNacaProfile, num_points, upper: *PavanBuf, lower: *PavanBuf): i64 {
+    upper.len = 0;
+    lower.len = 0;
+    if (num_points <= 0) { return PAVAN_ERR_NONE; }
+    if (_pavan_buf_reserve(upper, num_points, 16) != PAVAN_ERR_NONE
+      || _pavan_buf_reserve(lower, num_points, 16) != PAVAN_ERR_NONE) {
+        #ifdef PAVAN_LOGGING
+        _pavan_warn("cannot allocate {i} airfoil surface points", num_points, 0);
+        #endif
+        return PAVAN_ERR_OUT_OF_MEMORY;
+    }
+    var i = 0;
+    while (i < num_points) {
+        var x, u = _pavan_naca_station(i, num_points);
+        var yt: f64 = _pavan_naca_half_thickness(p.max_thickness, x, u);
+        var yc, slope = _pavan_naca_camber(p, x, u);
+        var along: f64 = _pavan_hypot(1.0, slope);
+        var cos_t: f64 = 1.0 / along;
+        var sin_t: f64 = slope / along;
+        var up: *PavanPoint = pavan_point_at(upper, i);
+        var down: *PavanPoint = pavan_point_at(lower, i);
+        up.x = x - yt * sin_t;
+        up.y = yc + yt * cos_t;
+        down.x = x + yt * sin_t;
+        down.y = yc - yt * cos_t;
+        i = i + 1;
+    }
+    upper.len = num_points;
+    lower.len = num_points;
+    return PAVAN_ERR_NONE;
+}
+
+# Appends the section's JSON, as serde_json writes 1.1.1's NacaProfile.
+fn pavan_naca_to_json(p: *PavanNacaProfile, out: *PavanBuf): i64 {
+    return _pavan_json_put_record(out, p, "max_camber\0camber_position\0max_thickness\0");
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_naca_from_json(profile: *PavanNacaProfile, p, n, err: *PavanError): i64 {
+    return _pavan_json_read_record(profile, "max_camber\0camber_position\0max_thickness\0", p, n, err);
+}

@@ -1,0 +1,531 @@
+# compressible.cyr — one-dimensional gas dynamics (compressible.rs): isentropic flow, normal and oblique shocks,
+# Prandtl–Meyer expansion, and the Fanno (friction) and Rayleigh (heat addition) duct flows.
+#
+# The relations are those of NACA Report 1135, whose equation numbers are given. Each is written in the quantity that
+# keeps its digits: x = M² − 1 = (M − 1)(M + 1) near the speed of sound, q = 1/M² far above it, and
+# κ = (γ − 1)/(γ + 1), 1/6 for air. At γ = 1 the isentropic functions take their limits, those of an isothermal gas.
+
+# M² − 1.
+#must_use
+#pure
+fn _pavan_m2_less_1(mach: f64): f64 {
+    return (mach - 1.0) * (mach + 1.0);
+}
+
+# PAVAN_ERR_NONE for a finite γ > 1, or PAVAN_ERR_COMPUTATION.
+fn _pavan_check_gamma(gamma: f64, err: *PavanError): i64 {
+    if (_pavan_is_finite(gamma) == 1 && gamma > 1.0) { return PAVAN_ERR_NONE; }
+    return _pavan_fail(err, PAVAN_ERR_COMPUTATION, "ratio of specific heats must be finite and > 1, got {}",
+      load64(&gamma), 0, 0, 0);
+}
+
+# ── isentropic flow ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# T/T₀ = 1/(1 + ½(γ − 1)M²) (eq. 43).
+#must_use
+#pure
+fn pavan_isentropic_temperature_ratio(mach: f64, gamma: f64): f64 {
+    return 1.0 / (1.0 + 0.5 * (gamma - 1.0) * mach * mach);
+}
+
+# p/p₀ = (T/T₀)^(γ/(γ − 1)) (eq. 44).
+#must_use
+fn pavan_isentropic_pressure_ratio(mach: f64, gamma: f64): f64 {
+    var l: f64 = _pavan_log1p_over(gamma - 1.0, 0.5 * mach * mach);
+    return _pavan_exp(-gamma * l);
+}
+
+# ρ/ρ₀ = (T/T₀)^(1/(γ − 1)) (eq. 45).
+#must_use
+fn pavan_isentropic_density_ratio(mach: f64, gamma: f64): f64 {
+    var l: f64 = _pavan_log1p_over(gamma - 1.0, 0.5 * mach * mach);
+    return _pavan_exp(-l);
+}
+
+# ln((2 + (γ − 1)M²)/(γ + 1))/κ = ln(1 + κx)/κ, whose half is the logarithm of M A/A*. w is M².
+#must_use
+fn _pavan_throat_log(gamma: f64, w: f64, x: f64): f64 {
+    var k: f64 = (gamma - 1.0) / (gamma + 1.0);
+    if (k * x < -0.5) {
+        var l: f64 = _pavan_ln((2.0 + (gamma - 1.0) * w) / (gamma + 1.0));
+        return l / k;
+    }
+    return _pavan_log1p_over(k, x);
+}
+
+# Area ratio A/A* = [(2/(γ + 1))(1 + ½(γ − 1)M²)]^((γ + 1)/(2(γ − 1)))/M (eq. 80); +∞ at M = 0.
+#must_use
+fn pavan_isentropic_area_ratio(mach: f64, gamma: f64): f64 {
+    if (mach == 0.0) { return _pavan_inf(); }
+    var l: f64 = _pavan_throat_log(gamma, mach * mach, _pavan_m2_less_1(mach));
+    var root: f64 = _pavan_exp(0.25 * l);
+    return root / mach * root;
+}
+
+# ln(A/A*) at M² = 1 + x: ½[ln(1 + κx)/κ − ln(1 + x)]. Near the throat, where both logarithms are nearly x, it is taken
+# from what they lack of it.
+#must_use
+fn _pavan_ln_area_ratio(k: f64, x: f64): f64 {
+    if (x > 1.0) {
+        var l: f64 = _pavan_log1p(x);
+        return 0.5 * (_pavan_log1p_over(k, x) - l);
+    }
+    var near: f64 = _pavan_log1p_gap(k * x);
+    return 0.5 * (_pavan_log1p_gap(x) - near / k);
+}
+
+# M of the supersonic root of ln(A/A*) = g > 0, by Newton's method in ln x. ln(A/A*) is convex there: it starts from the
+# root of what is left at x → 0, (1 − κ)x²/4, or from that of its asymptote M = (A/A*)^((γ − 1)/2)/κ^((γ + 1)/4), which
+# is above the root and, past M = 1e20, the root itself to an f64.
+#must_use
+fn _pavan_area_supersonic(gamma: f64, g: f64, area_ratio: f64): f64 {
+    var k: f64 = (gamma - 1.0) / (gamma + 1.0);
+    var rest: f64 = 2.0 / (gamma + 1.0);                           # 1 − κ
+    var x: f64 = 2.0 * f64_sqrt(g / rest);
+    if (x > 1.0) {
+        var far: f64 = _pavan_pow(area_ratio, 0.5 * (gamma - 1.0));
+        far = far * _pavan_pow(k, -0.25 * (gamma + 1.0));
+        if (far > 100000000000000000000.0) { return far; }
+        x = far * far;
+    }
+    var i = 0;
+    while (i < 100) {
+        var slope: f64 = 0.5 * rest * (x / (1.0 + k * x)) * (x / (1.0 + x));
+        var step: f64 = (g - _pavan_ln_area_ratio(k, x)) / slope;
+        x = x * _pavan_exp(step);
+        if (f64_abs(step) <= 0.000000001) { return f64_sqrt(1.0 + x); }
+        i = i + 1;
+    }
+    return _pavan_nan();
+}
+
+# M of the subsonic root of ln(A/A*) = g > 0. Near the throat by Newton's method in x, from the left of the root;
+# further away in ln M, from below, and the last value is put through M = (M A/A*)/(A/A*), which contracts its error.
+#must_use
+fn _pavan_area_subsonic(gamma: f64, g: f64, area_ratio: f64): f64 {
+    var k: f64 = (gamma - 1.0) / (gamma + 1.0);
+    var rest: f64 = 2.0 / (gamma + 1.0);
+    var x: f64 = -2.0 * f64_sqrt(g / rest);
+    var i = 0;
+    if (x > -0.75) {
+        while (i < 100) {
+            var slope: f64 = 0.5 * rest * x / ((1.0 + k * x) * (1.0 + x));
+            var step: f64 = (g - _pavan_ln_area_ratio(k, x)) / slope;
+            x = x + step;
+            if (f64_abs(step) <= -0.000000001 * x) { return f64_sqrt(1.0 + x); }
+            i = i + 1;
+        }
+        return _pavan_nan();
+    }
+    var l: f64 = 0.5 * _pavan_throat_log(gamma, 0.0, -1.0) - g;
+    while (i < 100) {
+        var w: f64 = _pavan_exp(2.0 * l);
+        var lift: f64 = 0.5 * _pavan_throat_log(gamma, w, w - 1.0);
+        var step: f64 = (lift - l - g) * (2.0 + (gamma - 1.0) * w) / (2.0 * (1.0 - w));
+        l = l + step;
+        if (f64_abs(step) <= 0.000000001) {
+            w = _pavan_exp(2.0 * l);
+            var up: f64 = _pavan_exp(0.5 * _pavan_throat_log(gamma, w, w - 1.0));
+            return up / area_ratio;
+        }
+        i = i + 1;
+    }
+    return _pavan_nan();
+}
+
+# Puts at `out` the Mach number of an area ratio A/A* ≥ 1: the supersonic one when `supersonic` is not 0, else the
+# subsonic one. PAVAN_ERR_INVALID_GEOMETRY for a ratio that is below 1 or not finite.
+fn pavan_mach_from_area_ratio(out: *f64, area_ratio: f64, gamma: f64, supersonic, err: *PavanError): i64 {
+    var e = _pavan_check_gamma(gamma, err);
+    if (e != PAVAN_ERR_NONE) { return e; }
+    if (!(_pavan_is_finite(area_ratio) == 1 && area_ratio >= 1.0)) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY, "area ratio must be finite and >= 1.0, got {}",
+          load64(&area_ratio), 0, 0, 0);
+    }
+    var m: f64 = 1.0;
+    if (area_ratio > 1.0) {
+        var g: f64 = _pavan_ln_ratio(area_ratio, 1.0);
+        if (supersonic != 0) {
+            m = _pavan_area_supersonic(gamma, g, area_ratio);
+        } else {
+            m = _pavan_area_subsonic(gamma, g, area_ratio);
+        }
+    }
+    return _pavan_put_finite(out, m, "area ratio inversion failed: the Mach number", err);
+}
+
+# ── normal shocks ───────────────────────────────────────────────────────────────────────────────────────────────────
+# M₁ is the upstream Mach number. Below 1 there is no shock: M₂ is M₁, and the ratios are 1.
+
+# (T₂/T₁ − 1)/(γ − 1) = 2(M² − 1)(γ + 1/M²)/(γ + 1)² (eq. 95).
+#must_use
+#pure
+fn _pavan_shock_heat(m1: f64, gamma: f64): f64 {
+    var gp1: f64 = gamma + 1.0;
+    return 2.0 * _pavan_m2_less_1(m1) * (gamma + 1.0 / (m1 * m1)) / (gp1 * gp1);
+}
+
+# Downstream Mach number: M₂² = (1 + ½(γ − 1)M₁²)/(γM₁² − ½(γ − 1)) (eq. 96).
+#must_use
+#pure
+fn pavan_normal_shock_mach(m1: f64, gamma: f64): f64 {
+    if (m1 < 1.0) { return m1; }
+    var half: f64 = 0.5 * (gamma - 1.0);
+    var q: f64 = 1.0 / (m1 * m1);
+    var den: f64 = gamma - half * q;
+    if (den <= 0.0) { return 0.0; }
+    var m2: f64 = f64_sqrt((q + half) / den);
+    return m2;
+}
+
+# Static pressure ratio p₂/p₁ = 1 + 2γ(M₁² − 1)/(γ + 1) (eq. 93).
+#must_use
+#pure
+fn pavan_normal_shock_pressure_ratio(m1: f64, gamma: f64): f64 {
+    if (m1 < 1.0) { return 1.0; }
+    return 1.0 + 2.0 * gamma / (gamma + 1.0) * _pavan_m2_less_1(m1);
+}
+
+# Static temperature ratio T₂/T₁ (eq. 95).
+#must_use
+#pure
+fn pavan_normal_shock_temperature_ratio(m1: f64, gamma: f64): f64 {
+    if (m1 < 1.0) { return 1.0; }
+    return 1.0 + (gamma - 1.0) * _pavan_shock_heat(m1, gamma);
+}
+
+# Density ratio ρ₂/ρ₁ = (γ + 1)M₁²/((γ − 1)M₁² + 2) (eq. 94).
+#must_use
+#pure
+fn pavan_normal_shock_density_ratio(m1: f64, gamma: f64): f64 {
+    if (m1 < 1.0) { return 1.0; }
+    return (gamma + 1.0) / (gamma - 1.0 + 2.0 / (m1 * m1));
+}
+
+# Total pressure ratio p₀₂/p₀₁, at most 1 (eq. 99): with r = ρ₂/ρ₁ and τ = T₂/T₁ it is r τ^(−1/(γ − 1)), since the
+# total temperature does not change.
+#must_use
+fn pavan_normal_shock_total_pressure_ratio(m1: f64, gamma: f64): f64 {
+    if (m1 < 1.0) { return 1.0; }
+    var q: f64 = 1.0 / (m1 * m1);
+    var part: f64 = 1.0 - q;
+    if (m1 < 1.4) { part = _pavan_m2_less_1(m1) * q; }
+    var ln_r: f64 = _pavan_log1p(2.0 * part / (gamma - 1.0 + 2.0 * q));
+    var ln_t: f64 = _pavan_log1p_over(gamma - 1.0, _pavan_shock_heat(m1, gamma));
+    return _pavan_exp(ln_r - ln_t);
+}
+
+# ── oblique shocks ──────────────────────────────────────────────────────────────────────────────────────────────────
+# β is the shock's angle and θ the flow's deflection. With w = M₁² sin² β − 1 and v = M₁² cos² β, so that w + v = x,
+# eq. 139a is tan θ = 2w √(v/(1 + w))/(2 + (γ − 1)M₁² + 2v), in which nothing cancels. w runs from 0 at the Mach angle
+# to x at a normal shock, and θ has one maximum between.
+
+# tan θ of w and v; `base` is 2 + (γ − 1)M₁².
+#must_use
+#pure
+fn _pavan_tan_deflection(w: f64, v: f64, base: f64): f64 {
+    var root: f64 = f64_sqrt(v / (1.0 + w));
+    return 2.0 * w / (base + 2.0 * v) * root;
+}
+
+# w where θ is greatest: the closed form of eq. 168,
+# sin² β = [(γ + 1)M² − 4 + √((γ + 1)((γ + 1)M⁴ + 8(γ − 1)M² + 16))]/(4γM²), rearranged so that it keeps its digits as
+# M → 1, where w is 2x/3.
+#must_use
+#pure
+fn _pavan_w_at_max_deflection(x: f64, gamma: f64): f64 {
+    if (x <= 0.0) { return 0.0; }
+    var gp1: f64 = gamma + 1.0;
+    var mid: f64 = 10.0 * gamma - 6.0;
+    var share: f64 = 0.0;
+    if (x < 1.0) {
+        var root: f64 = f64_sqrt(gp1 * (9.0 * gp1 + x * (mid + gp1 * x)));
+        share = (mid + gp1 * x) / (root + 3.0 * gp1);
+    } else {
+        var i: f64 = 1.0 / x;
+        var root: f64 = f64_sqrt(gp1 * (gp1 + i * (mid + 9.0 * gp1 * i)));
+        share = (mid * i + gp1) / (root + 3.0 * gp1 * i);
+    }
+    return gp1 * x * (1.0 + share) / (4.0 * gamma);
+}
+
+# w of the weak shock of tan θ = t > 0, between 0 and `top`, where θ is greatest: Newton's method from the root of θ's
+# tangent at w = 0, held to a bracket.
+#must_use
+fn _pavan_weak_shock(x: f64, base: f64, t: f64, top: f64): f64 {
+    var lo: f64 = 0.0;
+    var hi: f64 = top;
+    var w: f64 = t * (0.5 * base + x) / f64_sqrt(x);
+    if (!(w < top)) { w = 0.5 * top; }
+    var i = 0;
+    while (i < 80) {
+        var v: f64 = x - w;
+        var f: f64 = _pavan_tan_deflection(w, v, base);
+        if (f < t) { lo = w; } else { hi = w; }
+        var slope: f64 = 1.0 / w - 0.5 / v - 0.5 / (1.0 + w) + 2.0 / (base + 2.0 * v);
+        var next: f64 = w + (t / f - 1.0) / slope;
+        if (!(next > lo && next < hi)) { next = 0.5 * (lo + hi); }
+        var step: f64 = f64_abs(next - w);
+        w = next;
+        if (step <= 0.0000000000000002 * w) { return w; }
+        i = i + 1;
+    }
+    return w;
+}
+
+# √v of the strong shock of tan θ = t > 0, between 0, the normal shock, and `top`, by the same method.
+#must_use
+fn _pavan_strong_shock(x: f64, base: f64, t: f64, top: f64): f64 {
+    var lo: f64 = 0.0;
+    var hi: f64 = top;
+    var r: f64 = 0.5 * t * base / x * f64_sqrt(1.0 + x);
+    if (!(r < top)) { r = 0.5 * top; }
+    var i = 0;
+    while (i < 80) {
+        var v: f64 = r * r;
+        var w: f64 = x - v;
+        var f: f64 = _pavan_tan_deflection(w, v, base);
+        if (f < t) { lo = r; } else { hi = r; }
+        var slope: f64 = 1.0 / r + r * (1.0 / (1.0 + w) - 2.0 / w - 4.0 / (base + 2.0 * v));
+        var next: f64 = r + (t / f - 1.0) / slope;
+        if (!(next > lo && next < hi)) { next = 0.5 * (lo + hi); }
+        var step: f64 = f64_abs(next - r);
+        r = next;
+        if (step <= 0.0000000000000002 * r) { return r; }
+        i = i + 1;
+    }
+    return r;
+}
+
+# The greatest deflection of an attached oblique shock (rad); 0 for M₁ ≤ 1.
+#must_use
+fn pavan_max_deflection_angle(m1: f64, gamma: f64): f64 {
+    if (m1 <= 1.0) { return 0.0; }
+    if (m1 != m1) { return m1; }
+    # Past 1e40 all that is left of M is 1/M² < 1e-80, and M⁴ would overflow in the end.
+    var m: f64 = _pavan_min(m1, 10000000000000000000000000000000000000000.0);
+    var x: f64 = _pavan_m2_less_1(m);
+    var w: f64 = _pavan_w_at_max_deflection(x, gamma);
+    return _pavan_atan(_pavan_tan_deflection(w, x - w, 2.0 + (gamma - 1.0) * m * m));
+}
+
+# Puts at `out` the angle β (rad) of the oblique shock that deflects a flow of M₁ by θ (rad): the strong one when
+# `strong` is not 0, else the weak one. θ = 0 gives the Mach angle asin(1/M₁), or π/2. PAVAN_ERR_INVALID_VELOCITY
+# unless M₁ is finite and at least 1, and PAVAN_ERR_INVALID_ANGLE for a θ that is negative, not finite or past the
+# greatest, from which the shock is detached.
+fn pavan_oblique_shock_angle(out: *f64, m1: f64, theta_rad: f64, gamma: f64, strong, err: *PavanError): i64 {
+    if (!(_pavan_is_finite(m1) == 1 && m1 >= 1.0)) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_VELOCITY, "oblique shock requires finite M >= 1, got {}", load64(&m1),
+          0, 0, 0);
+    }
+    if (!(_pavan_is_finite(theta_rad) == 1 && theta_rad >= 0.0)) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_ANGLE, "deflection angle must be finite and non-negative, got {}",
+          load64(&theta_rad), 0, 0, 0);
+    }
+    var e = _pavan_check_gamma(gamma, err);
+    if (e != PAVAN_ERR_NONE) { return e; }
+    var x: f64 = _pavan_m2_less_1(m1);
+    var beta: f64 = _PAVAN_HALF_PI;
+    if (theta_rad == 0.0) {
+        if (strong == 0) { beta = _pavan_atan2(1.0, f64_sqrt(x)); }
+        return _pavan_put_finite(out, beta, "shock angle", err);
+    }
+    var most: f64 = pavan_max_deflection_angle(m1, gamma);
+    if (theta_rad > most) {
+        var deg: f64 = theta_rad * 180.0 / _PAVAN_PI;
+        var top: f64 = most * 180.0 / _PAVAN_PI;
+        return _pavan_fail(err, PAVAN_ERR_INVALID_ANGLE,
+          "deflection {4}° exceeds the maximum {4}° at M = {}: the shock detaches", load64(&deg), load64(&top),
+          load64(&m1), 0);
+    }
+    var t: f64 = _pavan_tan(theta_rad);
+    var base: f64 = 2.0 + (gamma - 1.0) * m1 * m1;
+    var peak: f64 = _pavan_w_at_max_deflection(x, gamma);
+    if (strong != 0) {
+        var r: f64 = _pavan_strong_shock(x, base, t, f64_sqrt(x - peak));
+        beta = _pavan_atan2(f64_sqrt(1.0 + (x - r * r)), r);
+    } else {
+        var w: f64 = _pavan_weak_shock(x, base, t, peak);
+        beta = _pavan_atan2(f64_sqrt(1.0 + w), f64_sqrt(x - w));
+    }
+    return _pavan_put_finite(out, beta, "shock angle", err);
+}
+
+# Downstream Mach number of an oblique shock of angle β that deflects the flow by θ (rad): the normal shock's of
+# M₁ sin β, over sin(β − θ) (eq. 131). 0 when β = θ.
+#must_use
+fn pavan_oblique_shock_mach(m1: f64, beta_rad: f64, theta_rad: f64, gamma: f64): f64 {
+    var across: f64 = m1 * _pavan_sin(beta_rad);
+    var after: f64 = pavan_normal_shock_mach(across, gamma);
+    var s: f64 = _pavan_sin(beta_rad - theta_rad);
+    if (s == 0.0) { return 0.0; }
+    return after / s;
+}
+
+# ── Prandtl–Meyer expansion ─────────────────────────────────────────────────────────────────────────────────────────
+
+# ν at √(M² − 1) = m, rk being √κ (eq. 171a): atan(rk m)/rk − atan m. Both are nearly m when it is small, and then it is
+# taken from what they lack of it; else as (1/rk − 1) atan(rk m) less the angle between atan m and atan(rk m), for the
+# two are close when γ is large.
+#must_use
+fn _pavan_expansion(m: f64, rk: f64): f64 {
+    if (m > 1.5) {
+        if (rk == 0.0) { return m - _pavan_atan(m); }
+        var far: f64 = _pavan_atan(rk * m);
+        var rest: f64 = (1.0 - rk * rk) / (1.0 + rk);              # 1 − rk
+        return rest / rk * far - _pavan_atan(rest / (1.0 / m + rk * m));
+    }
+    if (rk == 0.0) { return _pavan_atan_gap(m); }
+    var near: f64 = _pavan_atan_gap(rk * m);
+    return _pavan_atan_gap(m) - near / rk;
+}
+
+# Prandtl–Meyer function ν(M) = √((γ+1)/(γ−1)) atan √((γ−1)/(γ+1) (M² − 1)) − atan √(M² − 1) (rad); 0 for M ≤ 1.
+#must_use
+fn pavan_prandtl_meyer_angle(mach: f64, gamma: f64): f64 {
+    if (mach <= 1.0) { return 0.0; }
+    var m: f64 = f64_sqrt(_pavan_m2_less_1(mach));
+    if (mach > 100000000.0) { m = mach; }               # M² − 1 is M² to an f64, and past 1e154 would overflow
+    return _pavan_expansion(m, f64_sqrt((gamma - 1.0) / (gamma + 1.0)));
+}
+
+# m = √(M² − 1) of ν(m) = nu > 0, for an m up to `top`, where ν(m) turns from convex to concave: Newton's method in ln m
+# from the root of (1 − κ)m³/3, which is above ν.
+#must_use
+fn _pavan_expansion_low(nu: f64, k: f64, rest: f64, top: f64): f64 {
+    var rk: f64 = f64_sqrt(k);
+    var m: f64 = _pavan_min(_pavan_cbrt(3.0 * nu / rest), top);
+    var i = 0;
+    while (i < 100) {
+        var mm: f64 = m * m;
+        var slope: f64 = rest * mm * m / ((1.0 + k * mm) * (1.0 + mm));
+        var step: f64 = (nu - _pavan_expansion(m, rk)) / slope;
+        var next: f64 = _pavan_min(m * _pavan_exp(step), 1.1 * top);
+        step = f64_abs(next - m);
+        m = next;
+        if (step <= 0.000000001 * m) { return m; }
+        i = i + 1;
+    }
+    return _pavan_nan();
+}
+
+# w = 1/m of ν_max − ν(m) = left > 0: Newton's method on atan(w/rk)/rk − atan w, which is concave, from below.
+#must_use
+fn _pavan_expansion_high(left: f64, k: f64, rest: f64): f64 {
+    var rk: f64 = f64_sqrt(k);
+    var w: f64 = left * k / rest;
+    var i = 0;
+    while (i < 100) {
+        var far: f64 = _pavan_atan(w / rk);
+        var turn: f64 = _pavan_atan(w);
+        var slope: f64 = rest / ((k + w * w) * (1.0 + w * w));
+        var step: f64 = (left - (far / rk - turn)) / slope;
+        w = w + step;
+        if (f64_abs(step) <= 0.000000001 * w) { return w; }
+        i = i + 1;
+    }
+    return _pavan_nan();
+}
+
+# Puts at `out` the Mach number of a Prandtl–Meyer angle ν (rad). PAVAN_ERR_INVALID_ANGLE for a ν that is negative, not
+# finite, or not below ν_max = (π/2)(√((γ + 1)/(γ − 1)) − 1), which M → ∞ alone reaches.
+fn pavan_mach_from_prandtl_meyer(out: *f64, nu_rad: f64, gamma: f64, err: *PavanError): i64 {
+    var e = _pavan_check_gamma(gamma, err);
+    if (e != PAVAN_ERR_NONE) { return e; }
+    if (!(_pavan_is_finite(nu_rad) == 1 && nu_rad >= 0.0)) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_ANGLE, "Prandtl-Meyer angle must be finite and non-negative, got {}",
+          load64(&nu_rad), 0, 0, 0);
+    }
+    var k: f64 = (gamma - 1.0) / (gamma + 1.0);
+    var rest: f64 = 2.0 / (gamma + 1.0);                           # 1 − κ
+    var rk: f64 = f64_sqrt(k);
+    var most: f64 = _PAVAN_HALF_PI * rest / (rk * (1.0 + rk));
+    if (nu_rad >= most) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_ANGLE, "Prandtl-Meyer angle {4} must be below the maximum {4}",
+          load64(&nu_rad), load64(&most), 0, 0);
+    }
+    var mach: f64 = 1.0;
+    if (nu_rad > 0.0) {
+        var turn: f64 = f64_sqrt(1.0 / rk);                        # ν(m)'s inflection
+        if (nu_rad <= _pavan_expansion(turn, rk)) {
+            mach = _pavan_hypot(1.0, _pavan_expansion_low(nu_rad, k, rest, turn));
+        } else {
+            var w: f64 = _pavan_expansion_high(most - nu_rad, k, rest);
+            mach = _pavan_hypot(1.0, w) / w;
+        }
+    }
+    return _pavan_put_finite(out, mach, "Prandtl-Meyer inversion failed: the Mach number", err);
+}
+
+# ── Fanno flow: adiabatic, with friction ────────────────────────────────────────────────────────────────────────────
+
+# Friction parameter 4fL*/D = (1 − M²)/(γM²) + ((γ + 1)/(2γ)) ln((γ + 1)M²/(2 + (γ − 1)M²)); +∞ at M = 0. Its two terms
+# cancel, to second order at M = 1. With s = 1 − 1/M² and y the logarithm's argument less 1, which is
+# 2s/((γ + 1)/M² + (γ − 1)s), it is [s y − ½(γ + 1)(y − ln(1 + y))]/γ, in which they cancel little.
+#must_use
+fn pavan_fanno_parameter(mach: f64, gamma: f64): f64 {
+    if (mach == 0.0) { return _pavan_inf(); }
+    var gp1: f64 = gamma + 1.0;
+    var gm1: f64 = gamma - 1.0;
+    var q: f64 = 1.0 / (mach * mach);
+    var s: f64 = 1.0 - q;
+    if (f64_abs(mach) < 2.0) { s = _pavan_m2_less_1(mach) * q; }
+    var y: f64 = 2.0 * s / (gp1 * q + gm1 * s);
+    if (y > -0.5 && y < 1.0) { return (s * y - 0.5 * gp1 * _pavan_log1p_gap(y)) / gamma; }
+    var l: f64 = _pavan_ln(gp1 / (2.0 * q + gm1));
+    return (0.5 * gp1 * l - s) / gamma;
+}
+
+# Temperature ratio T/T* = (γ + 1)/(2 + (γ − 1)M²).
+#must_use
+#pure
+fn pavan_fanno_temperature_ratio(mach: f64, gamma: f64): f64 {
+    return (gamma + 1.0) / (2.0 + (gamma - 1.0) * mach * mach);
+}
+
+# Pressure ratio p/p* = √(T/T*)/M; +∞ at M = 0.
+#must_use
+#pure
+fn pavan_fanno_pressure_ratio(mach: f64, gamma: f64): f64 {
+    if (mach == 0.0) { return _pavan_inf(); }
+    var root: f64 = f64_sqrt(pavan_fanno_temperature_ratio(mach, gamma));
+    return root / mach;
+}
+
+# ── Rayleigh flow: frictionless, with heat addition ─────────────────────────────────────────────────────────────────
+
+# Static temperature ratio T/T* = ((γ + 1)M/(1 + γM²))².
+#must_use
+#pure
+fn pavan_rayleigh_temperature_ratio(mach: f64, gamma: f64): f64 {
+    var den: f64 = 1.0 + gamma * mach * mach;
+    if (den == 0.0) { return 0.0; }
+    var root: f64 = (gamma + 1.0) * mach / den;
+    return root * root;
+}
+
+# Static pressure ratio p/p* = (γ + 1)/(1 + γM²).
+#must_use
+#pure
+fn pavan_rayleigh_pressure_ratio(mach: f64, gamma: f64): f64 {
+    var den: f64 = 1.0 + gamma * mach * mach;
+    if (den == 0.0) { return 0.0; }
+    return (gamma + 1.0) / den;
+}
+
+# Total temperature ratio T₀/T₀* = 2(γ + 1)M²(1 + ½(γ − 1)M²)/(1 + γM²)².
+#must_use
+#pure
+fn pavan_rayleigh_total_temperature_ratio(mach: f64, gamma: f64): f64 {
+    var gp1: f64 = gamma + 1.0;
+    var gm1: f64 = gamma - 1.0;
+    if (f64_abs(mach) > 1.0) {
+        var q: f64 = 1.0 / (mach * mach);
+        var over: f64 = q + gamma;
+        return gp1 * (2.0 * q + gm1) / (over * over);
+    }
+    var den: f64 = 1.0 + gamma * mach * mach;
+    if (den == 0.0) { return 0.0; }
+    var root: f64 = mach / den;
+    return gp1 * root * root * (2.0 + gm1 * mach * mach);
+}

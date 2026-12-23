@@ -1,0 +1,361 @@
+# flow.tcyr — the atmosphere, the coefficients and forces, the boundary layer, the wind, the vehicles and the bridges:
+# published values, 1.1.1's tests of them and the inputs they refuse. scripts/oracle/truth.py holds every function to
+# its exact value; these are the values a reader can look up.
+
+include "tests/lib.cyr"
+
+# U.S. Standard Atmosphere 1976 (https://ntrs.nasa.gov/citations/19770009539), tables 4 and I: the base of each layer in
+# geopotential metres, its temperature (K) and its pressure (Pa).
+var US76: f64[24] = {
+    0.0, 288.15, 101325.0,
+    11000.0, 216.65, 22632.06,
+    20000.0, 216.65, 5474.889,
+    32000.0, 228.65, 868.0187,
+    47000.0, 270.65, 110.9063,
+    51000.0, 270.65, 66.93887,
+    71000.0, 214.65, 3.95642,
+    84852.0, 186.946, 0.3733836
+};
+
+# Altitudes (m) to go there and back from: geopotential, and geometric.
+var ALTITUDES: f64[17] = { -2000.0, 0.0, 5000.0, 11000.0, 15000.0, 20000.0, 25000.0, 32000.0, 40000.0, 47000.0,
+    49000.0, 51000.0, 60000.0, 71000.0, 80000.0, 84852.0, 90000.0 };
+var GEOMETRIC: f64[7] = { -5000.0, 0.0, 1.0, 11019.068, 50000.0, 86000.0, 1000000.0 };
+
+# Two panels: suction on the upper one, and pressure on the lower.
+var CP: f64[2] = { -1.0, 0.5 };
+var LENGTHS: f64[2] = { 1.0, 1.0 };
+var NORMALS: f64[2] = { 1.0, -1.0 };
+
+# rust src/atmosphere.rs
+fn test_atmosphere() {
+    test_group("the atmosphere's layers");
+    var i = 0;
+    while (i < 8) {
+        var h: f64 = US76[3 * i];
+        var t: f64 = US76[3 * i + 1];
+        var p: f64 = US76[3 * i + 2];
+        near(pavan_standard_temperature(h), t, 0.0000000001, "a base's temperature");
+        near(pavan_standard_pressure(h), p, 0.00002 * p, "a base's pressure");
+        near(pavan_standard_density(h) * PAVAN_GAS_CONSTANT_AIR * t, pavan_standard_pressure(h), 0.000000000000001 * p,
+          "the gas law at a base");
+        if (i > 0) {
+            var below: f64 = pavan_standard_pressure(h - 0.000001);
+            near(pavan_standard_pressure(h + 0.000001), below, 0.000000001 * below, "the pressure is continuous there");
+            near(pavan_standard_temperature(h + 0.000001), pavan_standard_temperature(h - 0.000001), 0.000001,
+              "and the temperature");
+        }
+        i = i + 1;
+    }
+    test_group("the atmosphere's published values");
+    near(pavan_standard_density(0.0), 1.225, 0.00000005, "1.2250 kg/m³ at sea level");
+    near(pavan_standard_density(11000.0), 0.36392, 0.000005, "0.36392 at 11 km");
+    near(pavan_standard_density(32000.0), 0.013225, 0.000001, "0.013225 at 32 km");
+    near(pavan_standard_density(50000.0), 0.00097752, 0.00000002, "0.00097752 at 50 km");
+    near(pavan_standard_temperature(15000.0), 216.65, 0.0, "216.65 K at 15 km");
+    near(pavan_standard_temperature(25000.0), 221.65, 0.0000000001, "221.65 K at 25 km");
+    near(pavan_standard_temperature(40000.0), 251.05, 0.0000000001, "251.05 K at 40 km");
+    near(pavan_standard_temperature(60000.0), 245.45, 0.0000000001, "245.45 K at 60 km");
+    near(pavan_speed_of_sound(288.15), 340.294, 0.001, "340.294 m/s at sea level");
+    near(pavan_speed_of_sound(216.65), 295.069, 0.001, "295.069 m/s at 11 km");
+    near(pavan_speed_of_sound(228.65), 303.13, 0.005, "303.13 m/s at 32 km");
+    assert(pavan_standard_density(15000.0) < pavan_standard_density(11000.0), "thinner at 15 km than at 11");
+    near(pavan_standard_temperature(1000000.0), 186.946, 0.0000000001, "isothermal above the top layer's base");
+    assert(pavan_standard_density(100000.0) > 0.0, "and thin");
+    assert(pavan_standard_density(1000000.0) < 0.000000000000000000000000000001, "and thinner");
+
+    test_group("the pressure altitude");
+    i = 0;
+    while (i < 17) {
+        near(pavan_pressure_altitude(pavan_standard_pressure(ALTITUDES[i])), ALTITUDES[i], 0.00000001, "inverts it");
+        i = i + 1;
+    }
+    same(pavan_pressure_altitude(0.0), 0.0, "0 for no pressure");
+    same(pavan_pressure_altitude(-1.0), 0.0, "0 for a negative one");
+
+    test_group("geometric and geopotential altitudes");
+    near(pavan_geopotential_altitude(86000.0), 84852.046, 0.0005, "86 km is 84 852 m");
+    near(pavan_geometric_altitude(11000.0), 11019.068, 0.0005, "11 km is at 11 019 m");
+    near(pavan_geopotential_altitude(20000.0), 19937.272, 0.0005, "20 km is 19 937 m");
+    near(pavan_standard_temperature(pavan_geopotential_altitude(86000.0)), 186.946, 0.0005, "186.946 K at 86 km");
+    i = 0;
+    while (i < 7) {
+        var h: f64 = pavan_geopotential_altitude(GEOMETRIC[i]);
+        near(pavan_geometric_altitude(h), GEOMETRIC[i], 0.000000001, "there and back");
+        i = i + 1;
+    }
+    is_nan(pavan_geopotential_altitude(-PAVAN_EARTH_RADIUS), "none at the earth's centre");
+    is_nan(pavan_geometric_altitude(PAVAN_EARTH_RADIUS), "none at the earth's radius");
+    same(pavan_geopotential_altitude(INFINITY), PAVAN_EARTH_RADIUS, "r₀ at infinity");
+    same(pavan_standard_temperature(INFINITY), 186.946, "and the top layer's temperature");
+
+    test_group("speeds in the atmosphere");
+    near(pavan_dynamic_pressure(1.225, 100.0), 6125.0, 0.000000000001, "½ρV²");
+    same(pavan_dynamic_pressure(0.0, 100.0), 0.0, "none without air");
+    near(pavan_mach_number(pavan_speed_of_sound(288.15), 288.15), 1.0, 0.0000000000000003, "Mach 1");
+    assert(pavan_mach_number(100.0, 288.15) < 1.0, "100 m/s is subsonic");
+    assert(pavan_mach_number(500.0, 288.15) > 1.0, "500 m/s is not");
+    same(pavan_speed_of_sound(0.0), 0.0, "no sound at 0 K");
+    same(pavan_speed_of_sound(-10.0), 0.0, "or below");
+    same(pavan_mach_number(100.0, 0.0), 0.0, "nor a Mach number");
+    is_nan(pavan_standard_temperature(NAN), "a NaN altitude's temperature");
+    is_nan(pavan_standard_pressure(NAN), "pressure");
+    is_nan(pavan_standard_density(NAN), "density");
+    is_nan(pavan_geopotential_altitude(NAN), "geopotential altitude");
+    is_nan(pavan_geometric_altitude(NAN), "and geometric one");
+    return 0;
+}
+
+# rust src/coefficients.rs
+fn test_coefficients() {
+    test_group("lift");
+    near(pavan_lift_coefficient_thin_airfoil(rad(5.0)), 0.54762, 0.000005, "2π sin 5°");
+    near(pavan_lift_coefficient_thin_airfoil(rad(10.0)), 1.09106, 0.000005, "2π sin 10°");
+    same(pavan_lift_coefficient_thin_airfoil(rad(-5.0)), -pavan_lift_coefficient_thin_airfoil(rad(5.0)), "odd");
+    same(pavan_lift_coefficient_thin_airfoil(0.0), 0.0, "none at 0°");
+    var a0: f64 = 2.0 * PI;
+    near(pavan_finite_wing_lift_slope(a0, 7.5), 4.827235, 0.0000005, "Helmbold at A = 7.5");
+    near(pavan_finite_wing_lift_slope(a0, 6.0), 4.528664, 0.0000005, "at 6");
+    near(pavan_finite_wing_lift_slope(a0, 2.0), 2.602581, 0.0000005, "at 2");
+    near(pavan_finite_wing_lift_slope(0.9 * a0, 6.0), 4.207394, 0.0000005, "and for a section of 0.9 · 2π");
+    same(pavan_finite_wing_lift_slope(a0, INFINITY), a0, "the section's for an endless wing");
+    near(pavan_finite_wing_lift_slope(a0, 1000000000.0), a0 * (1.0 - 0.000000002), 0.000000000000002, "a₀(1 − 2/A)");
+    near(pavan_finite_wing_lift_slope(a0, 0.001), PI * 0.0005, 0.000001, "πA/2 for a slender wing");
+    near(pavan_finite_wing_lift_slope(5.0, 0.001), PI * 0.0005, 0.000001, "whatever its section");
+    near(pavan_finite_wing_lift_slope(a0, 20.0), a0 / 1.1, 0.03, "near the lifting line's at A = 20");
+    assert(a0 / 2.0 > 1.2 * pavan_finite_wing_lift_slope(a0, 2.0), "and well below it at 2");
+    var last: f64 = 0.0;
+    var a: f64 = 0.5;
+    while (a <= 32.0) {
+        var slope: f64 = pavan_finite_wing_lift_slope(a0, a);
+        assert(slope > last && slope < a0, "it grows with A");
+        last = slope;
+        a = 2.0 * a;
+    }
+    same(pavan_finite_wing_lift_slope(a0, 0.0), a0, "no correction for no aspect ratio");
+    same(pavan_finite_wing_lift_slope(a0, -3.0), a0, "or a negative one");
+    is_nan(pavan_finite_wing_lift_slope(a0, NAN), "a NaN one");
+    same(pavan_finite_wing_lift_slope(0.0, 7.5), 0.0, "a section without lift");
+
+    test_group("drag");
+    same(pavan_drag_coefficient(0.02, 0.0, 8.0, 0.8), 0.02, "C_D0 without lift");
+    near(pavan_drag_coefficient(0.02, 0.5, 8.0, 0.8), 0.0324340, 0.00000005, "C_D0 + C_L²/(πeA)");
+    assert(pavan_drag_coefficient(0.02, 0.5, 12.0, 0.8) < pavan_drag_coefficient(0.02, 0.5, 4.0, 0.8), "less with A");
+    same(pavan_drag_coefficient(0.02, 0.5, 0.0, 0.8), 0.02, "C_D0 for no aspect ratio");
+    same(pavan_drag_coefficient(0.02, 0.5, 8.0, 0.0), 0.02, "for no efficiency");
+    same(pavan_drag_coefficient(0.02, 0.5, -5.0, 0.8), 0.02, "and for a negative aspect ratio");
+    near(pavan_lift_to_drag_ratio(1.0, 0.05), 20.0, 0.00000000000001, "C_L/C_D");
+    same(pavan_lift_to_drag_ratio(1.0, 0.0), 0.0, "0 without drag");
+    near(pavan_max_lift_to_drag_ratio(0.01, 20.0, 0.85), 36.54, 0.005, "a glider's best ratio");
+    near(pavan_cl_at_max_ld(0.02, 8.0, 0.8), 0.6341, 0.00005, "√(πeA C_D0)");
+    var cl: f64 = pavan_cl_at_max_ld(0.02, 8.0, 0.8);
+    near(pavan_lift_to_drag_ratio(cl, pavan_drag_coefficient(0.02, cl, 8.0, 0.8)),
+      pavan_max_lift_to_drag_ratio(0.02, 8.0, 0.8), 0.00000000000001, "is where the ratio is greatest");
+    same(pavan_max_lift_to_drag_ratio(0.0, 8.0, 0.8), 0.0, "0 without C_D0");
+    same(pavan_max_lift_to_drag_ratio(0.02, -8.0, 0.8), 0.0, "for a negative aspect ratio");
+    same(pavan_max_lift_to_drag_ratio(0.02, 8.0, -0.8), 0.0, "efficiency");
+    same(pavan_max_lift_to_drag_ratio(-0.02, 8.0, 0.8), 0.0, "or C_D0");
+    same(pavan_cl_at_max_ld(0.02, -8.0, 0.8), 0.0, "and its C_L");
+    same(pavan_cl_at_max_ld(0.02, 8.0, -0.8), 0.0, "the same");
+    same(pavan_cl_at_max_ld(-0.02, 8.0, 0.8), 0.0, "for each");
+    return 0;
+}
+
+# rust src/forces.rs
+fn test_forces() {
+    test_group("forces");
+    same(pavan_lift(6125.0, 10.0, 0.5), 30625.0, "q S C_L");
+    near(pavan_drag(6125.0, 10.0, 0.05), 3062.5, 0.0000000000005, "q S C_D");
+    same(pavan_lift(6125.0, 20.0, 0.5), 61250.0, "twice the area, twice the lift");
+    var f: PavanAeroForce;
+    assert_eq(pavan_compute_aero_force(&f, 1.225, 100.0, 10.0, 0.5, 0.05, -0.1, 1.5), 0, "a force");
+    near(f.lift, 30625.0, 0.000000000004, "its lift");
+    near(f.drag, 3062.5, 0.000000000001, "drag");
+    near(f.moment, -9187.5, 0.000000000002, "and moment");
+    pavan_compute_aero_force(&f, 1.225, 0.0, 10.0, 0.5, 0.05, -0.1, 1.5);
+    same(f.lift, 0.0, "none at rest");
+    same(f.drag, 0.0, "nor drag");
+    same(f.moment, 0.0, "nor moment");
+    var cl, cd = pavan_body_to_wind(1.0, 0.0, rad(30.0));
+    near(cl, 0.8660254037844386, 0.0000000000000003, "C_n cos α");
+    near(cd, 0.5, 0.0000000000000003, "C_n sin α");
+
+    test_group("the viscosity and the Reynolds number");
+    near(pavan_air_dynamic_viscosity(288.15), 0.000017894, 0.0000000005, "US76 table 10's 1.7894e-5 at sea level");
+    near(pavan_air_dynamic_viscosity(216.65), 0.000014216, 0.0000000005, "and 1.4216e-5 at 11 km");
+    assert(pavan_air_dynamic_viscosity(350.0) > pavan_air_dynamic_viscosity(250.0), "more when hotter");
+    near(pavan_air_dynamic_viscosity(0.0), 0.0000171608, 0.00000000005, "0 °C's at 0 K");
+    same(pavan_air_dynamic_viscosity(-100.0), pavan_air_dynamic_viscosity(0.0), "and below");
+    near(pavan_reynolds_number(1.225, 50.0, 1.0, 0.000018), 3402777.7777777778, 0.000000001, "ρVL/μ");
+    same(pavan_reynolds_number(1.225, 50.0, 1.0, 0.0), 0.0, "0 without viscosity");
+    same(pavan_reynolds_number(1.225, 50.0, 1.0, -1.0), 0.0, "or with a negative one");
+    var nu: f64 = pavan_air_dynamic_viscosity(288.15) / pavan_standard_density(0.0);
+    near(nu, 0.000014607, 0.0000000005, "US76 table 10's 1.4607e-5 m²/s");
+    return 0;
+}
+
+# rust src/boundary.rs. Blasius's η₉₉ = 4.90999 and f''(0) = 0.332057336: J. P. Boyd, SIAM Review 41 (1999) 791.
+fn test_boundary() {
+    test_group("the laminar boundary layer");
+    near(pavan_blasius_thickness(1.0, 1000000.0), 0.00490999, 0.000000005, "4.90999 x/√Re");
+    near(pavan_skin_friction_laminar(1000000.0), 0.000664114672, 0.0000000000005, "0.664114672/√Re");
+    near(pavan_blasius_thickness(2.0, 500000.0), 2.0 * pavan_blasius_thickness(1.0, 500000.0), 0.0, "grows with x");
+    assert(pavan_skin_friction_laminar(10000.0) > pavan_skin_friction_laminar(1000000.0), "friction falls with Re");
+    test_group("the turbulent one");
+    near(pavan_turbulent_thickness(1.0, 1000000.0), 0.0233454, 0.00000005, "0.37 x/Re^(1/5)");
+    near(pavan_skin_friction_turbulent(10000000.0), 0.0027, 0.0000000000000005, "0.027/Re^(1/7)");
+    assert(pavan_turbulent_thickness(1.0, 500000.0) > pavan_blasius_thickness(1.0, 500000.0), "is thicker");
+    assert(pavan_skin_friction_turbulent(1000000.0) > pavan_skin_friction_laminar(1000000.0), "and has more friction");
+    assert_eq(pavan_is_turbulent(100000.0), 0, "laminar at 1e5");
+    assert_eq(pavan_is_turbulent(PAVAN_TRANSITION_REYNOLDS), 0, "at the transition itself");
+    assert_eq(pavan_is_turbulent(PAVAN_TRANSITION_REYNOLDS + 1.0), 1, "turbulent past it");
+    test_group("no boundary layer");
+    var re: f64 = 0.0;
+    while (re >= -1.0) {
+        same(pavan_blasius_thickness(1.0, re), 0.0, "Blasius's thickness");
+        same(pavan_turbulent_thickness(1.0, re), 0.0, "the turbulent one");
+        same(pavan_skin_friction_laminar(re), 0.0, "laminar friction");
+        same(pavan_skin_friction_turbulent(re), 0.0, "turbulent friction");
+        re = re - 1.0;
+    }
+    return 0;
+}
+
+# rust src/wind.rs
+fn test_wind() {
+    test_group("the wind");
+    var w = PavanWindField { 3.0, 4.0, 0.0 };
+    same(pavan_wind_speed(&w), 5.0, "3, 4, 5");
+    w.x = 1.0;
+    w.y = 2.0;
+    w.z = 2.0;
+    same(pavan_wind_speed(&w), 3.0, "1, 2, 2, 3");
+    pavan_wind_from_speed_direction(&w, 10.0, 0.0);
+    same(w.x, 10.0, "along x");
+    same(w.y, 0.0, "alone");
+    pavan_wind_from_speed_direction(&w, 10.0, 0.5 * PI);
+    near(w.x, 0.0, 0.000000000000001, "at 90°");
+    same(w.y, 10.0, "along y");
+    same(w.z, 0.0, "and level");
+    test_group("wind profiles");
+    same(pavan_log_wind_profile(10.0, 10.0, 10.0, 0.03), 10.0, "the reference speed at its height");
+    near(pavan_log_wind_profile(10.0, 50.0, 10.0, 0.03), 12.7705, 0.00005, "10 ln(50/0.03)/ln(10/0.03)");
+    same(pavan_log_wind_profile(10.0, 50.0, 10.0, 0.0), 0.0, "none without roughness");
+    same(pavan_log_wind_profile(10.0, 0.01, 10.0, 0.03), 0.0, "nor below it");
+    same(pavan_power_law_wind_profile(10.0, 10.0, 10.0, 0.14), 10.0, "the power law's");
+    near(pavan_power_law_wind_profile(10.0, 50.0, 10.0, 0.14), 12.5273, 0.00005, "10 · 5^0.14");
+    same(pavan_power_law_wind_profile(10.0, 0.0, 10.0, 0.14), 0.0, "none at the ground");
+    same(pavan_power_law_wind_profile(10.0, -5.0, 10.0, 0.14), 0.0, "or below");
+    test_group("wind chill");
+    near(pavan_wind_chill(-10.0, 30.0), -19.52, 0.005, "−10 °C at 30 km/h feels like −20");
+    same(pavan_wind_chill(15.0, 30.0), 15.0, "no chill above 10 °C");
+    same(pavan_wind_chill(-10.0, 3.0), -10.0, "or in still air");
+    return 0;
+}
+
+# rust src/vehicle.rs, but for the comparison with the vortex lattice (solvers.tcyr)
+fn test_vehicles() {
+    test_group("vehicles");
+    var a: PavanAeroBody;
+    var g: PavanAeroBody;
+    var f: PavanAeroForce;
+    var h: PavanAeroForce;
+    pavan_aero_body_light_aircraft(&a);
+    pavan_aero_body_glider(&g);
+    same(a.reference_area, 16.2, "a light aircraft's area");
+    same(a.cd0, 0.027, "drag");
+    same(a.aspect_ratio, 7.5, "aspect ratio");
+    same(g.reference_area, 9.5, "a glider's area");
+    same(g.cd0, 0.01, "drag");
+    same(g.aspect_ratio, 23.0, "aspect ratio");
+    same(g.oswald_efficiency, 0.9, "efficiency");
+    same(g.chord, 0.8, "and chord");
+    near(pavan_aero_body_lift_curve_slope(&a), 4.827235, 0.0000005, "the aircraft's lift slope");
+    near(pavan_aero_body_lift_curve_slope(&g), 5.760532, 0.0000005, "the glider's");
+    pavan_aero_body_compute_forces(&f, &a, 60.0, 0.0, rad(5.0));
+    near(f.lift, 15028.6, 0.05, "its lift at 60 m/s and 5°");
+    near(f.drag / (2205.0 * 16.2), 0.03639, 0.000005, "its drag coefficient");
+    same(f.moment, 0.0, "no moment is modelled");
+    pavan_aero_body_compute_forces(&h, &a, 60.0, 5000.0, rad(5.0));
+    assert(h.lift < f.lift, "less lift higher up");
+    pavan_aero_body_compute_forces(&f, &a, 60.0, 0.0, 0.0);
+    same(f.lift, 0.0, "none at 0°");
+    assert(f.drag > 0.0, "but drag");
+    pavan_aero_body_compute_forces(&f, &a, 0.0, 0.0, rad(5.0));
+    same(f.lift + f.drag, 0.0, "nothing at rest");
+    var d: f64 = 2.0;
+    while (d <= 7.0) {
+        pavan_aero_body_compute_forces(&f, &a, 30.0, 0.0, rad(d));
+        pavan_aero_body_compute_forces(&h, &g, 30.0, 0.0, rad(d));
+        assert(h.lift / h.drag > f.lift / f.drag, "the glider glides better");
+        d = d + 1.0;
+    }
+    pavan_aero_body_compute_forces(&f, &a, 50.0, 0.0, rad(4.0));
+    var cl: f64 = f.lift / (pavan_dynamic_pressure(pavan_standard_density(0.0), 50.0) * a.reference_area);
+    near(pavan_lift_coefficient_thin_airfoil(rad(4.0)) / cl, 1.301612, 0.0000005, "2π over the wing's slope");
+    a.aspect_ratio = 0.0;
+    same(pavan_aero_body_lift_curve_slope(&a), 2.0 * PI, "the section's slope without an aspect ratio");
+    return 0;
+}
+
+# rust src/bridge.rs
+fn test_bridges() {
+    test_group("bridges");
+    var rho, p, t = pavan_altitude_to_flight_conditions(0.0);
+    same(rho, pavan_standard_density(0.0), "the density");
+    same(p, 101325.0, "the pressure");
+    same(t, 288.15, "and the temperature at sea level");
+    same(pavan_wind_to_effective_airspeed(100.0, 20.0), 120.0, "a headwind adds");
+    same(pavan_wind_to_effective_airspeed(100.0, -15.0), 85.0, "a tailwind takes off");
+    near(pavan_flow_to_reynolds(10.0, 1.225, 1.0, 0.00001789), 684740.0782560090, 0.000000001, "ρVL/μ");
+    same(pavan_flow_to_reynolds(-10.0, 1.225, 1.0, 0.00001789), pavan_flow_to_reynolds(10.0, 1.225, 1.0, 0.00001789),
+      "either way");
+    same(pavan_flow_to_reynolds(10.0, 1.225, 1.0, 0.0), 0.0, "0 without viscosity");
+    same(pavan_cp_to_lift_per_span(&CP, &LENGTHS, &NORMALS, 2, 100.0), 150.0, "suction above and pressure below lift");
+    same(pavan_cp_to_lift_per_span(&CP, &LENGTHS, &NORMALS, 0, 100.0), 0.0, "no panels, no lift");
+    # 10 lg(1.225 · 50³ · (50/343)⁵ · 0.05² · 1e12)
+    near(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 0.05, 1.0), 104.01, 0.005, "a level at 50 m/s");
+    same(pavan_flow_to_aeroacoustic_power_db(0.0, 1.225, 343.0, 0.05, 1.0), 0.0, "none at rest");
+    same(pavan_mach_to_shock_noise_db(0.5), 0.0, "no shock noise at Mach 0.5");
+    near(pavan_mach_to_shock_noise_db(1.15), 10.0, 0.00000000000001, "10 dB half way up the ramp");
+    same(pavan_mach_to_shock_noise_db(3.0), 20.0, "20 at the most");
+    near(pavan_mach_to_stagnation_temperature(2.0, 220.0), 396.0, 0.0000000000001, "T(1 + M²/5)");
+    same(pavan_stagnation_to_heat_flux(500.0, 300.0, 100.0), 20000.0, "h ΔT");
+    near(pavan_skin_friction_to_heat_flux(0.003, 1000.0, 100.0, 1005.0, 50.0), 1507.5, 0.0000000000005, "Reynolds's");
+    same(pavan_skin_friction_to_heat_flux(0.003, 1000.0, 0.0, 1005.0, 50.0), 0.0, "none at rest");
+    return 0;
+}
+
+# rust tests/integration.rs: from an altitude to forces
+fn test_flight() {
+    test_group("a whole flight condition");
+    var rho: f64 = pavan_standard_density(3000.0);
+    var mu: f64 = pavan_air_dynamic_viscosity(pavan_standard_temperature(3000.0));
+    var re: f64 = pavan_reynolds_number(rho, 70.0, 1.5, mu);
+    near(re, 5634000.0, 10000.0, "Re of a 1.5 m chord at 70 m/s and 3 km");
+    assert_eq(pavan_is_turbulent(re), 1, "is turbulent");
+    var q: f64 = pavan_dynamic_pressure(rho, 70.0);
+    var cl: f64 = pavan_lift_coefficient_thin_airfoil(rad(5.0));
+    var cd: f64 = pavan_drag_coefficient(0.027, cl, 7.5, 0.8);
+    assert(pavan_lift(q, 16.2, cl) > pavan_drag(q, 16.2, cd), "it lifts more than it drags");
+    assert(pavan_turbulent_thickness(1.0, re / 1.5) < 0.05, "under a layer of centimetres");
+    var near_ground: f64 = pavan_log_wind_profile(10.0, 100.0, 10.0, 0.03);
+    assert(pavan_log_wind_profile(10.0, 200.0, 10.0, 0.03) > near_ground, "with more wind above");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_atmosphere();
+    test_coefficients();
+    test_forces();
+    test_boundary();
+    test_wind();
+    test_vehicles();
+    test_bridges();
+    test_flight();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

@@ -1,0 +1,124 @@
+# bridge.cyr — plain numbers from the other AGNOS science libraries made into pavan's parameters, and back (bridge.rs).
+# It needs none of them:
+#
+#     badal   (weather)          ──┐
+#     pravash (fluid dynamics)     ┼──> bridge ──> pavan's parameters
+#     goonj   (acoustics)          ┤
+#     ushma   (thermodynamics)   ──┘
+
+# ── badal: weather ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+# (density (kg/m³), pressure (Pa), temperature (K)) of the ISA at a geopotential altitude (m).
+#must_use
+fn pavan_altitude_to_flight_conditions(altitude_m: f64): (f64, f64, f64) {
+    var rho: f64 = pavan_standard_density(altitude_m);
+    var p: f64 = pavan_standard_pressure(altitude_m);
+    var t: f64 = pavan_standard_temperature(altitude_m);
+    return (rho, p, t);
+}
+
+# The true airspeed (m/s) of a vehicle that moves over the ground at `ground_speed_ms` against a wind component
+# `headwind_ms`, negative for a tailwind. A true airspeed has the wind in it already: do not pass one here.
+#must_use
+#pure
+fn pavan_wind_to_effective_airspeed(ground_speed_ms: f64, headwind_ms: f64): f64 {
+    return ground_speed_ms + headwind_ms;
+}
+
+# ── pravash: fluid dynamics ─────────────────────────────────────────────────────────────────────────────────────────
+
+# The pressure force per unit span along y (N/m) on `n` panels, −Σ C_p ℓ n_y q: f64s at `cp_values`, `panel_lengths`
+# (m) and `panel_normals_y`, the outward normals' y, and q the dynamic pressure (Pa). It is the lift when x is along
+# the stream. The terms cancel, so the sum carries what each addition loses (Neumaier).
+#must_use
+fn pavan_cp_to_lift_per_span(cp_values: *f64, panel_lengths: *f64, panel_normals_y: *f64, n,
+  dynamic_pressure: f64): f64 {
+    var sum: f64 = 0.0;
+    var lost: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var part: f64 = cp_values[i] * panel_lengths[i] * panel_normals_y[i];
+        var s, e = _pavan_two_sum(sum, part);
+        sum = s;
+        lost = lost + e;
+        i = i + 1;
+    }
+    return -(sum + lost) * dynamic_pressure;
+}
+
+# Reynolds number ρ|V|L/μ; 0 for a viscosity that is not positive.
+#must_use
+#pure
+fn pavan_flow_to_reynolds(velocity_ms: f64, density_kg_m3: f64, characteristic_length_m: f64,
+  viscosity_pa_s: f64): f64 {
+    if (viscosity_pa_s <= 0.0) { return 0.0; }
+    return density_kg_m3 * f64_abs(velocity_ms) * characteristic_length_m / viscosity_pa_s;
+}
+
+# ── goonj: acoustics ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A flow's aeroacoustic source power as a level (dB re 1 pW), by Lighthill's scaling P ∝ ρV³L²M⁵I², M = V/c and I the
+# turbulent intensity, held to [0, 1]. The factor of proportionality is not calibrated: use differences of levels, not
+# a level by itself. 0 for a power that is not positive, and for a sound speed or length that is not.
+#must_use
+fn pavan_flow_to_aeroacoustic_power_db(velocity_ms: f64, density_kg_m3: f64, speed_of_sound: f64,
+  turbulent_intensity: f64, reference_length_m: f64): f64 {
+    if (speed_of_sound <= 0.0 || reference_length_m <= 0.0) { return 0.0; }
+    var ti: f64 = _pavan_clamp(turbulent_intensity, 0.0, 1.0);
+    var v: f64 = f64_abs(velocity_ms);
+    if (density_kg_m3 <= 0.0 || v == 0.0 || ti == 0.0) { return 0.0; }
+    var mach: f64 = v / speed_of_sound;
+    var root: f64 = v * reference_length_m * mach * mach * ti;      # P = ρ V M root²
+    var power: f64 = density_kg_m3 * v * mach * root * root;
+    var level: f64 = 0.0;
+    if (power > 0.0000000000000000000000000000000000000000000000000000000000001
+      && power < 10000000000000000000000000000000000000000000000000000000000000.0) {
+        level = _pavan_log10(power * 1000000000000.0);
+    } else {                                                        # past an f64, or near it: factor by factor
+        var lr: f64 = _pavan_log10(density_kg_m3);
+        var lv: f64 = _pavan_log10(v);
+        var lc: f64 = _pavan_log10(speed_of_sound);
+        var ll: f64 = _pavan_log10(reference_length_m);
+        var li: f64 = _pavan_log10(ti);
+        level = 12.0 + lr + 8.0 * lv - 5.0 * lc + 2.0 * ll + 2.0 * li;
+    }
+    return 10.0 * level;
+}
+
+# The shock-associated noise a Mach number adds to the turbulence's (dB): an empirical ramp from 0 at 0.8 to 20 at 1.5,
+# and that beyond.
+#must_use
+#pure
+fn pavan_mach_to_shock_noise_db(mach: f64): f64 {
+    if (mach <= 0.8) { return 0.0; }
+    if (mach >= 1.5) { return 20.0; }
+    return (mach - 0.8) * 200.0 / 7.0;
+}
+
+# ── ushma: heat ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Heating rate h (T₀ − T_w) (W/m²) of a wall by a flow of stagnation temperature T₀ (K), h the convective coefficient
+# (W/(m²·K)). T₀ gives an upper bound: a boundary layer heats with the recovery temperature T(1 + r(γ − 1)/2 M²), r
+# about 0.85 laminar and 0.89 turbulent, which may be passed in its place.
+#must_use
+#pure
+fn pavan_stagnation_to_heat_flux(stag_temperature_k: f64, wall_temperature_k: f64, convection_coeff_w_m2_k: f64): f64 {
+    return convection_coeff_w_m2_k * (stag_temperature_k - wall_temperature_k);
+}
+
+# Stagnation temperature T(1 + M²/5) (K) of air, γ = 1.4.
+#must_use
+#pure
+fn pavan_mach_to_stagnation_temperature(mach: f64, static_temperature_k: f64): f64 {
+    return static_temperature_k * (1.0 + mach * mach / 5.0);
+}
+
+# Heating rate (W/m²) from a skin friction coefficient, by Reynolds' analogy St = C_f/2 (its factor 1):
+# C_f/2 · ρV · c_p · ΔT, with ρV = 2q/V. 0 for a speed that is not positive.
+#must_use
+#pure
+fn pavan_skin_friction_to_heat_flux(cf: f64, dynamic_pressure_pa: f64, velocity_ms: f64, specific_heat_j_per_kg_k: f64,
+  temp_diff_k: f64): f64 {
+    if (velocity_ms <= 0.0) { return 0.0; }
+    return cf * (dynamic_pressure_pa / velocity_ms) * specific_heat_j_per_kg_k * temp_diff_k;
+}

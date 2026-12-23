@@ -1,0 +1,182 @@
+# stability.cyr — longitudinal static stability, control surfaces and trim (stability.rs).
+#
+# Positions are fractions of the mean aerodynamic chord (MAC) from its leading edge, and slopes are per radian.
+
+# An aircraft's longitudinal stability: the neutral point, the static margin x_np − x_cg (positive is stable), C_mα
+# (negative is stable) and C_Lα.
+struct PavanLongitudinalStability { neutral_point: f64; static_margin: f64; cm_alpha: f64; cl_alpha: f64; }
+
+# A control surface: its chord over the local chord, its inboard and outboard edges as fractions of the semi-span, and
+# its greatest deflection either way (rad).
+struct PavanControlSurface { chord_fraction: f64; span_start: f64; span_end: f64; max_deflection_rad: f64; }
+
+# A trimmed state: the angle of attack and the elevator's deflection (rad), the lift coefficient, the drag coefficient
+# (0: not modelled), and the moment coefficient that the two rounded angles leave.
+struct PavanTrimSolution { alpha_rad: f64; elevator_rad: f64; cl: f64; cd: f64; cm_residual: f64; }
+
+# Neutral point x_ref − C_mα/C_Lα, C_mα being taken about x_ref. pavan_cm_alpha gives it about the centre of gravity, so
+# pass that position here: the result does not depend on it then. x_ref itself when C_Lα is 0.
+#must_use
+#pure
+fn pavan_neutral_point(cl_alpha: f64, cm_alpha: f64, x_ref: f64): f64 {
+    if (cl_alpha == 0.0) { return x_ref; }
+    return x_ref - cm_alpha / cl_alpha;
+}
+
+# Static margin x_np − x_cg. Positive is stable.
+#must_use
+#pure
+fn pavan_static_margin(x_np: f64, x_cg: f64): f64 {
+    return x_np - x_cg;
+}
+
+# Puts at `out` the stability of an aircraft of lift slope C_Lα and moment slope C_mα about its centre of gravity at
+# x_cg. The static margin is −C_mα/C_Lα itself, which the rounded neutral point less x_cg would lose digits of. With
+# C_Lα = 0 the neutral point is x_cg and the margin 0. Returns PAVAN_ERR_NONE.
+fn pavan_longitudinal_stability_new(out: *PavanLongitudinalStability, cl_alpha: f64, cm_alpha: f64, x_cg: f64): i64 {
+    out.neutral_point = pavan_neutral_point(cl_alpha, cm_alpha, x_cg);
+    out.static_margin = 0.0;
+    if (cl_alpha != 0.0) { out.static_margin = -cm_alpha / cl_alpha; }
+    out.cm_alpha = cm_alpha;
+    out.cl_alpha = cl_alpha;
+    return PAVAN_ERR_NONE;
+}
+
+# Puts at `out` a control surface. PAVAN_ERR_INVALID_GEOMETRY unless 0 < chord fraction ≤ 1 and 0 ≤ start < end ≤ 1, and
+# PAVAN_ERR_INVALID_ANGLE unless the greatest deflection is in [0, π/2]; a NaN fails each.
+fn pavan_control_surface_new(out: *PavanControlSurface, chord_fraction: f64, span_start: f64, span_end: f64,
+  max_deflection_rad: f64, err: *PavanError): i64 {
+    if (!(chord_fraction > 0.0 && chord_fraction <= 1.0)) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY, "control surface chord fraction must be in (0, 1], got {}",
+          load64(&chord_fraction), 0, 0, 0);
+    }
+    if (!(0.0 <= span_start && span_start < span_end && span_end <= 1.0)) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY,
+          "control surface span must satisfy 0 <= start < end <= 1, got {}..{}", load64(&span_start), load64(&span_end),
+          0, 0);
+    }
+    if (!(0.0 <= max_deflection_rad && max_deflection_rad <= _PAVAN_HALF_PI)) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_ANGLE, "maximum deflection must be in [0, π/2] rad, got {}",
+          load64(&max_deflection_rad), 0, 0, 0);
+    }
+    out.chord_fraction = chord_fraction;
+    out.span_start = span_start;
+    out.span_end = span_end;
+    out.max_deflection_rad = max_deflection_rad;
+    return PAVAN_ERR_NONE;
+}
+
+# C_mα about the centre of gravity of a wing and a horizontal tail:
+# C_Lα,w (x_cg − x_ac,w) − η_t V_H C_Lα,t (1 − dε/dα), V_H = S_t l_t/(S_w MAC) the tail volume, η_t the tail's dynamic
+# pressure ratio (0.9 as a rule) and dε/dα its downwash gradient (0.3 to 0.5).
+#must_use
+fn pavan_cm_alpha(cl_alpha_wing: f64, x_ac_wing: f64, x_cg: f64, tail_volume: f64, cl_alpha_tail: f64,
+  tail_efficiency: f64, downwash_gradient: f64): f64 {
+    var tail: f64 = tail_efficiency * tail_volume * cl_alpha_tail;
+    return _pavan_dot2(cl_alpha_wing, x_cg - x_ac_wing, -tail, 1.0 - downwash_gradient);
+}
+
+# A plain flap's effectiveness τ = 1 − (θ_f − sin θ_f)/π by thin-airfoil theory, θ_f = arccos(2 c_f/c − 1) its hinge's
+# Glauert angle and c_f/c its chord fraction, held to [0, 1]. Taken as (δ + sin δ)/π, δ = π − θ_f = 2 arcsin √(c_f/c),
+# which keeps its digits for a small flap.
+#must_use
+fn pavan_flap_effectiveness(chord_fraction: f64): f64 {
+    var cf: f64 = _pavan_clamp(chord_fraction, 0.0, 1.0);
+    if (cf == 1.0) { return 1.0; }
+    var s: f64 = f64_sqrt(cf);
+    var c: f64 = f64_sqrt(1.0 - cf);
+    var half: f64 = _pavan_atan2(s, c);
+    return (half + s * c) / _PAVAN_HALF_PI;
+}
+
+# The elevator's moment slope dC_m/dδ_e = −η_t V_H C_Lα,t τ(c_f/c): negative, for a trailing edge down pitches the nose
+# down.
+#must_use
+fn pavan_elevator_effectiveness(cl_alpha_tail: f64, elevator_chord_fraction: f64, tail_volume: f64,
+  tail_efficiency: f64): f64 {
+    var tau: f64 = pavan_flap_effectiveness(elevator_chord_fraction);
+    return -tail_efficiency * tail_volume * cl_alpha_tail * tau;
+}
+
+# Puts at `out` the trim for a lift coefficient: α = C_L/C_Lα and δ_e = −(C_m0 + C_mα α)/C_mδe. α is from the zero-lift
+# line, and the elevator's own lift is left out (docs/development/roadmap.md). PAVAN_ERR_COMPUTATION for an input that
+# is not finite, a C_Lα or C_mδe of 0, or a result that is not finite.
+fn pavan_trim(out: *PavanTrimSolution, cl_required: f64, cm_0: f64, cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64,
+  err: *PavanError): i64 {
+    if (_pavan_is_finite(cl_required) == 0 || _pavan_is_finite(cm_0) == 0 || _pavan_is_finite(cm_alpha) == 0
+      || _pavan_is_finite(cm_delta_e) == 0 || _pavan_is_finite(cl_alpha) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "trim inputs must be finite");
+    }
+    if (cl_alpha == 0.0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "zero lift curve slope: cannot trim");
+    }
+    if (cm_delta_e == 0.0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "zero elevator effectiveness: cannot trim");
+    }
+    var alpha: f64 = cl_required / cl_alpha;
+    var moment: f64 = f64_fma(cm_alpha, alpha, cm_0);
+    var elevator: f64 = -moment / cm_delta_e;
+    if (_pavan_is_finite(alpha) == 0 || _pavan_is_finite(elevator) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the trim angles are past the finite numbers");
+    }
+    # C_m0 + C_mα α + C_mδe δ_e of these two, without the noise of adding it up.
+    var ah, al = _pavan_two_prod(cm_alpha, alpha);
+    var eh, el = _pavan_two_prod(cm_delta_e, elevator);
+    var sh, sl = _pavan_dd_add(ah, al, cm_0, 0.0);
+    sh, sl = _pavan_dd_add(sh, sl, eh, el);
+    out.alpha_rad = alpha;
+    out.elevator_rad = elevator;
+    out.cl = cl_required;
+    out.cd = 0.0;
+    out.cm_residual = sh + sl;
+    return PAVAN_ERR_NONE;
+}
+
+# The same for a weight (N) at a speed (m/s), a geopotential altitude (m) and a wing area (m²): C_L = W/(q S).
+# PAVAN_ERR_INVALID_VELOCITY or PAVAN_ERR_INVALID_GEOMETRY for a speed or an area that is not positive.
+fn pavan_trim_at_speed(out: *PavanTrimSolution, weight_n: f64, velocity: f64, altitude: f64, wing_area: f64, cm_0: f64,
+  cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64, err: *PavanError): i64 {
+    if (velocity <= 0.0) { return _pavan_refuse(err, PAVAN_ERR_INVALID_VELOCITY, "velocity must be positive"); }
+    if (wing_area <= 0.0) { return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "wing area must be positive"); }
+    if (_pavan_is_finite(weight_n) == 0 || _pavan_is_finite(velocity) == 0 || _pavan_is_finite(altitude) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "weight, velocity and altitude must be finite");
+    }
+    var rho: f64 = pavan_standard_density(altitude);
+    var q: f64 = pavan_dynamic_pressure(rho, velocity);
+    if (!(q > 0.0 && _pavan_is_finite(q) == 1)) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "zero dynamic pressure");
+    }
+    return pavan_trim(out, weight_n / (q * wing_area), cm_0, cm_alpha, cm_delta_e, cl_alpha, err);
+}
+
+# ── JSON, as serde_json writes 1.1.1's types ────────────────────────────────────────────────────────────────────────
+
+# Appends a stability's JSON.
+fn pavan_longitudinal_stability_to_json(s: *PavanLongitudinalStability, out: *PavanBuf): i64 {
+    return _pavan_json_put_record(out, s, "neutral_point\0static_margin\0cm_alpha\0cl_alpha\0");
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_longitudinal_stability_from_json(s: *PavanLongitudinalStability, p, n, err: *PavanError): i64 {
+    return _pavan_json_read_record(s, "neutral_point\0static_margin\0cm_alpha\0cl_alpha\0", p, n, err);
+}
+
+# Appends a control surface's JSON.
+fn pavan_control_surface_to_json(s: *PavanControlSurface, out: *PavanBuf): i64 {
+    return _pavan_json_put_record(out, s, "chord_fraction\0span_start\0span_end\0max_deflection_rad\0");
+}
+
+# Reads one from the `n` bytes at `p`. As serde does, it takes the numbers as they are.
+fn pavan_control_surface_from_json(s: *PavanControlSurface, p, n, err: *PavanError): i64 {
+    return _pavan_json_read_record(s, "chord_fraction\0span_start\0span_end\0max_deflection_rad\0", p, n, err);
+}
+
+# Appends a trim's JSON.
+fn pavan_trim_solution_to_json(s: *PavanTrimSolution, out: *PavanBuf): i64 {
+    return _pavan_json_put_record(out, s, "alpha_rad\0elevator_rad\0cl\0cd\0cm_residual\0");
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_trim_solution_from_json(s: *PavanTrimSolution, p, n, err: *PavanError): i64 {
+    return _pavan_json_read_record(s, "alpha_rad\0elevator_rad\0cl\0cd\0cm_residual\0", p, n, err);
+}

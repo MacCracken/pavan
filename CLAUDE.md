@@ -4,10 +4,10 @@
 
 **Pavan** (Sanskrit: पवन — wind, breeze) — Aerodynamics engine for AGNOS
 
-- **Type**: Flat library crate
+- **Type**: Flat Cyrius library: `dist/pavan.cyr`, and `dist/pavan-cfd.cyr` on pravash
 - **License**: GPL-3.0
-- **MSRV**: 1.100
-- **Version**: SemVer 1.1.1
+- **Cyrius**: the version that `cyrius.cyml` names
+- **Version**: SemVer, in `VERSION`
 
 ## Consumers
 
@@ -18,7 +18,7 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 ### P(-1): Scaffold Hardening (before any new features)
 0. Read roadmap, CHANGELOG, and open issues — know what was intended before auditing what was built
 1. Test + benchmark sweep
-2. Cleanliness check: fmt, clippy, audit, deny
+2. Cleanliness check: `bash scripts/gates.sh lock constants format lint bundles`
 3. Baseline benchmarks (`./scripts/bench-history.sh`)
 4. Internal deep review — gaps, optimizations, security, logging/errors, docs
 5. External research — domain completeness, missing capabilities, best practices, world-class accuracy
@@ -31,7 +31,7 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 ### Work Loop / Working Loop (continuous)
 
 1. Work phase — new features, roadmap items, bug fixes
-2. Cleanliness check: `cargo fmt --check`, `cargo clippy --all-features --all-targets -- -D warnings`, `cargo audit`, `cargo deny check`, `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps`
+2. Cleanliness check: `bash scripts/gates.sh` — the lock, fmt, lint, bundles, the accuracy gate, the suites on three targets, fuzz, coverage, benches
 3. Test + benchmark additions for new code
 4. Run benchmarks (`./scripts/bench-history.sh`)
 5. Internal review — performance, memory, security, throughput, correctness
@@ -40,7 +40,7 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 8. Run benchmarks again — prove the wins
 9. If review heavy → return to step 5
 10. Documentation — update CHANGELOG, roadmap, docs
-11. Version check — VERSION, Cargo.toml, recipe all in sync
+11. Version check — VERSION (which `cyrius.cyml` reads), the bundles and the tag in the docs all in sync
 12. Return to step 1
 
 ### Task Sizing
@@ -58,15 +58,17 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 
 ### Key Principles
 - Never skip benchmarks
-- Own the stack (hisab types)
-- `#[non_exhaustive]` on enums, `#[must_use]` on pure fns, `#[inline]` on hot paths
+- Accuracy first: every function within K = 16 of its exact value (ADR 002). The limit is one for all and is never raised
+- Truth is exact mathematics and cited sources, never an implementation's output
+- The same bits on every target
+- `#must_use` on functions whose result is the point
 - ISA atmosphere values must match standard tables
 - All physics formulas must have correctness tests with known engineering values
 
 ## DO NOT
 - Commit/push — user handles git
 - NEVER use `gh` CLI
-- No unwrap/panic in library code
+- No library function ends the process
 - No skip benchmarks
 
 ## Documentation Structure
@@ -92,6 +94,7 @@ docs/ (when earned — not scaffolded empty):
   adr/
     NNN-title.md     — architectural decision records (when non-obvious choices are made)
   development/
+    conflicts.md     — where results differ from the Rust crate 1.1.1, with both values
     threat-model.md  — attack surface, mitigations (when security-relevant)
     dependency-watch.md — deps to monitor for updates/CVEs
   guides/

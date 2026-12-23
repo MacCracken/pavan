@@ -1,0 +1,277 @@
+# mathx.cyr — the arithmetic every formula goes through: correctly rounded functions, a few exact sums and products, and
+# the differences that lose their digits when they are written as they stand (ADR 002).
+#
+# pavan calls these and never the compiler's sin, cos, exp and ln builtins, which are neither correctly rounded nor the
+# same on every target. Each of the first group wraps one function of ganita's correctly rounded tier; their special
+# values are C99 Annex F's. `f64_sqrt`, `f64_abs` and `f64_fma` are called as they are: each is rounded once.
+
+# sin x, correctly rounded.
+#must_use
+fn _pavan_sin(x: f64): f64 {
+    return ganita_f64_sin_cr(x);
+}
+
+# (sin x, cos x), each correctly rounded.
+#must_use
+fn _pavan_sin_cos(x: f64): (f64, f64) {
+    return ganita_f64_sincos_cr(x);
+}
+
+# tan x, correctly rounded.
+#must_use
+fn _pavan_tan(x: f64): f64 {
+    return ganita_f64_tan_cr(x);
+}
+
+# atan x, correctly rounded.
+#must_use
+fn _pavan_atan(x: f64): f64 {
+    return ganita_f64_atan_cr(x);
+}
+
+# The angle of (x, y), correctly rounded, in [−π, π].
+#must_use
+fn _pavan_atan2(y: f64, x: f64): f64 {
+    return ganita_f64_atan2_cr(y, x);
+}
+
+# e^x, correctly rounded.
+#must_use
+fn _pavan_exp(x: f64): f64 {
+    return ganita_f64_exp_cr(x);
+}
+
+# e^x − 1, correctly rounded, with no cancellation near 0.
+#must_use
+fn _pavan_expm1(x: f64): f64 {
+    return ganita_f64_expm1_cr(x);
+}
+
+# The natural logarithm, correctly rounded.
+#must_use
+fn _pavan_ln(x: f64): f64 {
+    return ganita_f64_ln_cr(x);
+}
+
+# ln(1 + x), correctly rounded, with no cancellation near 0.
+#must_use
+fn _pavan_log1p(x: f64): f64 {
+    return ganita_f64_log1p_cr(x);
+}
+
+# The base-10 logarithm, correctly rounded.
+#must_use
+fn _pavan_log10(x: f64): f64 {
+    return ganita_f64_log10_cr(x);
+}
+
+# The cube root, correctly rounded.
+#must_use
+fn _pavan_cbrt(x: f64): f64 {
+    var r: f64 = ganita_f64_cbrt(x);
+    return r;
+}
+
+# x^y, correctly rounded.
+#must_use
+fn _pavan_pow(x: f64, y: f64): f64 {
+    return ganita_f64_pow_cr(x, y);
+}
+
+# √(x² + y²), correctly rounded, with no overflow on the way.
+#must_use
+fn _pavan_hypot(x: f64, y: f64): f64 {
+    return ganita_f64_hypot_cr(x, y);
+}
+
+# The larger of a and b, as Rust's `a.max(b)`: a NaN operand is ignored.
+#must_use
+#pure
+fn _pavan_max(a: f64, b: f64): f64 {
+    if (b != b) { return a; }
+    if (a > b) { return a; }
+    return b;
+}
+
+# The smaller of a and b, by the same rule.
+#must_use
+#pure
+fn _pavan_min(a: f64, b: f64): f64 {
+    if (b != b) { return a; }
+    if (a < b) { return a; }
+    return b;
+}
+
+# x held to [lo, hi], as Rust's `x.clamp(lo, hi)`: a NaN stays one.
+#must_use
+#pure
+fn _pavan_clamp(x: f64, lo: f64, hi: f64): f64 {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+# 1 when x is neither infinite nor a NaN.
+#must_use
+#pure
+fn _pavan_is_finite(x: f64): i64 {
+    return f64_is_finite(x);
+}
+
+# A NaN.
+#must_use
+#pure
+fn _pavan_nan(): f64 {
+    var bits = 0x7FF8000000000000;
+    return load64(&bits);
+}
+
+# +∞.
+#must_use
+#pure
+fn _pavan_inf(): f64 {
+    var bits = 0x7FF0000000000000;
+    return load64(&bits);
+}
+
+# ── exact sums and products ─────────────────────────────────────────────────────────────────────────────────────────
+
+# (s, e) with s = a + b rounded and s + e = a + b exactly (Knuth).
+#must_use
+fn _pavan_two_sum(a: f64, b: f64): (f64, f64) {
+    var s: f64 = a + b;
+    var bb: f64 = s - a;
+    var e: f64 = (a - (s - bb)) + (b - bb);
+    return (s, e);
+}
+
+# (p, e) with p = a b rounded and p + e = a b exactly.
+#must_use
+fn _pavan_two_prod(a: f64, b: f64): (f64, f64) {
+    var p: f64 = a * b;
+    var e: f64 = f64_fma(a, b, -p);
+    return (p, e);
+}
+
+# a b + c d, within 1½ units of its last place however much the two products cancel (Kahan; Jeannerod, Louvet and
+# Muller 2013).
+#must_use
+fn _pavan_dot2(a: f64, b: f64, c: f64, d: f64): f64 {
+    var w: f64 = c * d;
+    var e: f64 = f64_fma(c, d, -w);
+    var f: f64 = f64_fma(a, b, w);
+    return f + e;
+}
+
+# (ah + al)(bh + bl) as a sum of two f64s, to some 100 bits.
+#must_use
+fn _pavan_dd_mul(ah: f64, al: f64, bh: f64, bl: f64): (f64, f64) {
+    var p, e = _pavan_two_prod(ah, bh);
+    var t: f64 = e + (ah * bl + al * bh);
+    var hi: f64 = p + t;
+    var lo: f64 = t - (hi - p);
+    return (hi, lo);
+}
+
+# (ah + al) + (bh + bl) as a sum of two f64s, to some 100 bits of the larger.
+#must_use
+fn _pavan_dd_add(ah: f64, al: f64, bh: f64, bl: f64): (f64, f64) {
+    var s, e = _pavan_two_sum(ah, bh);
+    var t, f = _pavan_two_sum(al, bl);
+    e = e + t;
+    var u: f64 = s + e;
+    e = e - (u - s);
+    e = e + f;
+    var hi: f64 = u + e;
+    var lo: f64 = e - (hi - u);
+    return (hi, lo);
+}
+
+# x^n for a whole n ≥ 1 as a sum of two f64s.
+#must_use
+fn _pavan_dd_powi(x: f64, n): (f64, f64) {
+    var h: f64 = x;
+    var l: f64 = 0.0;
+    var bit = 1;
+    while (bit * 2 <= n) { bit = bit * 2; }
+    bit = bit >> 1;
+    while (bit > 0) {
+        h, l = _pavan_dd_mul(h, l, h, l);
+        if ((n & bit) != 0) { h, l = _pavan_dd_mul(h, l, x, 0.0); }
+        bit = bit >> 1;
+    }
+    return (h, l);
+}
+
+# x^(a/b), x > 0, as a sum of two f64s: an exponent such as 1/7 or 0.16 is no f64, and what is missing from the nearest
+# one grows with |ln x|. The power by that f64, h, is corrected by what h^b lacks of x^a. A power that h^b or x^a would
+# take out of the f64s is left as h.
+#must_use
+fn _pavan_pow_ratio(x: f64, a, b): (f64, f64) {
+    var h: f64 = _pavan_pow(x, f64_from(a) / f64_from(b));
+    var ph, pl = _pavan_dd_powi(h, b);
+    var qh, ql = _pavan_dd_powi(x, a);
+    if (!(ph > 0.0 && qh > 0.0) || _pavan_is_finite(ph) == 0 || _pavan_is_finite(qh) == 0) { return (h, 0.0); }
+    var dh, dl = _pavan_dd_add(ph, pl, -qh, -ql);
+    var lo: f64 = -(h * (dh / qh)) / f64_from(b);
+    var hi: f64 = h + lo;
+    var rest: f64 = lo - (hi - h);
+    return (hi, rest);
+}
+
+# ── differences that cancel ─────────────────────────────────────────────────────────────────────────────────────────
+
+# ln(a/b), a and b > 0, accurate where a is near b: a − b is exact within a factor of 2.
+#must_use
+fn _pavan_ln_ratio(a: f64, b: f64): f64 {
+    if (a >= 0.5 * b && a <= 2.0 * b) { return _pavan_log1p((a - b) / b); }
+    var r: f64 = a / b;
+    if (r > 0.0 && _pavan_is_finite(r) == 1) { return _pavan_ln(r); }
+    var la: f64 = _pavan_ln(a);
+    var lb: f64 = _pavan_ln(b);
+    return la - lb;
+}
+
+# ln(1 + k h)/k, and at k = 0 its limit h: the logarithm in every isentropic relation, whose exponent is 1/(γ − 1).
+#must_use
+fn _pavan_log1p_over(k: f64, h: f64): f64 {
+    if (k == 0.0) { return h; }
+    var l: f64 = _pavan_log1p(k * h);
+    return l / k;
+}
+
+# y − ln(1 + y), y > −1, ≈ y²/2 at 0. With s = y/(2 + y), ln(1 + y) = 2 atanh s = 2s + 2s³/3 + 2s⁵/5 + …, and
+# y − 2s = y s.
+#must_use
+fn _pavan_log1p_gap(y: f64): f64 {
+    if (y < -0.3 || y > 0.42) {
+        var l: f64 = _pavan_log1p(y);
+        return y - l;
+    }
+    var s: f64 = y / (2.0 + y);
+    var ss: f64 = s * s;
+    var sum: f64 = 0.0;
+    var k = 13;
+    while (k >= 0) {
+        sum = sum * ss + _PAVAN_INV_ODD[k];
+        k = k - 1;
+    }
+    return y * s - 2.0 * s * ss * sum;
+}
+
+# t − atan t, t ≥ 0, ≈ t³/3 at 0.
+#must_use
+fn _pavan_atan_gap(t: f64): f64 {
+    if (t > 0.5) {
+        var a: f64 = _pavan_atan(t);
+        return t - a;
+    }
+    var tt: f64 = t * t;
+    var sum: f64 = 0.0;
+    var k = 27;
+    while (k >= 0) {
+        sum = _PAVAN_INV_ODD[k] - sum * tt;
+        k = k - 1;
+    }
+    return t * tt * sum;
+}

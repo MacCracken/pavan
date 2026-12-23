@@ -1,0 +1,197 @@
+# error.cyr — pavan's errors: a code for the program, and the text of Rust 1.1.1's `PavanError`.
+#
+# A fallible function returns a code, PAVAN_ERR_NONE when it succeeded, and takes an `err: *PavanError`, which may be 0,
+# for the text: `var e = pavan_oblique_shock_angle(&beta, 2.0, 0.17, 1.4, 0, &err);`. It writes to `err`, and leaves its
+# output as it was, when it fails; a success is always finite numbers (ADR 001). Codes 1 to 5 are 1.1.1's variants in
+# order; the rest are the port's own. They are append-only and never renumbered.
+
+enum PavanErrorCode {
+    PAVAN_ERR_NONE = 0;
+    # An angle is out of its domain.
+    PAVAN_ERR_INVALID_ANGLE = 1;
+    # An altitude is out of its domain.
+    PAVAN_ERR_INVALID_ALTITUDE = 2;
+    # A speed or a Mach number is out of its domain.
+    PAVAN_ERR_INVALID_VELOCITY = 3;
+    # A geometry, or a system's rating, is out of its domain.
+    PAVAN_ERR_INVALID_GEOMETRY = 4;
+    # A computation failed: a singular system, or a result that is not finite.
+    PAVAN_ERR_COMPUTATION = 5;
+    # An allocation was refused, where Rust aborts the process.
+    PAVAN_ERR_OUT_OF_MEMORY = 6;
+    # A JSON document was malformed or did not fit the type.
+    PAVAN_ERR_DESERIALIZE = 7;
+}
+
+# An error: its code and its message's bytes. Call pavan_error_init on a new record before anything else (a struct local
+# starts with whatever the stack held), and pavan_error_drop when done with it.
+struct PavanError { code; msg: PavanBuf; }
+
+# Makes `err` no error, its text to come from the Allocator `owner` (0: the freelist). It frees nothing.
+fn pavan_error_init(err: *PavanError, owner): i64 {
+    err.code = PAVAN_ERR_NONE;
+    return pavan_buf_init(_pavan_error_msg(err), owner);
+}
+
+# Frees the message and makes `err` no error.
+fn pavan_error_drop(err: *PavanError): i64 {
+    err.code = PAVAN_ERR_NONE;
+    return pavan_buf_drop(_pavan_error_msg(err));
+}
+
+# The message's buffer inside `err`.
+#must_use
+fn _pavan_error_msg(err: *PavanError): *PavanBuf {
+    var p = err;
+    return p + offsetof(PavanError, msg);
+}
+
+# Makes `err` the error `code` with the `n` bytes at `p` as its message, as `PavanError::ComputationError(text)` does in
+# Rust. Returns `code`, so a function can end `return pavan_error_set(err, …);`. `err` may be 0. A message that cannot
+# be allocated is left empty: the code, which is what a program acts on, stands.
+fn pavan_error_set(err: *PavanError, code, p, n): i64 {
+    if (err == 0) { return code; }
+    var m: *PavanBuf = _pavan_error_msg(err);
+    err.code = code;
+    m.len = 0;
+    var refused = _pavan_buf_append(m, p, n, 1);          # and then the message is still empty
+    return code;
+}
+
+# The name of a code: Rust's variant name for 1 to 5, then the port's own.
+#must_use
+#pure
+fn pavan_error_name(code): cstring {
+    match code {
+        PAVAN_ERR_NONE => { return "None"; }
+        PAVAN_ERR_INVALID_ANGLE => { return "InvalidAngle"; }
+        PAVAN_ERR_INVALID_ALTITUDE => { return "InvalidAltitude"; }
+        PAVAN_ERR_INVALID_VELOCITY => { return "InvalidVelocity"; }
+        PAVAN_ERR_INVALID_GEOMETRY => { return "InvalidGeometry"; }
+        PAVAN_ERR_COMPUTATION => { return "ComputationError"; }
+        PAVAN_ERR_OUT_OF_MEMORY => { return "OutOfMemory"; }
+        PAVAN_ERR_DESERIALIZE => { return "Deserialize"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# What a code's Display text says before its message.
+#must_use
+#pure
+fn _pavan_error_kind(code): cstring {
+    match code {
+        PAVAN_ERR_NONE => { return "no error"; }
+        PAVAN_ERR_INVALID_ANGLE => { return "invalid angle"; }
+        PAVAN_ERR_INVALID_ALTITUDE => { return "invalid altitude"; }
+        PAVAN_ERR_INVALID_VELOCITY => { return "invalid velocity"; }
+        PAVAN_ERR_INVALID_GEOMETRY => { return "invalid geometry"; }
+        PAVAN_ERR_COMPUTATION => { return "computation error"; }
+        PAVAN_ERR_OUT_OF_MEMORY => { return "out of memory"; }
+        PAVAN_ERR_DESERIALIZE => { return "deserialize error"; }
+        _ => { return "unknown error"; }
+    }
+    return "unknown error";
+}
+
+# Appends the error's text to `out`, as Rust's `{}` writes it: "invalid angle: " and the message. The port's own codes
+# leave out the colon when there is no message. Returns PAVAN_ERR_OUT_OF_MEMORY, with `out` as it was, if the text does
+# not fit.
+#must_use
+fn pavan_error_display(err: *PavanError, out: *PavanBuf): i64 {
+    var m: *PavanBuf = _pavan_error_msg(err);
+    var before = out.len;
+    var code = err.code;
+    var e = _pavan_buf_cstr(out, _pavan_error_kind(code));
+    if (m.len > 0 || (code > PAVAN_ERR_NONE && code <= PAVAN_ERR_COMPUTATION)) {
+        e = e | _pavan_buf_cstr(out, ": ") | _pavan_buf_append(out, m.ptr, m.len, 1);
+    }
+    if (e != PAVAN_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# ── building a message ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends `text` with each placeholder replaced by the next of the four words. The placeholders are Rust's, but for the
+# two that name a type, which a word does not say: `{}` is an f64 as Rust's `{}` writes it, `{4}` one as `{:.4}` does,
+# `{i}` an integer and `{s}` a C string. Any other brace is itself.
+#must_use
+fn _pavan_buf_format(out: *PavanBuf, text: cstring, a, b, c, d): i64 {
+    var words: i64[4];
+    words[0] = a;
+    words[1] = b;
+    words[2] = c;
+    words[3] = d;
+    var k = 0;
+    var e = PAVAN_ERR_NONE;
+    var p = text;
+    while (load8(p) != 0) {
+        var n = 0;
+        while (load8(p + n) != 0 && load8(p + n) != 123) { n = n + 1; }
+        e = e | _pavan_buf_append(out, p, n, 1);
+        p = p + n;
+        if (load8(p) != 0) {
+            var used = 0;
+            if (k < 4) { used = _pavan_buf_placeholder(out, p + 1, words[k]); }
+            if (used < 0) { return PAVAN_ERR_OUT_OF_MEMORY; }
+            if (used == 0) {
+                e = e | _pavan_buf_append(out, p, 1, 1);
+            } else {
+                k = k + 1;
+            }
+            p = p + 1 + used;
+        }
+    }
+    return e;
+}
+
+# Appends `word` as the placeholder at `p`, just past its opening brace, says. Returns how many bytes the rest of the
+# placeholder has, 0 when it is none, or -1 when memory is refused.
+#must_use
+fn _pavan_buf_placeholder(out: *PavanBuf, p, word): i64 {
+    var x: f64 = word;
+    var kind = load8(p);
+    if (kind == 125) {
+        if (_pavan_buf_display(out, x) != PAVAN_ERR_NONE) { return -1; }
+        return 1;
+    }
+    if (kind == 0 || load8(p + 1) != 125) { return 0; }
+    var e = PAVAN_ERR_NONE;
+    if (kind == 105) {
+        e = _pavan_buf_int(out, word);
+    } elif (kind == 115) {
+        e = _pavan_buf_cstr(out, word);
+    } elif (kind == 52) {
+        e = _pavan_buf_fixed(out, x, 4);
+    } else {
+        return 0;
+    }
+    if (e != PAVAN_ERR_NONE) { return -1; }
+    return 2;
+}
+
+# Makes `err` the error `code` with the message that `text` gives, its placeholders replaced by the words, as
+# _pavan_buf_format does. `err` may be 0. Returns `code`.
+fn _pavan_fail(err: *PavanError, code, text: cstring, a, b, c, d): i64 {
+    pavan_error_set(err, code, 0, 0);
+    if (err != 0) {
+        var m: *PavanBuf = _pavan_error_msg(err);
+        if (_pavan_buf_format(m, text, a, b, c, d) != PAVAN_ERR_NONE) { m.len = 0; }
+    }
+    return code;
+}
+
+# The same for a message with no placeholder.
+fn _pavan_refuse(err: *PavanError, code, text: cstring): i64 {
+    return pavan_error_set(err, code, text, strlen(text));
+}
+
+# Puts `value` at `out` when it is finite. Otherwise PAVAN_ERR_COMPUTATION, which names `what` and the value, with the
+# f64 at `out` as it was.
+fn _pavan_put_finite(out, value: f64, what: cstring, err: *PavanError): i64 {
+    if (_pavan_is_finite(value) == 0) {
+        return _pavan_fail(err, PAVAN_ERR_COMPUTATION, "{s} is not finite: {}", what, load64(&value), 0, 0);
+    }
+    store64(out, load64(&value));
+    return PAVAN_ERR_NONE;
+}

@@ -1,0 +1,10 @@
+# main.cyr — what `cyrius build` has for an entry. pavan is a library: a program includes dist/pavan.cyr.
+
+fn main(): i64 {
+    alloc_init();
+    println("pavan ready");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

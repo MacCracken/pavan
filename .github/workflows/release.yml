@@ -2,41 +2,96 @@ name: Release
 
 on:
   push:
-    tags:
-      - "*"
+    tags: ['[0-9]+.[0-9]+.[0-9]+*']
+
+permissions:
+  contents: write
 
 jobs:
   ci:
+    name: CI Gate
     uses: ./.github/workflows/ci.yml
 
-  publish:
-    needs: ci
+  release:
+    name: Build & Release
+    needs: [ci]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (pinned, as ci.yml's)
+
       - name: Verify version consistency
+        # VERSION is the single source of truth; cyrius.cyml derives it
+        # via version = "${file:VERSION}". Both must equal the pushed tag
+        # (matches patra / sigil).
         run: |
-          FILE_VERSION=$(cat VERSION)
-          CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-          TAG_VERSION="${GITHUB_REF_NAME}"
-          if [ "$FILE_VERSION" != "$CARGO_VERSION" ] || [ "$FILE_VERSION" != "$TAG_VERSION" ]; then
-            echo "Version mismatch: VERSION=$FILE_VERSION Cargo.toml=$CARGO_VERSION tag=$TAG_VERSION"
+          FILE_VERSION=$(cat VERSION | tr -d '[:space:]')
+          CYML_RAW=$(grep '^version = ' cyrius.cyml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          if [ "$CYML_RAW" = "\${file:VERSION}" ]; then
+              CYML_VERSION="$FILE_VERSION"
+          else
+              CYML_VERSION="$CYML_RAW"
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          [ "$FILE_VERSION" = "$TAG" ] || { echo "VERSION ($FILE_VERSION) != tag ($TAG)"; exit 1; }
+          [ "$CYML_VERSION" = "$TAG" ] || { echo "cyrius.cyml ($CYML_RAW) != tag ($TAG)"; exit 1; }
+          echo "Version verified: $TAG (cyml: $CYML_RAW)"
+
+      - name: Install Cyrius toolchain
+        # Canonical installer — see ci.yml for rationale.
+        run: |
+          set -e
+          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          echo "Installing Cyrius $CYRIUS_VERSION"
+          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
+            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve dependencies
+        # --locked: the release builds from the committed lib/ and cyrius.lock, as CI does, and writes nothing.
+        run: cyrius deps --locked --features cfd
+
+      - name: Bundles current
+        # dist/ is what a consumer's `cyrius deps` vendors from this tag.
+        run: cyrius distlib --check
+
+      - name: Extract changelog
+        # The tagged section of CHANGELOG.md is the release body; a tag with no section, or an empty one, is refused.
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          BODY=$(awk "/^## \\[$TAG\\]/{found=1; next} /^## \\[/{if(found) exit} found{print}" CHANGELOG.md)
+          if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+            echo "::error::CHANGELOG.md has no section (or an empty one) for $TAG"
             exit 1
           fi
-      - name: Publish to crates.io
-        run: cargo publish
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          PRAVASH=$(awk '/^\[/{found = ($0 == "[deps.pravash]")} found && /^tag = /{gsub(/"/, "", $3); print $3; exit}' cyrius.cyml)
+          [ -n "$PRAVASH" ] || { echo "::error::no pravash tag in cyrius.cyml"; exit 1; }
+          {
+            printf '%s\n\n' "$BODY"
+            echo "\`pavan.cyr\` needs the Cyrius stdlib only. \`pavan-cfd.cyr\` comes after it and also needs [pravash $PRAVASH](https://github.com/MacCracken/pravash/releases/tag/$PRAVASH): see [the guide](https://github.com/MacCracken/pavan/blob/$TAG/docs/guides/getting-started.md#cfd)."
+          } > "$RUNNER_TEMP/release-body.md"
 
-  release:
-    needs: [ci, publish]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Assets — the source tarball, the bundles with their dependency sidecars, the licence, and their checksums
+        # pavan is a library: what it publishes is its source and its bundles, not the program that src/main.cyr builds.
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NAME="${{ github.event.repository.name }}"
+          mkdir -p build/release
+          git archive --format=tar.gz --prefix="$NAME-$TAG/" -o "build/release/$NAME-$TAG.tar.gz" HEAD
+          cp dist/*.cyr dist/*.deps LICENSE build/release/
+          cd build/release
+          sha256sum "$NAME-$TAG.tar.gz" *.cyr *.deps LICENSE > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4, Node 24 (pinned, as jivanu's)
         with:
-          generate_release_notes: true
+          name: "${{ github.event.repository.name }} ${{ github.ref_name }}"
+          body_path: ${{ runner.temp }}/release-body.md
+          fail_on_unmatched_files: true
+          files: |
+            build/release/${{ github.event.repository.name }}-${{ github.ref_name }}.tar.gz
+            build/release/*.cyr
+            build/release/*.deps
+            build/release/LICENSE
+            build/release/SHA256SUMS

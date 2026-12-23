@@ -1,0 +1,116 @@
+# atmosphere.cyr — the ISA / U.S. Standard Atmosphere 1976, and what follows from its state (atmosphere.rs).
+#
+# Every altitude is a geopotential one in metres, as in the standard's tables; pavan_geopotential_altitude converts a
+# geometric one. The model has the seven layers from sea level to 84.852 km. Below sea level the troposphere's gradient
+# goes on downward, and above 84.852 km the top is held isothermal at 186.946 K (both pavan's extensions). A NaN
+# altitude gives a NaN.
+#
+# The layers are the tables _PAVAN_ISA_* of src/constants_data.cyr. In a gradient layer T = T_b (1 + x) with
+# x = L (h − h_b)/T_b, and p and ρ are their bases times a power of 1 + x, taken as e^(n ln(1 + x)); in an isothermal
+# one they fall as e^(−g (h − h_b)/(R T_b)).
+
+# The layer that holds `altitude_m`, 0 to 7. A boundary belongs to the layer below it; an altitude under sea level, and
+# a NaN, to the troposphere.
+#must_use
+fn _pavan_isa_layer(altitude_m: f64): i64 {
+    var i = 0;
+    while (i < 7 && altitude_m > _PAVAN_ISA_H[i + 1]) { i = i + 1; }
+    return i;
+}
+
+# A property of layer i at `altitude_m`: its value at the base times the layer's profile of exponent or rate `n`.
+#must_use
+fn _pavan_isa_profile(i, altitude_m: f64, base: f64, n: f64): f64 {
+    var dh: f64 = altitude_m - _PAVAN_ISA_H[i];
+    var grow: f64 = dh;
+    if (_PAVAN_ISA_L[i] != 0.0) { grow = _pavan_log1p(_PAVAN_ISA_X[i] * dh); }
+    var factor: f64 = _pavan_exp(n * grow);
+    return base * factor;
+}
+
+# ISA temperature (K): 288.15 K at sea level, −6.5 K/km to 216.65 K at 11 km, isothermal to 20 km, +1 K/km to 32 km,
+# +2.8 K/km to 47 km, isothermal to 51 km, −2.8 K/km to 71 km and −2 K/km to 186.946 K at 84.852 km, and that above.
+#must_use
+fn pavan_standard_temperature(altitude_m: f64): f64 {
+    var i = _pavan_isa_layer(altitude_m);
+    if (_PAVAN_ISA_L[i] == 0.0) { return _PAVAN_ISA_T[i]; }
+    return _PAVAN_ISA_T[i] + _PAVAN_ISA_L[i] * (altitude_m - _PAVAN_ISA_H[i]);
+}
+
+# ISA pressure (Pa): p_b (T/T_b)^(−g/(R L)) in a gradient layer, p_b e^(−g (h − h_b)/(R T_b)) in an isothermal one.
+#must_use
+fn pavan_standard_pressure(altitude_m: f64): f64 {
+    var i = _pavan_isa_layer(altitude_m);
+    return _pavan_isa_profile(i, altitude_m, _PAVAN_ISA_P[i], _PAVAN_ISA_EP[i]);
+}
+
+# ISA density (kg/m³): the ideal gas law's ρ = p/(R T).
+#must_use
+fn pavan_standard_density(altitude_m: f64): f64 {
+    var i = _pavan_isa_layer(altitude_m);
+    return _pavan_isa_profile(i, altitude_m, _PAVAN_ISA_RHO[i], _PAVAN_ISA_ED[i]);
+}
+
+# Dynamic pressure q = ½ρV² (Pa).
+#must_use
+#pure
+fn pavan_dynamic_pressure(density: f64, velocity: f64): f64 {
+    return 0.5 * density * velocity * velocity;
+}
+
+# Speed of sound in air a = √(γRT) (m/s); 0 for a temperature that is not positive.
+#must_use
+#pure
+fn pavan_speed_of_sound(temperature_k: f64): f64 {
+    if (temperature_k <= 0.0) { return 0.0; }
+    var a: f64 = f64_sqrt(_PAVAN_GAMMA_R * temperature_k);
+    return a;
+}
+
+# Mach number M = V/a; 0 where the speed of sound is.
+#must_use
+#pure
+fn pavan_mach_number(velocity: f64, temperature_k: f64): f64 {
+    var a: f64 = pavan_speed_of_sound(temperature_k);
+    if (a <= 0.0) { return 0.0; }
+    return velocity / a;
+}
+
+# Pressure altitude (geopotential m) of a static pressure: the inverse of pavan_standard_pressure in every layer. A
+# pressure above sea level's gives a negative altitude, and one that is not positive gives 0.
+#must_use
+fn pavan_pressure_altitude(pressure_pa: f64): f64 {
+    if (pressure_pa <= 0.0) { return 0.0; }
+    # The highest layer whose base pressure is at or above the given one.
+    var i = 0;
+    while (i < 7 && pressure_pa < _PAVAN_ISA_P[i + 1]) { i = i + 1; }
+    var ln_ratio: f64 = _pavan_ln_ratio(pressure_pa, _PAVAN_ISA_P[i]);
+    if (_PAVAN_ISA_L[i] == 0.0) { return _PAVAN_ISA_H[i] + _PAVAN_ISA_IEP[i] * ln_ratio; }
+    var x: f64 = _pavan_expm1(_PAVAN_ISA_IEP[i] * ln_ratio);
+    return _PAVAN_ISA_H[i] + _PAVAN_ISA_IX[i] * x;
+}
+
+# Geopotential altitude h = r₀z/(r₀ + z) (m) of a geometric altitude z (m) above mean sea level, r₀ =
+# PAVAN_EARTH_RADIUS: what the other functions here take. US76's top, 86 km geometric, is 84 852 m. A NaN for z ≤ −r₀,
+# where there is no altitude.
+#must_use
+#pure
+fn pavan_geopotential_altitude(geometric_m: f64): f64 {
+    if (geometric_m <= -PAVAN_EARTH_RADIUS) { return _pavan_nan(); }
+    if (f64_abs(geometric_m) > 1000000000000000.0) {               # r₀ z would overflow in the end
+        return PAVAN_EARTH_RADIUS / (1.0 + PAVAN_EARTH_RADIUS / geometric_m);
+    }
+    return PAVAN_EARTH_RADIUS * geometric_m / (PAVAN_EARTH_RADIUS + geometric_m);
+}
+
+# Geometric altitude z = r₀h/(r₀ − h) (m) of a geopotential one h (m): the inverse. The tropopause's 11 000 m is at
+# 11 019 m. A NaN for h ≥ r₀, which no finite altitude reaches.
+#must_use
+#pure
+fn pavan_geometric_altitude(geopotential_m: f64): f64 {
+    if (geopotential_m >= PAVAN_EARTH_RADIUS) { return _pavan_nan(); }
+    if (f64_abs(geopotential_m) > 1000000000000000.0) {
+        return PAVAN_EARTH_RADIUS / (PAVAN_EARTH_RADIUS / geopotential_m - 1.0);
+    }
+    return PAVAN_EARTH_RADIUS * geopotential_m / (PAVAN_EARTH_RADIUS - geopotential_m);
+}

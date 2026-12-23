@@ -1,0 +1,49 @@
+# boundary.cyr — flat-plate boundary layers: thickness, skin friction and transition (boundary.rs).
+#
+# The laminar constants are those of Blasius' equation f''' + ½ f f'' = 0 itself, solved in scripts/oracle/sources.py.
+# The turbulent ones are published fits of the 1/7-power profile, kept as they are published.
+
+# The Reynolds number of transition on a flat plate.
+const PAVAN_TRANSITION_REYNOLDS = 500000.0;
+
+# Laminar thickness δ₉₉ = 4.90999 x/√Re_x (m), where the speed is 0.99 of the stream's; 0 for a Reynolds number that is
+# not positive.
+#must_use
+#pure
+fn pavan_blasius_thickness(x: f64, reynolds_x: f64): f64 {
+    if (reynolds_x <= 0.0) { return 0.0; }
+    var root: f64 = f64_sqrt(reynolds_x);
+    return _PAVAN_BLASIUS_ETA99 * x / root;
+}
+
+# Turbulent thickness δ = 0.37 x/Re_x^(1/5) (m), Prandtl's; 0 for a Reynolds number that is not positive.
+#must_use
+fn pavan_turbulent_thickness(x: f64, reynolds_x: f64): f64 {
+    if (reynolds_x <= 0.0) { return 0.0; }
+    var root, rest = _pavan_pow_ratio(reynolds_x, 1, 5);
+    return 0.37 * x / root;
+}
+
+# true when a flow at this Reynolds number is turbulent.
+#must_use
+#pure
+fn pavan_is_turbulent(reynolds: f64): bool {
+    return reynolds > PAVAN_TRANSITION_REYNOLDS;
+}
+
+# Laminar skin friction C_f = 2f''(0)/√Re_x = 0.664115/√Re_x; 0 for a Reynolds number that is not positive.
+#must_use
+#pure
+fn pavan_skin_friction_laminar(reynolds_x: f64): f64 {
+    if (reynolds_x <= 0.0) { return 0.0; }
+    var root: f64 = f64_sqrt(reynolds_x);
+    return _PAVAN_BLASIUS_CF / root;
+}
+
+# Turbulent skin friction C_f = 0.027/Re_x^(1/7) (White); 0 for a Reynolds number that is not positive.
+#must_use
+fn pavan_skin_friction_turbulent(reynolds_x: f64): f64 {
+    if (reynolds_x <= 0.0) { return 0.0; }
+    var root, rest = _pavan_pow_ratio(reynolds_x, 1, 7);
+    return 0.027 / root;
+}

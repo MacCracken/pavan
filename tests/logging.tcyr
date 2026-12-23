@@ -1,0 +1,145 @@
+# logging.tcyr — PAVAN_LOG and the warnings, compiled in whatever the command line says. (brahmanda 2.1.0's.)
+
+#ifndef PAVAN_LOGGING
+#define PAVAN_LOGGING
+#endif
+
+include "lib/thread.cyr"
+include "lib/pravash.cyr"
+include "tests/lib.cyr"
+include "src/cfd.cyr"
+
+# What sakshi passed on since the last `forget`: how many events, and the last one's level and text.
+var seen = 0;
+var seen_level = 0;
+var seen_text: i64[64];
+
+# sakshi's hook: keeps the event.
+fn on_event(ts, level, category, msg, n, sixth): i64 {
+    seen = seen + 1;
+    seen_level = level;
+    if (n > 500) { n = 500; }
+    memcpy(&seen_text, msg, n);
+    store8(&seen_text + n, 0);
+    return 0;
+}
+
+# Forgets what was seen.
+fn forget(): i64 {
+    seen = 0;
+    seen_level = -1;
+    store8(&seen_text, 0);
+    return 0;
+}
+
+# One warning was seen, with this text.
+fn warned(text): i64 {
+    assert_eq(seen, 1, text);
+    assert_eq(seen_level, SK_WARN, "a warning");
+    assert_streq(&seen_text, text, "that says so");
+    return forget();
+}
+
+# The level PAVAN_LOG's text asks for, -1 for one that is not understood.
+fn asks(text, level): i64 {
+    return assert_eq(_pavan_log_list(text, strlen(text)), level, text);
+}
+
+fn test_levels() {
+    test_group("PAVAN_LOG");
+    asks("trace", 5);
+    asks("DEBUG", 4);
+    asks("Info", 3);
+    asks("warn", 2);
+    asks("error", 1);
+    asks("off", 0);
+    asks("3", 3);
+    asks("", 0);
+    asks("pavan", 5);
+    asks("pavan=debug", 4);
+    asks("info,pavan=error", 1);
+    asks("pavan=error,info", 1);
+    asks("warn,trace", 5);
+    asks("pavan=+4", 4);
+    asks("6", -1);
+    asks("loud", -1);
+    asks("pavan::panel=debug", -1);
+    asks("hyper=debug", -1);
+    return 0;
+}
+
+fn test_init() {
+    test_group("pavan_log_init");
+    var p: PavanNacaProfile;
+    var points: PavanBuf;
+    pavan_buf_init(&points, 0);
+    pavan_naca0012(&p);
+    pavan_naca_surface_coordinates(&p, TOO_MANY, &points, &points);
+    assert_eq(seen, 0, "no event before it");
+    var want = SK_WARN;
+    var text = getenv("PAVAN_LOG");
+    if (text != 0) {
+        if (_pavan_log_list(text, strlen(text)) >= 0) { want = _pavan_log_list(text, strlen(text)); }
+    }
+    assert_eq(pavan_log_init(), want, "warnings, or what PAVAN_LOG asks for");
+    assert_eq(sakshi_get_level(), want, "is sakshi's level");
+    sakshi_set_level(SK_WARN);
+    assert_eq(pavan_log_init(), want, "a second call says the same");
+    assert_eq(sakshi_get_level(), SK_WARN, "and changes nothing");
+    return forget();
+}
+
+fn test_events() {
+    test_group("the warnings");
+    var p: PavanNacaProfile;
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    pavan_naca0012(&p);
+    assert_eq(pavan_naca_surface_coordinates(&p, TOO_MANY, &upper, &lower), PAVAN_ERR_OUT_OF_MEMORY, "too many points");
+    warned("cannot allocate 4611686018427387904 airfoil surface points");
+    var f: PavanFlowField2D;
+    pavan_flow_field_init(&f);
+    assert_eq(pavan_flow_field_uniform(&f, TOO_MANY, 2, 0.0, 0.0, 1.0, 5.0, 0.0), PAVAN_ERR_OUT_OF_MEMORY, "a field");
+    warned("flow field 4611686018427387904 × 2 is too large; returning an empty field");
+    pavan_flow_field_drop(&f);
+    var w: PavanWingGeometry;
+    pavan_wing_rectangular(&w, 6.0, 1.0, TOO_MANY, 2);
+    assert_eq(pavan_vlm_generate_panels(&upper, &w), PAVAN_ERR_OUT_OF_MEMORY, "a lattice");
+    warned("cannot allocate 9223372036854775807 VLM panels; no panels generated");
+    pavan_wing_rectangular(&w, 0.0, 1.0, 1, 1);
+    pavan_vlm_generate_panels(&upper, &w);
+    assert_eq(seen, 2, "a wing of no span warns for each panel");
+    assert_streq(&seen_text, "degenerate VLM panel at span index 1, chord index 0: zero normal", "of its normal");
+    forget();
+    var c: PavanAirfoilCfdConfig;
+    var s: PavanAirfoilCfd;
+    pavan_airfoil_cfd_config_default_for(&c, 50.0, 0.0);
+    c.grid_nx = 60;
+    c.grid_ny = 30;
+    c.domain_width = 6.0;
+    c.domain_height = 2.5;
+    assert_eq(pavan_airfoil_cfd_new(&s, &p, &c, 0), 0, "a domain of another shape than its grid");
+    warned("domain height 2.5 m differs from grid_ny·dx = 3 m, which is the height simulated");
+    pavan_airfoil_cfd_drop(&s);
+    sakshi_set_level(SK_ERROR);
+    pavan_naca_surface_coordinates(&p, TOO_MANY, &upper, &lower);
+    assert_eq(seen, 0, "and none below the level");
+    pavan_buf_drop(&upper);
+    pavan_buf_drop(&lower);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    assert_eq(sakshi_set_emit_hook(&on_event), 0, "the suite's own hook");
+    forget();
+    test_levels();
+    test_init();
+    test_events();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

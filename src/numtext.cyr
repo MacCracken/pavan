@@ -1,0 +1,11 @@
+# numtext.cyr — the text Rust's `{}` gives an f64, in 1.1.1's messages. serde_json's is bayan's
+# `bayan_f64_to_json_serde` (src/json.cyr), and `{:.N}`'s is lib/float_text.cyr's.
+
+# The longest `{}` is 327 bytes, the negative smallest subnormal's. bayan asks for 330.
+const _PAVAN_F64_TEXT = 336;
+
+# Rust's `{}` of x at `out`, which has room for _PAVAN_F64_TEXT bytes: the shortest digits that read back as x,
+# written without an exponent. Returns the length.
+fn _pavan_display(x: f64, out): i64 {
+    return bayan_f64_to_display(load64(&x), out);
+}

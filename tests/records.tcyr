@@ -1,0 +1,338 @@
+# records.tcyr — what holds memory or text: the JSON of every type, exactly as 1.1.1's serde_json writes it, errors,
+# the visualisation types, and what is left when memory runs out.
+
+include "tests/lib.cyr"
+
+var TEXT = PavanBuf { 0, 0, 0, 0 };
+var ERR = PavanError { 0, 0, 0, 0, 0 };
+
+# `rust` names a type whose JSON is `text`: reading it and writing it again gives the same text. `lists` buffers at the
+# offset `at` of the `size`-byte record are freed.
+fn round_trip(rust, text, from, to, size, at, lists): i64 {
+    var record[1024];
+    memset(&record, 0, size);
+    assert_eq(fncall4(from, &record, text, strlen(text), &ERR), 0, rust);
+    if (ERR.code != 0) { reads(_pavan_error_msg(&ERR), "", "its error"); }
+    TEXT.len = 0;
+    assert_eq(fncall2(to, &record, &TEXT), 0, rust);
+    reads(&TEXT, text, rust);
+    _pavan_lists_drop(&record + at, lists);
+    pavan_error_set(&ERR, PAVAN_ERR_NONE, 0, 0);
+    return 0;
+}
+
+# rust: every serde_* test
+fn test_json() {
+    test_group("the JSON of plain records");
+    round_trip("NacaProfile", "{\"max_camber\":0.02,\"camber_position\":0.4,\"max_thickness\":0.12}",
+      &pavan_naca_from_json, &pavan_naca_to_json, 24, 0, 0);
+    round_trip("AeroForce", "{\"lift\":30625.0,\"drag\":3062.5,\"moment\":-9187.5}", &pavan_aero_force_from_json,
+      &pavan_aero_force_to_json, 24, 0, 0);
+    round_trip("WindField", "{\"velocity\":[13.163737421858904,7.191383079063045,0.0]}", &pavan_wind_field_from_json,
+      &pavan_wind_field_to_json, 24, 0, 0);
+    round_trip("AeroBody", "{\"reference_area\":16.2,\"cd0\":0.027,\"aspect_ratio\":7.5,\"oswald_efficiency\":0.8,"
+      + "\"chord\":1.5}", &pavan_aero_body_from_json, &pavan_aero_body_to_json, 40, 0, 0);
+    round_trip("PropulsionType", "{\"Jet\":{\"thrust_sl\":50000.0,\"tsfc\":0.00002}}", &pavan_propulsion_from_json,
+      &pavan_propulsion_to_json, 32, 0, 0);
+    round_trip("PropulsionType", "{\"Propeller\":{\"power\":150000.0,\"eta_max\":0.85,\"diameter\":2.0}}",
+      &pavan_propulsion_from_json, &pavan_propulsion_to_json, 32, 0, 0);
+    round_trip("ThrustResult", "{\"thrust\":2423.043,\"fuel_flow\":1e-300,\"efficiency\":0.8}",
+      &pavan_thrust_result_from_json, &pavan_thrust_result_to_json, 24, 0, 0);
+    round_trip("LongitudinalStability",
+      "{\"neutral_point\":0.35,\"static_margin\":0.1,\"cm_alpha\":-0.5,\"cl_alpha\":5.0}",
+      &pavan_longitudinal_stability_from_json, &pavan_longitudinal_stability_to_json, 32, 0, 0);
+    round_trip("ControlSurface",
+      "{\"chord_fraction\":0.25,\"span_start\":0.3,\"span_end\":0.9,\"max_deflection_rad\":0.4}",
+      &pavan_control_surface_from_json, &pavan_control_surface_to_json, 32, 0, 0);
+    round_trip("TrimSolution",
+      "{\"alpha_rad\":0.1,\"elevator_rad\":-0.03,\"cl\":0.5,\"cd\":0.0,\"cm_residual\":-6.9e-18}",
+      &pavan_trim_solution_from_json, &pavan_trim_solution_to_json, 40, 0, 0);
+    round_trip("Panel", "{\"start\":[1.0,0.0],\"end\":[0.5,0.25],\"center\":[0.75,0.125],\"normal\":[0.4,0.9],"
+      + "\"tangent\":[-0.9,0.4],\"length\":0.55}", &pavan_panel_from_json, &pavan_panel_to_json, 88, 0, 0);
+    round_trip("WingGeometry", "{\"span\":10.0,\"root_chord\":2.0,\"tip_chord\":1.0,\"sweep_le_rad\":0.1,"
+      + "\"dihedral_rad\":0.05,\"twist_tip_rad\":-0.03,\"n_span\":8,\"n_chord\":2}", &pavan_wing_from_json,
+      &pavan_wing_to_json, 64, 0, 0);
+    round_trip("VortexFilament", "{\"start\":[0.0,-1.5,0.0],\"end\":[1.0,0.0,2.0],\"gamma\":5.0}",
+      &pavan_vortex_filament_from_json, &pavan_vortex_filament_to_json, 56, 0, 0);
+
+    test_group("the JSON of records with lists");
+    round_trip("PanelSolution", "{\"cl\":0.5,\"cd\":0.001,\"cm\":-0.05,\"cp\":[1.0,-0.7,0.25],\"gamma\":0.3}",
+      &pavan_panel_solution_from_json, &pavan_panel_solution_to_json, 64, offsetof(PavanPanelSolution, cp), 1);
+    round_trip("PanelSolution", "{\"cl\":0.0,\"cd\":0.0,\"cm\":0.0,\"cp\":[],\"gamma\":0.0}",
+      &pavan_panel_solution_from_json, &pavan_panel_solution_to_json, 64, offsetof(PavanPanelSolution, cp), 1);
+    round_trip("VlmSolution", "{\"cl\":0.36,\"cdi\":0.007,\"cm\":-0.1,\"span_cl\":[0.3,0.4],"
+      + "\"circulation\":[0.1,0.2,0.3,0.4],\"oswald_efficiency\":0.98}", &pavan_vlm_solution_from_json,
+      &pavan_vlm_solution_to_json, 96, offsetof(PavanVlmSolution, span_cl), 2);
+    round_trip("PanelMeshVisualization", "{\"points\":[[1.0,0.0],[0.0,0.0],[1.0,-0.1]],\"cp\":[0.5,-1.5],\"cl\":0.6,"
+      + "\"cd\":0.01,\"cp_min\":-1.5,\"cp_max\":0.5}", &pavan_panel_mesh_from_json, &pavan_panel_mesh_to_json,
+      sizeof(PavanPanelMesh), 0, 2);
+    round_trip("AirfoilProfile", "{\"upper\":[[0.0,0.0],[1.0,0.001]],\"lower\":[[0.0,0.0],[1.0,-0.001]],"
+      + "\"camber\":[[0.0,0.0],[1.0,0.0]],\"designation\":\"a \\\"\\\\/\\b\\f\\n\\r\\t\\u0001\\u001f 翼\","
+      + "\"chord\":1.0}",
+      &pavan_airfoil_profile_from_json, &pavan_airfoil_profile_to_json, sizeof(PavanAirfoilProfile), 0, 4);
+    round_trip("FlowField2D", "{\"velocities\":[[5.0,3.0],[5.0,3.0]],\"scalar\":[5.8,5.8],\"dimensions\":[2,1],"
+      + "\"origin\":[0.0,-1.0],\"spacing\":0.5,\"scalar_name\":\"speed\",\"max_speed\":5.8}",
+      &pavan_flow_field_from_json,
+      &pavan_flow_field_to_json, sizeof(PavanFlowField2D), 0, 3);
+    round_trip("BoundaryLayerProfile", "{\"x_stations\":[0.25,0.75],\"thickness\":[0.002,0.02],"
+      + "\"is_laminar\":[true,false],\"cf\":[0.001,0.004]}", &pavan_boundary_layer_from_json,
+      &pavan_boundary_layer_to_json, sizeof(PavanBoundaryLayerProfile), 0, 4);
+    round_trip("VortexVisualization", "{\"filaments\":[{\"start\":[0.0,0.0,0.0],\"end\":[1.0,0.0,0.0],\"gamma\":5.0},"
+      + "{\"start\":[1.0,0.0,0.0],\"end\":[2.0,0.5,0.0],\"gamma\":-2.5}]}", &pavan_vortex_set_from_json,
+      &pavan_vortex_set_to_json, sizeof(PavanVortexSet), 0, 1);
+    round_trip("VortexVisualization", "{\"filaments\":[]}", &pavan_vortex_set_from_json, &pavan_vortex_set_to_json,
+      sizeof(PavanVortexSet), 0, 1);
+    return 0;
+}
+
+# Reading `text` as a section is refused for this reason, and leaves the section.
+fn no_section(text, why): i64 {
+    var p = PavanNacaProfile { 7.0, 8.0, 9.0 };
+    assert_eq(pavan_naca_from_json(&p, text, strlen(text), &ERR), PAVAN_ERR_DESERIALIZE, why);
+    refused(&ERR, PAVAN_ERR_DESERIALIZE, why, "the reason");
+    same(p.max_camber + p.camber_position + p.max_thickness, 24.0, "the section stands");
+    return 0;
+}
+
+fn test_json_reading() {
+    test_group("JSON in other shapes that serde reads");
+    var p: PavanNacaProfile;
+    var text = " { \"max_thickness\" : 12e-2, \"x\": [1, {\"y\": null}], \"camber_position\": 0, \"max_camber\": 1 } ";
+    assert_eq(pavan_naca_from_json(&p, text, strlen(text), &ERR), 0, "in any order, spaced, and with fields it lacks");
+    same(p.max_thickness, 0.12, "0.12");
+    same(p.camber_position, 0.0, "0");
+    same(p.max_camber, 1.0, "1");
+    text = "[0.02,0.4,0.12]";
+    assert_eq(pavan_naca_from_json(&p, text, strlen(text), &ERR), 0, "as an array");
+    same(p.camber_position, 0.4, "of the fields in order");
+    p.max_camber = NAN;
+    p.camber_position = INFINITY;
+    TEXT.len = 0;
+    pavan_naca_to_json(&p, &TEXT);
+    reads(&TEXT, "{\"max_camber\":null,\"camber_position\":null,\"max_thickness\":0.12}", "what is not finite is null");
+    test_group("JSON that is refused");
+    no_section("{\"max_camber\":0.02,\"camber_position\":0.4}", "max_thickness: missing");
+    no_section("{\"max_camber\":null,\"camber_position\":0.4,\"max_thickness\":0.1}", "max_camber: expected a number");
+    no_section("{\"max_camber\":\"2\",\"camber_position\":0.4,\"max_thickness\":0.1}", "max_camber: expected a number");
+    no_section("{\"max_camber\":0.02,\"max_camber\":0.02,\"camber_position\":0.4,\"max_thickness\":0.1}",
+      "max_camber: given twice");
+    return 0;
+}
+
+# rust src/error.rs
+fn test_errors() {
+    test_group("errors");
+    var said: PavanBuf;
+    pavan_buf_init(&said, 0);
+    var names[56];
+    store64(&names, "invalid angle: why");
+    store64(&names + 8, "invalid altitude: why");
+    store64(&names + 16, "invalid velocity: why");
+    store64(&names + 24, "invalid geometry: why");
+    store64(&names + 32, "computation error: why");
+    store64(&names + 40, "out of memory: why");
+    store64(&names + 48, "deserialize error: why");
+    var code = PAVAN_ERR_INVALID_ANGLE;
+    while (code <= PAVAN_ERR_DESERIALIZE) {
+        said.len = 0;
+        assert_eq(pavan_error_set(&ERR, code, "why", 3), code, "an error returns its code");
+        assert_eq(pavan_error_display(&ERR, &said), 0, "an error is written");
+        reads(&said, load64(&names + 8 * (code - 1)), "and says what it is");
+        code = code + 1;
+    }
+    assert_streq(pavan_error_name(PAVAN_ERR_INVALID_ANGLE), "InvalidAngle", "Rust's name for it");
+    assert_streq(pavan_error_name(PAVAN_ERR_COMPUTATION), "ComputationError", "and another");
+    assert_streq(pavan_error_name(99), "Unknown", "and for no error of ours");
+
+    test_group("what the errors say");
+    var x: f64 = 0.0;
+    pavan_mach_from_area_ratio(&x, 0.5, G, 0, &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "area ratio must be finite and >= 1.0, got 0.5", "an area ratio");
+    var p: PavanPropulsion;
+    var r: PavanThrustResult;
+    pavan_propulsion_propeller(&p, 150000.0, 1.5, 2.0);
+    pavan_compute_thrust(&r, &p, 50.0, 0.0, &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "propeller η_max must be in (0, 1], got 1.5", "an efficiency");
+    var none: PavanBuf;
+    var flow: PavanPanelSolution;
+    pavan_buf_init(&none, 0);
+    pavan_panel_solution_init(&flow);
+    pavan_panel_solve(&flow, &none, 0.0, &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "need at least 4 panels, got 0", "no panels");
+    pavan_buf_drop(&said);
+    return 0;
+}
+
+# rust src/integration/soorat.rs
+fn test_pictures() {
+    test_group("a section, drawn");
+    var p: PavanNacaProfile;
+    var a: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&a);
+    pavan_naca0012(&p);
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, 20), 0, "NACA 0012");
+    assert_eq(a.upper.len, 20, "its points");
+    assert_eq(a.lower.len, 20, "below too");
+    reads(&a + offsetof(PavanAirfoilProfile, designation), "0012", "its name");
+    same(a.chord, 1.0, "its chord");
+    var flat = 1;
+    var i = 0;
+    while (i < 20) {
+        var c: *PavanPoint = pavan_point_at(&a + offsetof(PavanAirfoilProfile, camber), i);
+        flat = flat & (c.y == 0.0);
+        i = i + 1;
+    }
+    assert_eq(flat, 1, "and a flat camber line");
+    pavan_naca4415(&p);
+    pavan_airfoil_profile_from_naca(&a, &p, 40);
+    reads(&a + offsetof(PavanAirfoilProfile, designation), "4415", "NACA 4415");
+    var mean = 1;
+    i = 1;
+    while (i < 40) {
+        var c: *PavanPoint = pavan_point_at(&a + offsetof(PavanAirfoilProfile, camber), i);
+        var line: f64 = 0.25 * (0.8 * c.x - c.x * c.x);                    # m/p² (2px − x²)
+        if (c.x < 0.4) { mean = mean & (f64_abs(c.y - line) < 0.00000000000000003); }
+        i = i + 1;
+    }
+    assert_eq(mean, 1, "has the four-digit mean line");
+    pavan_naca_new(&p, 0.05, 0.4, 0.065);
+    pavan_airfoil_profile_from_naca(&a, &p, 2);
+    reads(&a + offsetof(PavanAirfoilProfile, designation), "5407", "6.5 % is named 07");
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, TOO_MANY), PAVAN_ERR_OUT_OF_MEMORY, "too many points");
+    assert_eq(a.upper.len, 2, "leave the last");
+    pavan_airfoil_profile_drop(&a);
+
+    test_group("panels, drawn");
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    var panels: PavanBuf;
+    var flow: PavanPanelSolution;
+    var m: PavanPanelMesh;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    pavan_buf_init(&panels, 0);
+    pavan_panel_solution_init(&flow);
+    pavan_panel_mesh_init(&m);
+    pavan_naca0012(&p);
+    pavan_naca_surface_coordinates(&p, 20, &upper, &lower);
+    pavan_panels_from_surface(&panels, &upper, &lower);
+    pavan_panel_solve(&flow, &panels, 0.05, 0);
+    assert_eq(pavan_panel_mesh_from_solution(&m, &panels, &flow), 0, "a mesh");
+    assert_eq(m.points.len, 39, "a point more than its panels");
+    assert_eq(m.cp.len, 38, "and a pressure for each");
+    same(m.cl, flow.cl, "the lift");
+    var least: f64 = INFINITY;
+    var most: f64 = NEG_INFINITY;
+    i = 0;
+    while (i < 38) {
+        var cp: f64 = load64(m.cp.ptr + 8 * i);
+        if (cp < least) { least = cp; }
+        if (cp > most) { most = cp; }
+        i = i + 1;
+    }
+    same(m.cp_min, least, "the least pressure");
+    same(m.cp_max, most, "and the greatest");
+    flow.cp.len = 0;
+    pavan_panel_mesh_from_solution(&m, &panels, &flow);
+    same(f64_abs(m.cp_min) + f64_abs(m.cp_max), 0.0, "both 0 for no pressures");
+    panels.len = 0;
+    pavan_panel_mesh_from_solution(&m, &panels, &flow);
+    assert_eq(m.points.len, 0, "no panels, no points");
+    pavan_panel_mesh_drop(&m);
+    pavan_panel_solution_drop(&flow);
+    pavan_buf_drop(&panels);
+    pavan_buf_drop(&lower);
+    pavan_buf_drop(&upper);
+
+    test_group("a uniform stream, drawn");
+    var f: PavanFlowField2D;
+    pavan_flow_field_init(&f);
+    assert_eq(pavan_flow_field_uniform(&f, 5, 4, 0.0, -1.0, 0.1, 3.0, 4.0), 0, "5 by 4");
+    assert_eq(f.velocities.len, 20, "20 velocities");
+    assert_eq(f.scalar.len, 20, "20 speeds");
+    same(f.max_speed, 5.0, "of 5 m/s");
+    same(load64(f.scalar.ptr + 152), 5.0, "to the last");
+    same(load64(f.velocities.ptr + 312), 4.0, "and its velocity");
+    assert_eq(pavan_flow_field_uniform(&f, TOO_MANY, 2, 0.0, 0.0, 1.0, 5.0, 0.0), PAVAN_ERR_OUT_OF_MEMORY, "too many");
+    assert_eq(f.velocities.len + f.nx + f.ny, 0, "leave an empty field");
+    reads(&f + offsetof(PavanFlowField2D, scalar_name), "speed", "with its name");
+    pavan_flow_field_drop(&f);
+
+    test_group("a flat plate, drawn");
+    var b: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&b);
+    assert_eq(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, 10), 0, "ten stations");
+    assert_eq(b.x_stations.len + b.thickness.len + b.is_laminar.len + b.cf.len, 40, "in every list");
+    same(load64(b.x_stations.ptr), 0.05, "from the middle of the first");
+    same(load64(b.thickness.ptr), pavan_blasius_thickness(0.05, 50000.0), "laminar at first");
+    assert_eq(load64(b.is_laminar.ptr), 1, "it says");
+    same(load64(b.thickness.ptr + 72), pavan_turbulent_thickness(0.95, 950000.0), "turbulent at last");
+    assert_eq(load64(b.is_laminar.ptr + 72), 0, "it says");
+    pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, 0);
+    assert_eq(b.cf.len, 2, "two stations at the fewest");
+    assert_eq(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, TOO_MANY), PAVAN_ERR_OUT_OF_MEMORY, "too many");
+    assert_eq(b.cf.len, 2, "leave the last");
+    pavan_boundary_layer_drop(&b);
+
+    test_group("vortices, drawn");
+    var v: PavanVortexSet;
+    var one: PavanVortexFilament;
+    pavan_vortex_set_init(&v);
+    memset(&one, 0, sizeof(PavanVortexFilament));
+    one.gamma = 5.0;
+    assert_eq(pavan_vortex_set_add(&v, &one), 0, "one");
+    one.gamma = -2.0;
+    assert_eq(pavan_vortex_set_add(&v, &one), 0, "two");
+    var last: *PavanVortexFilament = pavan_vortex_filament_at(&v, 1);
+    same(last.gamma, -2.0, "are kept in order");
+    pavan_vortex_set_drop(&v);
+    return 0;
+}
+
+# Memory that is refused at every place in turn, until there is enough.
+fn test_no_memory() {
+    test_group("without memory");
+    var p: PavanNacaProfile;
+    pavan_naca2412(&p);
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    var panels: PavanBuf;
+    var allowed = 0;
+    var e = PAVAN_ERR_OUT_OF_MEMORY;
+    while (e != PAVAN_ERR_NONE && allowed < 20) {
+        var a = fail_after_n_allocs(allowed);
+        pavan_buf_init(&upper, a);
+        pavan_buf_init(&lower, a);
+        pavan_buf_init(&panels, a);
+        e = pavan_naca_surface_coordinates(&p, 10, &upper, &lower);
+        if (e == PAVAN_ERR_NONE) { e = pavan_panels_from_surface(&panels, &upper, &lower); }
+        if (e != PAVAN_ERR_NONE) {
+            assert_eq(e, PAVAN_ERR_OUT_OF_MEMORY, "it says so");
+            assert_eq(panels.len, 0, "with no panels");
+        }
+        allowed = allowed + 1;
+    }
+    assert_eq(panels.len, 18, "until there is enough");
+    assert(allowed > 2, "after more than one refusal");
+    var out: PavanBuf;
+    pavan_buf_init(&out, fail_after_n_allocs(0));
+    assert_eq(pavan_naca_to_json(&p, &out), PAVAN_ERR_OUT_OF_MEMORY, "JSON without memory");
+    assert_eq(out.len, 0, "is not begun");
+    pavan_buf_init(&out, fail_after_n_allocs(1));
+    assert_eq(pavan_naca_to_json(&p, &out), PAVAN_ERR_OUT_OF_MEMORY, "or with too little");
+    assert_eq(out.len, 0, "is taken back");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_json();
+    test_json_reading();
+    test_errors();
+    test_pictures();
+    test_no_memory();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

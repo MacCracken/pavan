@@ -1,0 +1,212 @@
+# owned.cyr — owned, growable memory: what stands in for Rust's `Vec`s and `String`s, from a list of panels to an
+# error's message.
+#
+# A PavanBuf holds bytes or records; the code that owns it knows the element size and passes it. It records the
+# Allocator its block came from, so growing, dropping and cloning go back to the same one. With no Allocator named, that
+# is the freelist (lib/freelist.cyr), whose blocks are freed one by one. A refused allocation is
+# PAVAN_ERR_OUT_OF_MEMORY with the buffer as it was, where Rust aborts the process. (brahmanda 2.1.0's
+# src/owned.cyr.)
+
+# `ptr` is 0 while nothing is allocated; `len` counts elements, and `cap` the bytes of the block, since a buffer may be
+# used for one kind of element after another; `owner` is an Allocator, or 0 for the freelist. Call pavan_buf_init on
+# a new record before anything else: a struct local starts with whatever the stack held.
+struct PavanBuf { ptr; len; cap; owner; }
+
+# The most bytes one buffer may hold: past any path or message, and small enough that no size computed here overflows.
+const _PAVAN_BUF_MAX = 1099511627776;
+
+# Makes `b` empty, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing: use it on a new
+# record, and pavan_buf_drop on one that holds memory. Returns PAVAN_ERR_NONE.
+fn pavan_buf_init(b: *PavanBuf, owner): i64 {
+    b.ptr = 0;
+    b.len = 0;
+    b.cap = 0;
+    b.owner = owner;
+    return PAVAN_ERR_NONE;
+}
+
+# Frees what `b` holds and leaves it empty, with the same owner. Dropping an empty buffer does nothing.
+fn pavan_buf_drop(b: *PavanBuf): i64 {
+    if (b.ptr != 0) { free_via(_pavan_buf_owner(b), b.ptr); }
+    return pavan_buf_init(b, b.owner);
+}
+
+# The Allocator `b` draws from.
+#must_use
+fn _pavan_buf_owner(b: *PavanBuf): i64 {
+    if (b.owner != 0) { return b.owner; }
+    return fl_allocator();
+}
+
+# Makes room for `need` elements of `esize` bytes: at least twice the capacity, so appending one at a time costs a
+# constant number of copies an element. The contents and the length stay. PAVAN_ERR_OUT_OF_MEMORY leaves `b` as it
+# was.
+#must_use
+fn _pavan_buf_reserve(b: *PavanBuf, need, esize): i64 {
+    # A count past the capacity needs no product, which could wrap round.
+    if (need <= b.cap && need * esize <= b.cap) { return PAVAN_ERR_NONE; }
+    if (need > _PAVAN_BUF_MAX / esize) { return PAVAN_ERR_OUT_OF_MEMORY; }
+    var cap = 2 * b.cap;
+    if (cap < 4 * esize) { cap = 4 * esize; }
+    if (cap < 32) { cap = 32; }
+    if (cap > _PAVAN_BUF_MAX) { cap = _PAVAN_BUF_MAX; }
+    if (cap < need * esize) { cap = need * esize; }
+    var a = _pavan_buf_owner(b);
+    var p = alloc_via(a, cap);
+    if (p == 0) { return PAVAN_ERR_OUT_OF_MEMORY; }
+    var held = b.len * esize;                  # the length may count shorter elements: no more than the block has
+    if (held > b.cap) { held = b.cap; }
+    if (held > 0) { memcpy(p, b.ptr, held); }
+    if (b.ptr != 0) { free_via(a, b.ptr); }
+    b.ptr = p;
+    b.cap = cap;
+    return PAVAN_ERR_NONE;
+}
+
+# Appends the `n` elements of `esize` bytes at `src`, which must not lie in `b` itself: growing frees the old block.
+# PAVAN_ERR_OUT_OF_MEMORY leaves `b` as it was.
+#must_use
+fn _pavan_buf_append(b: *PavanBuf, src, n, esize): i64 {
+    if (n <= 0) { return PAVAN_ERR_NONE; }
+    if (n > _PAVAN_BUF_MAX) { return PAVAN_ERR_OUT_OF_MEMORY; }
+    var e = _pavan_buf_reserve(b, b.len + n, esize);
+    if (e != PAVAN_ERR_NONE) { return e; }
+    memcpy(b.ptr + b.len * esize, src, n * esize);
+    b.len = b.len + n;
+    return PAVAN_ERR_NONE;
+}
+
+# Appends the C string `s`, without its NUL.
+#must_use
+fn _pavan_buf_cstr(b: *PavanBuf, s: cstring): i64 {
+    return _pavan_buf_append(b, s, strlen(s), 1);
+}
+
+# Appends x as Rust's `{}` writes an f64: positional, never an exponent.
+#must_use
+fn _pavan_buf_display(b: *PavanBuf, x: f64): i64 {
+    var text[_PAVAN_F64_TEXT];
+    return _pavan_buf_append(b, &text, _pavan_display(x, &text), 1);
+}
+
+# Appends x as Rust's `{:?}` writes an f64, which tracing writes for an f64 field: as `{}` with a point, and an exponent
+# below 1e-4 and from 1e16.
+#must_use
+fn _pavan_buf_debug(b: *PavanBuf, x: f64): i64 {
+    var text[_PAVAN_F64_TEXT];
+    return _pavan_buf_append(b, &text, fmt_float_debug_buf(load64(&x), &text), 1);
+}
+
+# Appends x with `decimals` decimals, as Rust's `{:.N}` writes it. Every finite f64 has at most 309 digits before them.
+#must_use
+fn _pavan_buf_fixed(b: *PavanBuf, x: f64, decimals): i64 {
+    var text[_PAVAN_F64_TEXT];
+    return _pavan_buf_append(b, &text, fmt_float_fixed_buf(load64(&x), &text, decimals), 1);
+}
+
+# Appends the integer n, a minus sign before a negative one.
+#must_use
+fn _pavan_buf_int(b: *PavanBuf, n): i64 {
+    var text[24];
+    return _pavan_buf_append(b, &text, fmt_int_buf(n, &text), 1);
+}
+
+# Appends one f64.
+#must_use
+fn _pavan_buf_f64(b: *PavanBuf, x: f64): i64 {
+    return _pavan_buf_append(b, &x, 1, 8);
+}
+
+# Makes `to`, which holds nothing of its own, a copy of `from`'s elements of `esize` bytes. On a failure `to` is empty.
+#must_use
+fn _pavan_buf_copy(to: *PavanBuf, from: *PavanBuf, esize): i64 {
+    pavan_buf_init(to, from.owner);
+    return _pavan_buf_append(to, from.ptr, from.len, esize);
+}
+
+# Scratch memory given back all at once: blocks of the freelist, handed out in pieces. Its first five words are an
+# Allocator (lib/alloc.cyr's layout), so a region's address is one, for a library that takes its allocator as an
+# argument. `refused` is 1 once an allocation failed.
+struct PavanRegion { alloc_fn; realloc_fn; free_fn; reset_fn; state; block; at; end; refused; }
+
+# The first block's bytes: the freelist's largest class. Each later one is at least twice the last.
+const _PAVAN_REGION_BLOCK = 4096;
+
+# Makes `r` an empty region. It allocates nothing.
+fn _pavan_region_init(r: *PavanRegion): i64 {
+    r.alloc_fn = &_pavan_region_alloc;
+    r.realloc_fn = &_pavan_region_realloc;
+    r.free_fn = &_pavan_region_free;
+    r.reset_fn = &_pavan_region_drop;
+    r.state = r;
+    r.block = 0;
+    r.at = 0;
+    r.end = 0;
+    r.refused = 0;
+    return 0;
+}
+
+# `size` bytes of `r`, 8-aligned, or 0 when the freelist refuses another block. Each block starts with the address of
+# the one before it.
+fn _pavan_region_alloc(r: *PavanRegion, size): i64 {
+    if (size <= 0) { return 0; }
+    if (size > _PAVAN_BUF_MAX) {
+        r.refused = 1;
+        return 0;
+    }
+    var n = (size + 7) & (0 - 8);
+    if (n > r.end - r.at) {
+        var want = 2 * (r.end - r.block);
+        if (want < _PAVAN_REGION_BLOCK) { want = _PAVAN_REGION_BLOCK; }
+        if (want < n + 8) { want = n + 8; }
+        var p = fl_alloc(want);
+        if (p == 0) {
+            r.refused = 1;
+            return 0;
+        }
+        store64(p, r.block);
+        r.block = p;
+        r.at = p + 8;
+        r.end = p + want;
+    }
+    var out = r.at;
+    r.at = out + n;
+    return out;
+}
+
+# A piece of `size` bytes that starts with what `old` held; `old` stays until the region is dropped.
+fn _pavan_region_realloc(r: *PavanRegion, old, old_size, size): i64 {
+    var p = _pavan_region_alloc(r, size);
+    var n = old_size;
+    if (size < n) { n = size; }
+    if (p != 0 && old != 0 && n > 0) { memcpy(p, old, n); }
+    return p;
+}
+
+# Nothing: a piece is given back with its region.
+fn _pavan_region_free(r: *PavanRegion, p): i64 {
+    return 0;
+}
+
+# Frees every block of `r` and leaves it empty.
+fn _pavan_region_drop(r: *PavanRegion): i64 {
+    var p = r.block;
+    while (p != 0) {
+        var before = load64(p);
+        fl_free(p);
+        p = before;
+    }
+    return _pavan_region_init(r);
+}
+
+# The f64s of `b`.
+#must_use
+fn _pavan_buf_cells(b: *PavanBuf): *f64 {
+    return b.ptr;
+}
+
+# The address `offset` bytes into the record at `p`: _pavan_field(p, offsetof(T, name)) is that of a field.
+#must_use
+fn _pavan_field(p, offset): i64 {
+    return p + offset;
+}

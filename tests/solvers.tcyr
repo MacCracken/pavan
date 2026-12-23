@@ -1,0 +1,548 @@
+# solvers.tcyr — sections, the panel method and the vortex lattice: 1.1.1's tests, results from theory, and the inputs
+# they refuse. scripts/oracle/truth.py holds both solvers to the exact solution of their equations.
+
+include "tests/lib.cyr"
+
+# The sections' surfaces and panels here, filled again by each `section`.
+var UPPER = PavanBuf { 0, 0, 0, 0 };
+var LOWER = PavanBuf { 0, 0, 0, 0 };
+var PANELS = PavanBuf { 0, 0, 0, 0 };
+var FLOW = PavanPanelSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0 };
+
+# The wing here and its lattice.
+var WING = PavanWingGeometry { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0 };
+var LATTICE = PavanBuf { 0, 0, 0, 0 };
+var LIFT = PavanVlmSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+# NACA d1 d2 d3 d4 with n points a side: its surfaces and its panels.
+fn section(d1, d2, d3, d4, n): i64 {
+    var p: PavanNacaProfile;
+    pavan_naca_from_digits(&p, d1, d2, d3, d4);
+    return pavan_naca_surface_coordinates(&p, n, &UPPER, &LOWER) | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+}
+
+# That section's flow at an angle in degrees: its lift coefficient, with the rest in FLOW.
+fn lift_at(degrees: f64): f64 {
+    if (pavan_panel_solve(&FLOW, &PANELS, rad(degrees), 0) != 0) { return NAN; }
+    return FLOW.cl;
+}
+
+# The greatest thickness of the surfaces and where it is.
+#must_use
+fn thickest(): (f64, f64) {
+    var most: f64 = 0.0;
+    var at: f64 = 0.0;
+    var i = 0;
+    while (i < UPPER.len) {
+        var u: *PavanPoint = pavan_point_at(&UPPER, i);
+        var l: *PavanPoint = pavan_point_at(&LOWER, i);
+        if (u.y - l.y > most) {
+            most = u.y - l.y;
+            at = u.x;
+        }
+        i = i + 1;
+    }
+    return (most, at);
+}
+
+# rust src/airfoil.rs
+fn test_sections() {
+    test_group("NACA sections");
+    var p: PavanNacaProfile;
+    pavan_naca_from_digits(&p, 2, 4, 1, 2);
+    same(p.max_camber, 0.02, "2412's camber");
+    same(p.camber_position, 0.4, "its place");
+    same(p.max_thickness, 0.12, "and thickness");
+    assert_eq(pavan_naca_is_symmetric(&p), 0, "it is cambered");
+    pavan_naca2412(&p);
+    same(p.max_camber + p.camber_position + p.max_thickness, 0.02 + 0.4 + 0.12, "2412 by name");
+    pavan_naca4415(&p);
+    same(p.max_camber, 0.04, "4415's camber");
+    same(p.camber_position, 0.4, "its place");
+    same(p.max_thickness, 0.15, "and thickness");
+    pavan_naca0012(&p);
+    assert_eq(pavan_naca_is_symmetric(&p), 1, "0012 is symmetric");
+    pavan_naca_from_digits(&p, 0, 0, 30, 0);
+    same(p.max_thickness, 3.0, "a digit past 9 is scaled");
+
+    test_group("a section's surfaces");
+    section(0, 0, 1, 2, 201);
+    var most, at = thickest();
+    near(most, 0.12003, 0.000005, "0012 is 12 % thick: 0.6 × 0.20005");
+    near(at, 0.3, 0.005, "at 30 % of the chord");
+    var i = 0;
+    var mirrored = 1;
+    while (i < UPPER.len) {
+        var u: *PavanPoint = pavan_point_at(&UPPER, i);
+        var l: *PavanPoint = pavan_point_at(&LOWER, i);
+        mirrored = mirrored & (u.y == -l.y) & (u.x == l.x);
+        i = i + 1;
+    }
+    assert_eq(mirrored, 1, "and its surfaces mirror each other to the bit");
+    section(0, 0, 1, 2, 51);
+    var u0: *PavanPoint = pavan_point_at(&UPPER, 0);
+    var u1: *PavanPoint = pavan_point_at(&UPPER, 1);
+    var u25: *PavanPoint = pavan_point_at(&UPPER, 25);
+    var u26: *PavanPoint = pavan_point_at(&UPPER, 26);
+    var u50: *PavanPoint = pavan_point_at(&UPPER, 50);
+    same(u0.x, 0.0, "from the leading edge");
+    same(u0.y, 0.0, "itself");
+    near(u25.x, 0.5, 0.0000000000000002, "by the middle");
+    same(u50.x, 1.0, "to the trailing edge");
+    near(u50.y, 0.00126, 0.0000000000000001, "which is open by 0.252 % of the chord");
+    assert(u1.x - u0.x < 0.1 * (u26.x - u25.x), "with points crowding at the edge");
+    section(2, 4, 1, 2, 50);
+    var above = 1;
+    i = 1;
+    while (i < 49) {
+        var u: *PavanPoint = pavan_point_at(&UPPER, i);
+        var l: *PavanPoint = pavan_point_at(&LOWER, i);
+        above = above & (u.y > l.y);
+        i = i + 1;
+    }
+    assert_eq(above, 1, "2412's upper surface is above its lower one");
+    section(4, 4, 1, 5, 100);
+    var more, there = thickest();
+    assert(more > 0.14 && there > 0.2, "4415 is thicker");
+    section(2, 10, 1, 2, 20);
+    var last: *PavanPoint = pavan_point_at(&UPPER, 19);
+    assert(_pavan_is_finite(last.x) && _pavan_is_finite(last.y), "camber at the trailing edge is finite");
+    section(2, 0, 1, 2, 10);
+    assert_eq(UPPER.len, 10, "and camber at the leading edge has its points");
+    section(0, 0, 1, 2, 2);
+    assert_eq(UPPER.len + LOWER.len, 4, "two points a side are the fewest that mean anything");
+    assert_eq(pavan_naca_surface_coordinates(&p, TOO_MANY, &UPPER, &LOWER), PAVAN_ERR_OUT_OF_MEMORY, "too many");
+    assert_eq(UPPER.len + LOWER.len, 0, "leave none");
+    assert_eq(pavan_naca_surface_coordinates(&p, 0, &UPPER, &LOWER), 0, "no points");
+    assert_eq(UPPER.len + LOWER.len, 0, "are none");
+    return 0;
+}
+
+# rust src/panel.rs: panels
+fn test_panels() {
+    test_group("panels");
+    section(0, 0, 1, 2, 50);
+    assert_eq(PANELS.len, 98, "49 a side");
+    var unit = 1;
+    var forward = 1;
+    var i = 0;
+    while (i < PANELS.len) {
+        var p: *PavanPanel = pavan_panel_at(&PANELS, i);
+        unit = unit & (f64_abs(p.normal.x * p.normal.x + p.normal.y * p.normal.y - 1.0) < 0.000000000000001)
+        & (f64_abs(p.tangent.x * p.tangent.x + p.tangent.y * p.tangent.y - 1.0) < 0.000000000000001);
+        forward = forward & (p.length > 0.0);
+        i = i + 1;
+    }
+    assert_eq(unit, 1, "with unit normals and tangents");
+    assert_eq(forward, 1, "and lengths");
+    var one: *PavanPanel = pavan_panel_at(&PANELS, 0);
+    assert(one.normal.y > 0.0, "the first, on the upper surface, faces up");
+    var none: PavanBuf;
+    pavan_buf_init(&none, 0);
+    assert_eq(pavan_panels_from_surface(&PANELS, &none, &none), 0, "no surface");
+    assert_eq(PANELS.len, 0, "has no panels");
+    var origin = PavanPoint { 0.0, 0.0 };
+    assert_eq(_pavan_buf_append(&none, &origin, 1, 16), 0, "a point");
+    pavan_panels_from_surface(&PANELS, &none, &none);
+    assert_eq(PANELS.len, 0, "has none either");
+    pavan_buf_drop(&none);
+    return 0;
+}
+
+# rust src/panel.rs: the flow. Theory gives a lift slope of 2π(1 + 0.77 t/c), 6.86 for NACA 0012, and NACA 2412 has
+# C_l 0.25 and C_m −0.05 at 0° (Abbott and von Doenhoff, Theory of Wing Sections, 1959, pages 456 to 463 and 478).
+fn test_section_flow() {
+    test_group("the flow past NACA 0012");
+    section(0, 0, 1, 2, 100);
+    near(lift_at(0.0), 0.0, 0.0000000000001, "no lift at 0°");
+    near(FLOW.cm, 0.0, 0.0000000000001, "nor moment");
+    var half = PANELS.len / 2;
+    var cp: *f64 = _pavan_buf_cells(_pavan_solution_cp(&FLOW));
+    assert_eq(FLOW.cp.len, PANELS.len, "a pressure for each panel");
+    var gap: f64 = 0.0;
+    var i = 0;
+    while (i < half) {
+        gap = _pavan_max(gap, f64_abs(cp[i] - cp[2 * half - 1 - i]));
+        i = i + 1;
+    }
+    near(gap, 0.0, 0.0000000000001, "the same above and below");
+    near(lift_at(5.0), 0.599, 0.005, "0.599 at 5°");
+    near(FLOW.cm, 0.0, 0.01, "about the quarter chord");
+    near(FLOW.cd, 0.0, 0.005, "with next to no drag");
+    near((lift_at(4.0) - lift_at(0.0)) / rad(4.0), 6.86, 0.05, "a lift slope of 2π(1 + 0.77 t/c)");
+    near(lift_at(3.0) / pavan_lift_coefficient_thin_airfoil(rad(3.0)), 1.093, 0.005, "9 % over a thin section's");
+    near(lift_at(-5.0), -lift_at(5.0), 0.0000000000001, "odd in the angle");
+    var rho: f64 = pavan_standard_density(0.0);
+    var f: PavanAeroForce;
+    lift_at(5.0);
+    pavan_compute_aero_force(&f, rho, 60.0, 16.2, FLOW.cl, FLOW.cd, FLOW.cm, 1.5);
+    near(f.lift, 21400.0, 200.0, "21.4 kN on 16.2 m² at 60 m/s");
+
+    test_group("the flow past NACA 2412");
+    section(2, 4, 1, 2, 100);
+    near(lift_at(0.0), 0.255, 0.005, "lift at 0°");
+    near(FLOW.cm, -0.055, 0.005, "and a nose-down moment");
+
+    test_group("more panels, less change");
+    section(0, 0, 1, 2, 30);
+    var few: f64 = lift_at(5.0);
+    section(0, 0, 1, 2, 60);
+    var some: f64 = lift_at(5.0);
+    section(0, 0, 1, 2, 120);
+    var many: f64 = lift_at(5.0);
+    assert(f64_abs(some - many) < f64_abs(few - some), "it converges");
+
+    test_group("many angles at once");
+    section(0, 0, 1, 2, 60);
+    var alphas: f64[16];
+    i = 0;
+    while (i < 16) {
+        alphas[i] = rad(f64_from(i - 5));
+        i = i + 1;
+    }
+    var all: PavanBuf;
+    pavan_buf_init(&all, 0);
+    assert_eq(pavan_panel_solve_multi(&all, &PANELS, &alphas, 16, 0), 0, "16 of them");
+    assert_eq(all.len, 16, "are 16 solutions");
+    var last: f64 = NEG_INFINITY;
+    i = 0;
+    while (i < all.len) {
+        var s: *PavanPanelSolution = pavan_panel_solution_at(&all, i);
+        same(s.cl, lift_at(f64_from(i - 5)), "each the one by itself");
+        same(s.cd, FLOW.cd, "in drag");
+        same(s.cm, FLOW.cm, "and moment");
+        assert(s.cl > last, "and the lift grows");
+        last = s.cl;
+        i = i + 1;
+    }
+    pavan_panel_solutions_drop(&all);
+    assert_eq(pavan_panel_solve_multi(&all, &PANELS, &alphas, 0, 0), 0, "no angles");
+    assert_eq(all.len, 0, "no solutions");
+    pavan_panel_solutions_drop(&all);
+    return 0;
+}
+
+# rust src/panel.rs: what it refuses
+fn test_refused_sections() {
+    test_group("sections that are refused");
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    section(0, 0, 1, 2, 50);
+    lift_at(5.0);
+    var kept: f64 = FLOW.cl;
+    pavan_panels_from_surface(&PANELS, &LOWER, &UPPER);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, &err), PAVAN_ERR_INVALID_GEOMETRY, "the surfaces swapped");
+    assert(err.msg.len > 0, "with a reason");
+    section(0, 0, 0, 0, 50);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, 0), PAVAN_ERR_INVALID_GEOMETRY, "no thickness");
+    section(0, 0, 1, 2, 50);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, NAN, 0), PAVAN_ERR_INVALID_ANGLE, "a NaN angle");
+    var angles: f64[2];
+    angles[0] = 0.0;
+    angles[1] = INFINITY;
+    var all: PavanBuf;
+    pavan_buf_init(&all, 0);
+    assert_eq(pavan_panel_solve_multi(&all, &PANELS, &angles, 2, 0), PAVAN_ERR_INVALID_ANGLE, "an endless one of two");
+    PANELS.len = 3;
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "three panels");
+    PANELS.len = 0;
+    assert_eq(pavan_panel_solve_multi(&all, &PANELS, &angles, 1, 0), PAVAN_ERR_INVALID_GEOMETRY, "none");
+    section(0, 0, 1, 2, 1026);
+    assert_eq(PANELS.len, PAVAN_MAX_PANELS + 2, "too many");
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, 0), PAVAN_ERR_INVALID_GEOMETRY, "are not begun on");
+    assert_eq(all.len, 0, "nothing was put out");
+    same(FLOW.cl, kept, "and the last solution stands");
+    pavan_error_drop(&err);
+    pavan_buf_drop(&all);
+    return 0;
+}
+
+# A rectangular wing of span 6 and chord 1 as its lattice.
+fn rectangle(n_span, n_chord): i64 {
+    pavan_wing_rectangular(&WING, 6.0, 1.0, n_span, n_chord);
+    return pavan_vlm_generate_panels(&LATTICE, &WING);
+}
+
+# The wing's flow at an angle in degrees: its lift coefficient, with the rest in LIFT.
+fn wing_at(degrees: f64): f64 {
+    if (pavan_vlm_solve(&LIFT, &LATTICE, &WING, rad(degrees), 1.0, 0) != 0) { return NAN; }
+    return LIFT.cl;
+}
+
+# rust src/vlm.rs: wings and lattices
+fn test_wings() {
+    test_group("wings");
+    pavan_wing_tapered(&WING, 10.0, 2.0, 1.0, 10, 2);
+    same(pavan_wing_reference_area(&WING), 15.0, "b (c_r + c_t)/2");
+    near(pavan_wing_aspect_ratio(&WING), 20.0 / 3.0, 0.000000000000001, "b²/S");
+    pavan_wing_rectangular(&WING, 0.0, 1.0, 5, 2);
+    same(pavan_wing_reference_area(&WING) + pavan_wing_aspect_ratio(&WING), 0.0, "no span, no area");
+    pavan_wing_rectangular(&WING, 6.0, 1.0, TOO_MANY, 2);
+    assert_eq(pavan_wing_total_panels(&WING), 0x7FFFFFFFFFFFFFFF, "too many panels to count");
+    assert_eq(pavan_vlm_generate_panels(&LATTICE, &WING), PAVAN_ERR_OUT_OF_MEMORY, "are not to be had");
+    assert_eq(LATTICE.len, 0, "and there are none");
+    rectangle(10, 4);
+    assert_eq(pavan_wing_total_panels(&WING), 80, "2 × 10 × 4");
+    assert_eq(LATTICE.len, 80, "are made");
+    same(pavan_wing_reference_area(&WING), 6.0, "a rectangle's area");
+    same(pavan_wing_aspect_ratio(&WING), 6.0, "and aspect ratio");
+    var good = 1;
+    var i = 0;
+    while (i < LATTICE.len) {
+        var p: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, i);
+        good = good & (p.area > 0.0) & (p.normal.x == 0.0) & (p.normal.y == 0.0) & (p.normal.z == 1.0)
+        & (f64_abs(p.control_point.y) < 3.0) & (p.control_point.x > 0.0) & (p.control_point.x < 1.0);
+        i = i + 1;
+    }
+    assert_eq(good, 1, "flat, facing up, with their control points on the wing");
+    return 0;
+}
+
+# A point.
+fn point(v: *PavanVec3, x: f64, y: f64, z: f64): i64 {
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return 0;
+}
+
+# rust src/vlm.rs: the law of Biot and Savart
+fn test_segments() {
+    test_group("a vortex segment");
+    var p: PavanVec3;
+    var a: PavanVec3;
+    var b: PavanVec3;
+    var v: PavanVec3;
+    point(&a, 0.0, 0.0, 0.0);
+    point(&b, 1.0, 0.0, 0.0);
+    point(&p, 0.5, 1.0, 0.0);
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    same(v.x, 0.0, "turns about itself");
+    same(v.y, 0.0, "only");
+    near(v.z, 0.07117625434171771, 0.00000000000000003, "at (1/4πh)(cos θ₁ + cos θ₂): 1/(4π) · 2 · 0.5/√1.25");
+    point(&p, 0.5, 0.0, 0.0);
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    same(f64_abs(v.x) + f64_abs(v.y) + f64_abs(v.z), 0.0, "nothing on it");
+    point(&p, 0.000000000000001, 0.0, 0.0);
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    same(f64_abs(v.x) + f64_abs(v.y) + f64_abs(v.z), 0.0, "at its end");
+    point(&p, 1.0, 1.0, 0.0);
+    pavan_biot_savart_segment(&v, &p, &a, &a);
+    same(f64_abs(v.x) + f64_abs(v.y) + f64_abs(v.z), 0.0, "or of no length");
+    test_group("a trailing leg");
+    point(&b, 10000000.0, 0.0, 0.0);
+    var x: f64 = -0.3;
+    while (x < 0.5) {
+        point(&p, x, 0.7, 0.2);
+        pavan_biot_savart_segment(&v, &p, &a, &b);
+        var g: f64 = _pavan_leg(&p, &a) / (4.0 * PI);
+        near(-0.2 * g, v.y, 0.0000000000001, "is a segment of 10,000 km");
+        near(0.7 * g, v.z, 0.0000000000001, "in both directions");
+        x = x + 0.6;
+    }
+    return 0;
+}
+
+# rust src/vlm.rs: the lift and drag of wings
+fn test_wing_flow() {
+    test_group("a rectangular wing of aspect ratio 6");
+    rectangle(10, 2);
+    near(wing_at(0.0), 0.0, 0.000000000000001, "no lift at 0°");
+    near(wing_at(5.0) / rad(5.0), 4.18, 0.02, "a lift slope of 4.18");
+    assert(LIFT.cdi > 0.0, "induced drag");
+    assert(LIFT.oswald_efficiency > 0.975 && LIFT.oswald_efficiency < 1.0, "an efficiency just under 1");
+    near(LIFT.cdi, LIFT.cl * LIFT.cl / (6.0 * PI * LIFT.oswald_efficiency), 0.0000000000000001, "C_L²/(πeA)");
+    assert_eq(LIFT.span_cl.len, 20, "a lift for each strip");
+    assert_eq(LIFT.circulation.len, 40, "and a circulation for each panel");
+    var five: f64 = LIFT.cl;
+    assert(wing_at(2.0) < five && wing_at(8.0) > five, "more lift with the angle");
+    var q: f64 = pavan_dynamic_pressure(pavan_standard_density(0.0), 60.0);
+    wing_at(5.0);
+    assert(pavan_lift(q, 6.0, LIFT.cl) > pavan_drag(q, 6.0, LIFT.cdi), "and more lift than drag");
+    rectangle(10, 1);
+    wing_at(5.0);
+    near(LIFT.cm / LIFT.cl, -0.25, 0.000000000000001, "one panel deep, it lifts at the quarter chord");
+
+    test_group("more strips, less change");
+    var last: f64 = 0.0;
+    var n = 5;
+    while (n <= 40) {
+        rectangle(n, 1);
+        var cl: f64 = wing_at(5.0);
+        assert(LIFT.oswald_efficiency < 1.0, "never better than elliptic");
+        if (n > 5) { near(cl / last, 1.0, 0.01, "within 1 %"); }
+        last = cl;
+        n = 2 * n;
+    }
+    pavan_wing_tapered(&WING, 8.0, 1.43, 0.57, 20, 1);
+    pavan_vlm_generate_panels(&LATTICE, &WING);
+    wing_at(4.0);
+    assert(LIFT.oswald_efficiency > 0.985 && LIFT.oswald_efficiency < 1.0, "a taper of 0.4 is nearly elliptic");
+    pavan_wing_tapered(&WING, 7.5, 1.43, 0.57, 20, 4);
+    pavan_vlm_generate_panels(&LATTICE, &WING);
+    var slope: f64 = pavan_finite_wing_lift_slope(2.0 * PI, pavan_wing_aspect_ratio(&WING));
+    var ratio: f64 = slope / (wing_at(2.0) / rad(2.0));
+    assert(ratio > 1.02 && ratio < 1.06, "Helmbold's slope is 2 to 6 % above the lattice's");
+    same(pavan_vlm_oswald_efficiency(0.5, 0.0, 6.0), 1.0, "1 without induced drag");
+    near(pavan_vlm_oswald_efficiency(0.5, 0.0133, 6.0), 0.99721, 0.000005, "C_L²/(πA C_Di)");
+
+    test_group("size and speed do not matter");
+    rectangle(10, 4);
+    var base: f64 = wing_at(5.0);
+    var drag: f64 = LIFT.cdi;
+    var scale: f64 = 0.001;
+    while (scale < 1000.0) {
+        pavan_wing_rectangular(&WING, 6.0 * scale, scale, 10, 4);
+        pavan_vlm_generate_panels(&LATTICE, &WING);
+        assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, rad(5.0), 30.0, 0), 0, "a scaled wing");
+        near(LIFT.cl, base, 0.00000000000001, "has the same lift");
+        near(LIFT.cdi, drag, 0.000000000000001, "and drag");
+        scale = scale * 100.0;
+    }
+
+    test_group("many angles at once");
+    rectangle(6, 2);
+    var alphas: f64[3];
+    alphas[0] = 0.0;
+    alphas[1] = rad(3.0);
+    alphas[2] = rad(5.0);
+    var all: PavanBuf;
+    pavan_buf_init(&all, 0);
+    assert_eq(pavan_vlm_solve_multi(&all, &LATTICE, &WING, &alphas, 3, 1.0, 0), 0, "three of them");
+    var i = 0;
+    while (i < all.len) {
+        var s: *PavanVlmSolution = pavan_vlm_solution_at(&all, i);
+        pavan_vlm_solve(&LIFT, &LATTICE, &WING, alphas[i], 1.0, 0);
+        same(s.cl, LIFT.cl, "each the one by itself");
+        same(s.cdi, LIFT.cdi, "in drag");
+        same(s.cm, LIFT.cm, "and moment");
+        i = i + 1;
+    }
+    pavan_vlm_solutions_drop(&all);
+    assert_eq(pavan_vlm_solve_multi(&all, &LATTICE, &WING, &alphas, 0, 1.0, 0), 0, "no angles");
+    assert_eq(all.len, 0, "no solutions");
+    pavan_vlm_solutions_drop(&all);
+    return 0;
+}
+
+# The wing of span 8 and chord 1 with this dihedral, in degrees, as its lattice.
+fn raised(degrees: f64): i64 {
+    pavan_wing_rectangular(&WING, 8.0, 1.0, 20, 1);
+    WING.dihedral_rad = rad(degrees);
+    return pavan_vlm_generate_panels(&LATTICE, &WING);
+}
+
+# The induced drag coefficient by Kutta and Joukowski's law on each bound vortex, from the velocity there. By Munk's
+# theorem it is the far wake's.
+#must_use
+fn near_drag(): f64 {
+    var gamma: *f64 = circulation(&LIFT);
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < LATTICE.len) {
+        var p: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, i);
+        var probe: PavanVlmPanel;                                  # where, and which part of the velocity
+        probe.control_point.x = 0.5 * (p.bound_left.x + p.bound_right.x);
+        probe.control_point.y = 0.5 * (p.bound_left.y + p.bound_right.y);
+        probe.control_point.z = 0.5 * (p.bound_left.z + p.bound_right.z);
+        probe.normal.x = 0.0;
+        probe.normal.y = p.bound_right.z - p.bound_left.z;
+        probe.normal.z = p.bound_left.y - p.bound_right.y;
+        var j = 0;
+        while (j < LATTICE.len) {
+            sum = sum + gamma[i] * gamma[j] * _pavan_horseshoe(&probe, pavan_vlm_panel_at(&LATTICE, j));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 2.0 * sum / pavan_wing_reference_area(&WING);
+}
+
+# A solution's circulations.
+#must_use
+fn circulation(s: *PavanVlmSolution): *f64 {
+    return s.circulation.ptr;
+}
+
+# rust src/vlm.rs: dihedral
+fn test_dihedral() {
+    test_group("dihedral");
+    var d: f64 = 0.0;
+    while (d <= 45.0) {
+        raised(d);
+        wing_at(5.0);
+        near(LIFT.cdi / near_drag(), 1.0, 0.000000000001, "the far wake's drag is the bound vortices'");
+        d = d + 15.0;
+    }
+    raised(30.0);
+    wing_at(5.0);
+    near(LIFT.cl, 0.367039, 0.0000005, "30° of it: C_L");
+    near(LIFT.cdi, 0.0052406, 0.00000005, "C_Di");
+    near(LIFT.oswald_efficiency, 1.0228, 0.00005, "and an efficiency over 1, the wing not being flat");
+    var i = 0;
+    var angle = 1;
+    while (i < LATTICE.len) {
+        var p: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, i);
+        var rise: f64 = f64_abs((p.bound_right.z - p.bound_left.z) / (p.bound_right.y - p.bound_left.y));
+        angle = angle & (f64_abs(rise - 0.5773502691896257) < 0.00000000000002);
+        i = i + 1;
+    }
+    assert_eq(angle, 1, "and 30° it is");
+    raised(5.0);
+    var five: f64 = wing_at(5.0);
+    raised(0.0);
+    near(five / wing_at(5.0), 1.0, 0.005, "5° of it change little");
+    return 0;
+}
+
+# rust src/vlm.rs: what it refuses
+fn test_refused_wings() {
+    test_group("wings that are refused");
+    rectangle(10, 2);
+    var kept: f64 = wing_at(5.0);
+    var other: PavanWingGeometry;
+    pavan_wing_rectangular(&other, 6.0, 1.0, 5, 2);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &other, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "another's panels");
+    pavan_wing_rectangular(&other, 0.0, 1.0, 10, 2);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &other, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "no span");
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, NAN, 1.0, 0), PAVAN_ERR_INVALID_ANGLE, "a NaN angle");
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, NAN, 0), PAVAN_ERR_INVALID_VELOCITY, "or speed");
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.0, 0.0, 0), PAVAN_ERR_INVALID_VELOCITY, "no speed");
+    var none: PavanBuf;
+    pavan_buf_init(&none, 0);
+    pavan_wing_rectangular(&other, 6.0, 1.0, 1, 1);
+    assert_eq(pavan_vlm_solve(&LIFT, &none, &other, 0.0, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "no panels");
+    rectangle(33, 64);
+    assert_eq(LATTICE.len, 4224, "too many");
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "are not begun on");
+    pavan_wing_rectangular(&WING, 8.0, 1.0, 4, 1);
+    WING.sweep_le_rad = 0.5 * PI;
+    pavan_vlm_generate_panels(&LATTICE, &WING);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "a sweep of 90°");
+    WING.sweep_le_rad = 0.0;
+    WING.dihedral_rad = -0.5 * PI;
+    pavan_vlm_generate_panels(&LATTICE, &WING);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "or dihedral");
+    WING.dihedral_rad = 2.0;
+    pavan_vlm_generate_panels(&LATTICE, &WING);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "or past it");
+    same(LIFT.cl, kept, "and the last solution stands");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_sections();
+    test_panels();
+    test_section_flow();
+    test_refused_sections();
+    test_wings();
+    test_segments();
+    test_wing_flow();
+    test_dihedral();
+    test_refused_wings();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

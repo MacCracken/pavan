@@ -1,0 +1,543 @@
+# soorat.cyr — what the renderer soorat draws (integration/soorat.rs): panel meshes with their pressures, sections, flow
+# fields, boundary layers and vortex filaments.
+#
+# Each type has an init to call on a new record and a drop that frees its lists; a function that fills one frees what it
+# held, and leaves it as it was when memory runs out. Points are PavanPoints and lists of numbers are f64s.
+
+# A section's panels and the pressure coefficient on each: the polygon's points, one more than the panels; the lift and
+# drag coefficients; and the least pressure coefficient (the strongest suction) and the greatest, both 0 without any.
+struct PavanPanelMesh { points: PavanBuf; cp: PavanBuf; cl: f64; cd: f64; cp_min: f64; cp_max: f64; }
+
+# A section's upper and lower surfaces and its camber line, from the leading edge to the trailing edge; its NACA name,
+# such as 2412, as text; and its chord, 1.
+struct PavanAirfoilProfile {
+    upper: PavanBuf;
+    lower: PavanBuf;
+    camber: PavanBuf;
+    designation: PavanBuf;
+    chord: f64;
+}
+
+# A flow on a grid of nx by ny points, row after row: the velocities (m/s, PavanPoints), a scalar at each point and its
+# name, the first point's place (m), the spacing (m), and the greatest speed.
+struct PavanFlowField2D {
+    velocities: PavanBuf;
+    scalar: PavanBuf;
+    scalar_name: PavanBuf;
+    nx;
+    ny;
+    origin: PavanPoint;
+    spacing: f64;
+    max_speed: f64;
+}
+
+# A boundary layer along a surface, station by station: the place (m), the thickness (m), 1 where it is laminar and 0
+# where it is turbulent (i64s), and the skin friction coefficient.
+struct PavanBoundaryLayerProfile { x_stations: PavanBuf; thickness: PavanBuf; is_laminar: PavanBuf; cf: PavanBuf; }
+
+# A straight piece of a vortex: its ends (m) and its circulation (m²/s).
+struct PavanVortexFilament { start: PavanVec3; end: PavanVec3; gamma: f64; }
+
+# Vortex filaments: PavanVortexFilaments.
+struct PavanVortexSet { filaments: PavanBuf; }
+
+# ── lists ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes the `n` buffers that lie one after another from `lists` on empty.
+fn _pavan_lists_init(lists, n): i64 {
+    var i = 0;
+    while (i < n) {
+        pavan_buf_init(lists + sizeof(PavanBuf) * i, 0);
+        i = i + 1;
+    }
+    return PAVAN_ERR_NONE;
+}
+
+# Frees what they hold.
+fn _pavan_lists_drop(lists, n): i64 {
+    var i = 0;
+    while (i < n) {
+        pavan_buf_drop(lists + sizeof(PavanBuf) * i);
+        i = i + 1;
+    }
+    return PAVAN_ERR_NONE;
+}
+
+# Moves the record `made` of `size` bytes, whose first n fields are buffers, to `out` when `e` is PAVAN_ERR_NONE, and
+# frees what `out` held; or else frees `made`. Returns e.
+fn _pavan_lists_move(out, made, n, size, e): i64 {
+    if (e != PAVAN_ERR_NONE) {
+        _pavan_lists_drop(made, n);
+        return e;
+    }
+    _pavan_lists_drop(out, n);
+    memcpy(out, made, size);
+    return PAVAN_ERR_NONE;
+}
+
+# ── panel meshes ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `m` a mesh with nothing in it.
+fn pavan_panel_mesh_init(m: *PavanPanelMesh): i64 {
+    m.cl = 0.0;
+    m.cd = 0.0;
+    m.cp_min = 0.0;
+    m.cp_max = 0.0;
+    return _pavan_lists_init(m, 2);
+}
+
+# Frees what `m` holds.
+fn pavan_panel_mesh_drop(m: *PavanPanelMesh): i64 {
+    return _pavan_lists_drop(m, 2);
+}
+
+# Puts at `out` the mesh of a section's panels and their solution.
+fn pavan_panel_mesh_from_solution(out: *PavanPanelMesh, panels: *PavanBuf, solution: *PavanPanelSolution): i64 {
+    var made: PavanPanelMesh;
+    pavan_panel_mesh_init(&made);
+    var points = &made;
+    var e = _pavan_buf_reserve(points, panels.len + 1, 16);
+    var i = 0;
+    while (i < panels.len && e == PAVAN_ERR_NONE) {
+        var p = pavan_panel_at(panels, i);
+        e = _pavan_buf_append(points, p + offsetof(PavanPanel, start), 1, 16);
+        if (i == panels.len - 1) { e = e | _pavan_buf_append(points, p + offsetof(PavanPanel, end), 1, 16); }
+        i = i + 1;
+    }
+    var cp: *PavanBuf = _pavan_solution_cp(solution);
+    var cells: *f64 = _pavan_buf_cells(cp);
+    e = e | _pavan_buf_append(points + offsetof(PavanPanelMesh, cp), cells, cp.len, 8);
+    made.cl = solution.cl;
+    made.cd = solution.cd;
+    i = 0;
+    while (i < cp.len) {
+        if (i == 0 || cells[i] < made.cp_min) { made.cp_min = cells[i]; }
+        if (i == 0 || cells[i] > made.cp_max) { made.cp_max = cells[i]; }
+        i = i + 1;
+    }
+    return _pavan_lists_move(out, &made, 2, sizeof(PavanPanelMesh), e);
+}
+
+# The pressure coefficients of a solution.
+#must_use
+fn _pavan_solution_cp(s: *PavanPanelSolution): *PavanBuf {
+    var p = s;
+    return p + offsetof(PavanPanelSolution, cp);
+}
+
+# ── sections ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `a` a section with nothing in it.
+fn pavan_airfoil_profile_init(a: *PavanAirfoilProfile): i64 {
+    a.chord = 0.0;
+    return _pavan_lists_init(a, 4);
+}
+
+# Frees what `a` holds.
+fn pavan_airfoil_profile_drop(a: *PavanAirfoilProfile): i64 {
+    return _pavan_lists_drop(a, 4);
+}
+
+# Appends the NACA name of a section: its three numbers' digits, each rounded to the nearest and the thickness to two.
+#must_use
+fn _pavan_naca_name(p: *PavanNacaProfile, out: *PavanBuf): i64 {
+    var thick = _pavan_digits(p.max_thickness * 100.0);
+    var e = _pavan_buf_int(out, _pavan_digits(p.max_camber * 100.0))
+    | _pavan_buf_int(out, _pavan_digits(p.camber_position * 10.0));
+    if (thick < 10) { e = e | _pavan_buf_cstr(out, "0"); }
+    return e | _pavan_buf_int(out, thick);
+}
+
+# x to the nearest whole number, held to those of Rust's u32: 0 for a NaN.
+#must_use
+fn _pavan_digits(x: f64): i64 {
+    if (!(x > 0.0)) { return 0; }
+    if (x >= 4294967295.0) { return 4294967295; }
+    return f64_to(f64_round_ties_away(x));
+}
+
+# Puts at `out` a NACA section with `num_points` points on each line. The camber line is halfway between the surfaces.
+fn pavan_airfoil_profile_from_naca(out: *PavanAirfoilProfile, profile: *PavanNacaProfile, num_points): i64 {
+    var made: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&made);
+    made.chord = 1.0;
+    var upper = &made;
+    var lower = upper + offsetof(PavanAirfoilProfile, lower);
+    var camber = upper + offsetof(PavanAirfoilProfile, camber);
+    var e = pavan_naca_surface_coordinates(profile, num_points, upper, lower);
+    if (e == PAVAN_ERR_NONE) { e = _pavan_buf_reserve(camber, made.upper.len, 16); }
+    var i = 0;
+    while (e == PAVAN_ERR_NONE && i < made.upper.len) {
+        var u: *PavanPoint = pavan_point_at(upper, i);
+        var l: *PavanPoint = pavan_point_at(lower, i);
+        var middle: PavanPoint;
+        middle.x = 0.5 * (u.x + l.x);
+        middle.y = 0.5 * (u.y + l.y);
+        e = _pavan_buf_append(camber, &middle, 1, 16);
+        i = i + 1;
+    }
+    e = e | _pavan_naca_name(profile, upper + offsetof(PavanAirfoilProfile, designation));
+    return _pavan_lists_move(out, &made, 4, sizeof(PavanAirfoilProfile), e);
+}
+
+# ── flow fields ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `f` a field with nothing in it.
+fn pavan_flow_field_init(f: *PavanFlowField2D): i64 {
+    f.nx = 0;
+    f.ny = 0;
+    f.origin.x = 0.0;
+    f.origin.y = 0.0;
+    f.spacing = 0.0;
+    f.max_speed = 0.0;
+    return _pavan_lists_init(f, 3);
+}
+
+# Frees what `f` holds.
+fn pavan_flow_field_drop(f: *PavanFlowField2D): i64 {
+    return _pavan_lists_drop(f, 3);
+}
+
+# Puts at `out` a uniform stream (u, v) (m/s) on nx by ny points, its first at (x, y) (m), with the speed as the scalar.
+# A grid that memory has no room for gives an empty field, of 0 by 0 points, and PAVAN_ERR_OUT_OF_MEMORY.
+fn pavan_flow_field_uniform(out: *PavanFlowField2D, nx, ny, x: f64, y: f64, spacing: f64, u: f64, v: f64): i64 {
+    var made: PavanFlowField2D;
+    pavan_flow_field_init(&made);
+    var velocities = &made;
+    var scalar = velocities + offsetof(PavanFlowField2D, scalar);
+    var speed: f64 = _pavan_hypot(u, v);
+    made.origin.x = x;
+    made.origin.y = y;
+    made.spacing = spacing;
+    made.max_speed = speed;
+    var e = _pavan_buf_cstr(velocities + offsetof(PavanFlowField2D, scalar_name), "speed");
+    var count = 0;
+    var short = e;
+    if (nx > 0 && ny > 0) {
+        if (nx > _PAVAN_BUF_MAX / ny) {
+            short = PAVAN_ERR_OUT_OF_MEMORY;
+        } else {
+            count = nx * ny;
+            short = short | _pavan_buf_reserve(velocities, count, 16) | _pavan_buf_reserve(scalar, count, 8);
+        }
+    }
+    if (short == PAVAN_ERR_NONE) {
+        var pairs: *f64 = _pavan_buf_cells(velocities);
+        var speeds: *f64 = _pavan_buf_cells(scalar);
+        var i = 0;
+        while (i < count) {
+            pairs[2 * i] = u;
+            pairs[2 * i + 1] = v;
+            speeds[i] = speed;
+            i = i + 1;
+        }
+        made.velocities.len = count;
+        made.scalar.len = count;
+        made.nx = _pavan_count(nx);
+        made.ny = _pavan_count(ny);
+    } else {
+        #ifdef PAVAN_LOGGING
+        _pavan_warn("flow field {i} × {i} is too large; returning an empty field", nx, ny);
+        #endif
+    }
+    _pavan_lists_move(out, &made, 3, sizeof(PavanFlowField2D), e);
+    return short;
+}
+
+# n, or 0 for a negative one.
+#must_use
+#pure
+fn _pavan_count(n): i64 {
+    if (n < 0) { return 0; }
+    return n;
+}
+
+# ── boundary layers ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `b` a boundary layer with nothing in it.
+fn pavan_boundary_layer_init(b: *PavanBoundaryLayerProfile): i64 {
+    return _pavan_lists_init(b, 4);
+}
+
+# Frees what `b` holds.
+fn pavan_boundary_layer_drop(b: *PavanBoundaryLayerProfile): i64 {
+    return _pavan_lists_drop(b, 4);
+}
+
+# Puts at `out` the boundary layer of a flat plate of a length (m) and a Reynolds number, at the middles of
+# `num_stations` equal parts of it, at least 2. A station past PAVAN_TRANSITION_REYNOLDS is turbulent, as if the layer
+# had been so from the leading edge.
+fn pavan_boundary_layer_flat_plate(out: *PavanBoundaryLayerProfile, chord: f64, re_chord: f64, num_stations): i64 {
+    var made: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&made);
+    var lists = &made;
+    var n = num_stations;
+    if (n < 2) { n = 2; }
+    var e = PAVAN_ERR_NONE;
+    var k = 0;
+    while (k < 4) {
+        e = e | _pavan_buf_reserve(lists + sizeof(PavanBuf) * k, n, 8);
+        k = k + 1;
+    }
+    var i = 0;
+    while (i < n && e == PAVAN_ERR_NONE) {
+        var share: f64 = f64_from(2 * i + 1) / f64_from(2 * n);
+        var x: f64 = share * chord;
+        var re: f64 = re_chord * share;
+        var laminar = 1;
+        var thickness: f64 = pavan_blasius_thickness(x, re);
+        var cf: f64 = pavan_skin_friction_laminar(re);
+        if (pavan_is_turbulent(re)) {
+            laminar = 0;
+            thickness = pavan_turbulent_thickness(x, re);
+            cf = pavan_skin_friction_turbulent(re);
+        }
+        e = _pavan_buf_f64(lists, x) | _pavan_buf_f64(lists + sizeof(PavanBuf), thickness)
+        | _pavan_buf_append(lists + 2 * sizeof(PavanBuf), &laminar, 1, 8)
+        | _pavan_buf_f64(lists + 3 * sizeof(PavanBuf), cf);
+        i = i + 1;
+    }
+    return _pavan_lists_move(out, &made, 4, sizeof(PavanBoundaryLayerProfile), e);
+}
+
+# ── vortices ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `v` a set with nothing in it.
+fn pavan_vortex_set_init(v: *PavanVortexSet): i64 {
+    return _pavan_lists_init(v, 1);
+}
+
+# Frees what `v` holds.
+fn pavan_vortex_set_drop(v: *PavanVortexSet): i64 {
+    return _pavan_lists_drop(v, 1);
+}
+
+# Adds a copy of a filament to a set.
+fn pavan_vortex_set_add(v: *PavanVortexSet, f: *PavanVortexFilament): i64 {
+    return _pavan_buf_append(_pavan_field(v, 0), f, 1, sizeof(PavanVortexFilament));
+}
+
+# Filament i of a set.
+#must_use
+fn pavan_vortex_filament_at(v: *PavanVortexSet, i): *PavanVortexFilament {
+    var p = v.filaments.ptr;
+    return p + sizeof(PavanVortexFilament) * i;
+}
+
+# ── JSON, as serde_json writes 1.1.1's types ────────────────────────────────────────────────────────────────────────
+
+# Returns e, with `out` cut back to `before` bytes when it is an error.
+fn _pavan_json_done(out: *PavanBuf, before, e): i64 {
+    if (e != PAVAN_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Appends a mesh's JSON.
+fn pavan_panel_mesh_to_json(m: *PavanPanelMesh, out: *PavanBuf): i64 {
+    var before = out.len;
+    var lists = m;
+    var e = _pavan_buf_cstr(out, "{\"points\":") | _pavan_json_put_rows(out, lists, 2)
+    | _pavan_buf_cstr(out, ",\"cp\":") | _pavan_json_put_rows(out, lists + offsetof(PavanPanelMesh, cp), 1)
+    | _pavan_buf_cstr(out, ",\"cl\":") | _pavan_json_put_f64(out, m.cl)
+    | _pavan_buf_cstr(out, ",\"cd\":") | _pavan_json_put_f64(out, m.cd)
+    | _pavan_buf_cstr(out, ",\"cp_min\":") | _pavan_json_put_f64(out, m.cp_min)
+    | _pavan_buf_cstr(out, ",\"cp_max\":") | _pavan_json_put_f64(out, m.cp_max) | _pavan_buf_cstr(out, "}");
+    return _pavan_json_done(out, before, e);
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_panel_mesh_from_json(mesh: *PavanPanelMesh, p, n, err: *PavanError): i64 {
+    var read: PavanPanelMesh;
+    pavan_panel_mesh_init(&read);
+    var r: PavanJson;
+    var v = _pavan_json_struct(&r, _pavan_json_open(&r, p, n, err), 6);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 0, "points"), &read + offsetof(PavanPanelMesh, points), 2);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 1, "cp"), &read + offsetof(PavanPanelMesh, cp), 1);
+    read.cl = _pavan_json_f64(&r, _pavan_json_field(&r, v, 2, "cl"));
+    read.cd = _pavan_json_f64(&r, _pavan_json_field(&r, v, 3, "cd"));
+    read.cp_min = _pavan_json_f64(&r, _pavan_json_field(&r, v, 4, "cp_min"));
+    read.cp_max = _pavan_json_f64(&r, _pavan_json_field(&r, v, 5, "cp_max"));
+    return _pavan_lists_move(mesh, &read, 2, sizeof(PavanPanelMesh), _pavan_json_close(&r));
+}
+
+# Appends a section's JSON.
+fn pavan_airfoil_profile_to_json(a: *PavanAirfoilProfile, out: *PavanBuf): i64 {
+    var before = out.len;
+    var lists = a;
+    var e = _pavan_buf_cstr(out, "{\"upper\":") | _pavan_json_put_rows(out, lists, 2)
+    | _pavan_buf_cstr(out, ",\"lower\":") | _pavan_json_put_rows(out, lists + offsetof(PavanAirfoilProfile, lower), 2)
+    | _pavan_buf_cstr(out, ",\"camber\":")
+    | _pavan_json_put_rows(out, lists + offsetof(PavanAirfoilProfile, camber), 2)
+    | _pavan_buf_cstr(out, ",\"designation\":")
+    | _pavan_json_put_text(out, lists + offsetof(PavanAirfoilProfile, designation))
+    | _pavan_buf_cstr(out, ",\"chord\":") | _pavan_json_put_f64(out, a.chord) | _pavan_buf_cstr(out, "}");
+    return _pavan_json_done(out, before, e);
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_airfoil_profile_from_json(section: *PavanAirfoilProfile, p, n, err: *PavanError): i64 {
+    var read: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&read);
+    var r: PavanJson;
+    var v = _pavan_json_struct(&r, _pavan_json_open(&r, p, n, err), 5);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 0, "upper"), &read + offsetof(PavanAirfoilProfile, upper), 2);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 1, "lower"), &read + offsetof(PavanAirfoilProfile, lower), 2);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 2, "camber"), &read + offsetof(PavanAirfoilProfile, camber), 2);
+    var name = &read + offsetof(PavanAirfoilProfile, designation);
+    _pavan_json_text(&r, _pavan_json_field(&r, v, 3, "designation"), name);
+    read.chord = _pavan_json_f64(&r, _pavan_json_field(&r, v, 4, "chord"));
+    return _pavan_lists_move(section, &read, 4, sizeof(PavanAirfoilProfile), _pavan_json_close(&r));
+}
+
+# Appends a flow field's JSON.
+fn pavan_flow_field_to_json(f: *PavanFlowField2D, out: *PavanBuf): i64 {
+    var before = out.len;
+    var lists = f;
+    var e = _pavan_buf_cstr(out, "{\"velocities\":") | _pavan_json_put_rows(out, lists, 2)
+    | _pavan_buf_cstr(out, ",\"scalar\":") | _pavan_json_put_rows(out, lists + offsetof(PavanFlowField2D, scalar), 1)
+    | _pavan_buf_cstr(out, ",\"dimensions\":[") | _pavan_buf_int(out, f.nx) | _pavan_buf_cstr(out, ",")
+    | _pavan_buf_int(out, f.ny) | _pavan_buf_cstr(out, "],\"origin\":")
+    | _pavan_json_put_f64s(out, lists + offsetof(PavanFlowField2D, origin), 2)
+    | _pavan_buf_cstr(out, ",\"spacing\":") | _pavan_json_put_f64(out, f.spacing)
+    | _pavan_buf_cstr(out, ",\"scalar_name\":")
+    | _pavan_json_put_text(out, lists + offsetof(PavanFlowField2D, scalar_name))
+    | _pavan_buf_cstr(out, ",\"max_speed\":") | _pavan_json_put_f64(out, f.max_speed) | _pavan_buf_cstr(out, "}");
+    return _pavan_json_done(out, before, e);
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_flow_field_from_json(field: *PavanFlowField2D, p, n, err: *PavanError): i64 {
+    var read: PavanFlowField2D;
+    pavan_flow_field_init(&read);
+    var r: PavanJson;
+    var v = _pavan_json_struct(&r, _pavan_json_open(&r, p, n, err), 7);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 0, "velocities"), &read + offsetof(PavanFlowField2D, velocities), 2);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 1, "scalar"), &read + offsetof(PavanFlowField2D, scalar), 1);
+    var grid = _pavan_json_field(&r, v, 2, "dimensions");
+    if (r.code == PAVAN_ERR_NONE && !(bayan_json_v_is_arr(grid) && bayan_json_v_arr_len(grid) == 2)) {
+        _pavan_json_not(&r, grid, "expected an array of another length");
+    }
+    if (r.code == PAVAN_ERR_NONE) {
+        read.nx = _pavan_json_usize(&r, bayan_json_v_arr_get(grid, 0));
+        read.ny = _pavan_json_usize(&r, bayan_json_v_arr_get(grid, 1));
+    }
+    _pavan_json_f64s(&r, _pavan_json_field(&r, v, 3, "origin"), &read + offsetof(PavanFlowField2D, origin), 2);
+    read.spacing = _pavan_json_f64(&r, _pavan_json_field(&r, v, 4, "spacing"));
+    var name = &read + offsetof(PavanFlowField2D, scalar_name);
+    _pavan_json_text(&r, _pavan_json_field(&r, v, 5, "scalar_name"), name);
+    read.max_speed = _pavan_json_f64(&r, _pavan_json_field(&r, v, 6, "max_speed"));
+    return _pavan_lists_move(field, &read, 3, sizeof(PavanFlowField2D), _pavan_json_close(&r));
+}
+
+# Appends a boundary layer's JSON.
+fn pavan_boundary_layer_to_json(b: *PavanBoundaryLayerProfile, out: *PavanBuf): i64 {
+    var before = out.len;
+    var lists = b;
+    var e = _pavan_buf_cstr(out, "{\"x_stations\":") | _pavan_json_put_rows(out, lists, 1)
+    | _pavan_buf_cstr(out, ",\"thickness\":")
+    | _pavan_json_put_rows(out, lists + offsetof(PavanBoundaryLayerProfile, thickness), 1)
+    | _pavan_buf_cstr(out, ",\"is_laminar\":[");
+    var i = 0;
+    while (i < b.is_laminar.len) {
+        if (i > 0) { e = e | _pavan_buf_cstr(out, ","); }
+        if (load64(b.is_laminar.ptr + 8 * i) != 0) {
+            e = e | _pavan_buf_cstr(out, "true");
+        } else {
+            e = e | _pavan_buf_cstr(out, "false");
+        }
+        i = i + 1;
+    }
+    e = e | _pavan_buf_cstr(out, "],\"cf\":")
+    | _pavan_json_put_rows(out, lists + offsetof(PavanBoundaryLayerProfile, cf), 1) | _pavan_buf_cstr(out, "}");
+    return _pavan_json_done(out, before, e);
+}
+
+# Fills the empty buffer `out` with the i64s 0 and 1 of the node `v`, an array of booleans.
+fn _pavan_json_bools(r: *PavanJson, v, out: *PavanBuf): i64 {
+    var n = _pavan_json_count(r, v);
+    if (_pavan_buf_reserve(out, n, 8) != PAVAN_ERR_NONE) { return _pavan_json_no_memory(r); }
+    while (out.len < n) {
+        var at = bayan_json_v_arr_get(v, out.len);
+        if (!bayan_json_v_is_bool(at)) { return _pavan_json_not(r, at, "expected true or false"); }
+        store64(out.ptr + 8 * out.len, bayan_json_v_bool(at) != 0);
+        out.len = out.len + 1;
+    }
+    return n;
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_boundary_layer_from_json(layer: *PavanBoundaryLayerProfile, p, n, err: *PavanError): i64 {
+    var read: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&read);
+    var r: PavanJson;
+    var v = _pavan_json_struct(&r, _pavan_json_open(&r, p, n, err), 4);
+    var lists = &read;
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 0, "x_stations"), lists, 1);
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 1, "thickness"), lists + sizeof(PavanBuf), 1);
+    _pavan_json_bools(&r, _pavan_json_field(&r, v, 2, "is_laminar"), lists + 2 * sizeof(PavanBuf));
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 3, "cf"), lists + 3 * sizeof(PavanBuf), 1);
+    return _pavan_lists_move(layer, &read, 4, sizeof(PavanBoundaryLayerProfile), _pavan_json_close(&r));
+}
+
+# Appends a filament's JSON.
+fn pavan_vortex_filament_to_json(f: *PavanVortexFilament, out: *PavanBuf): i64 {
+    var before = out.len;
+    var ends = f;
+    var e = _pavan_buf_cstr(out, "{\"start\":") | _pavan_json_put_f64s(out, ends, 3)
+    | _pavan_buf_cstr(out, ",\"end\":")
+    | _pavan_json_put_f64s(out, ends + offsetof(PavanVortexFilament, end), 3)
+    | _pavan_buf_cstr(out, ",\"gamma\":") | _pavan_json_put_f64(out, f.gamma) | _pavan_buf_cstr(out, "}");
+    return _pavan_json_done(out, before, e);
+}
+
+# Reads the node `v`, a filament, into `f`.
+fn _pavan_json_filament(r: *PavanJson, v, f: *PavanVortexFilament): i64 {
+    var ends = f;
+    var s = _pavan_json_struct(r, v, 3);
+    _pavan_json_f64s(r, _pavan_json_field(r, s, 0, "start"), ends, 3);
+    _pavan_json_f64s(r, _pavan_json_field(r, s, 1, "end"), ends + offsetof(PavanVortexFilament, end), 3);
+    f.gamma = _pavan_json_f64(r, _pavan_json_field(r, s, 2, "gamma"));
+    return r.code;
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_vortex_filament_from_json(filament: *PavanVortexFilament, p, n, err: *PavanError): i64 {
+    var read: PavanVortexFilament;
+    var r: PavanJson;
+    _pavan_json_filament(&r, _pavan_json_open(&r, p, n, err), &read);
+    var e = _pavan_json_close(&r);
+    if (e == PAVAN_ERR_NONE) { memcpy(filament, &read, sizeof(PavanVortexFilament)); }
+    return e;
+}
+
+# Appends a set's JSON.
+fn pavan_vortex_set_to_json(v: *PavanVortexSet, out: *PavanBuf): i64 {
+    var before = out.len;
+    var e = _pavan_buf_cstr(out, "{\"filaments\":[");
+    var i = 0;
+    while (i < v.filaments.len) {
+        if (i > 0) { e = e | _pavan_buf_cstr(out, ","); }
+        e = e | pavan_vortex_filament_to_json(pavan_vortex_filament_at(v, i), out);
+        i = i + 1;
+    }
+    return _pavan_json_done(out, before, e | _pavan_buf_cstr(out, "]}"));
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_vortex_set_from_json(set: *PavanVortexSet, p, n, err: *PavanError): i64 {
+    var read: PavanVortexSet;
+    pavan_vortex_set_init(&read);
+    var r: PavanJson;
+    var v = _pavan_json_struct(&r, _pavan_json_open(&r, p, n, err), 1);
+    var list = _pavan_json_field(&r, v, 0, "filaments");
+    var count = _pavan_json_count(&r, list);
+    var short = _pavan_buf_reserve(_pavan_field(&read, 0), count, sizeof(PavanVortexFilament));
+    if (short != PAVAN_ERR_NONE) { _pavan_json_no_memory(&r); }
+    var i = 0;
+    while (i < count && r.code == PAVAN_ERR_NONE) {
+        _pavan_json_filament(&r, bayan_json_v_arr_get(list, i), pavan_vortex_filament_at(&read, i));
+        i = i + 1;
+    }
+    read.filaments.len = i;
+    return _pavan_lists_move(set, &read, 1, sizeof(PavanVortexSet), _pavan_json_close(&r));
+}

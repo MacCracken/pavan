@@ -1,0 +1,420 @@
+# panel.cyr — the Hess–Smith panel method: potential flow around a section (panel.rs).
+#
+# The surface is a polygon. Each side, a panel, carries a source strength of its own, and all of them one vortex
+# strength γ. No flow crosses the middle of a panel, and the Kutta condition asks the two panels at the trailing edge
+# for the same tangential speed. The stream's speed is 1 and the chord runs from x = 0 to x = 1: scale other chords to
+# that first. The coefficients are per unit of chord, and C_m is about x = 0.25.
+
+# The fewest panels that make a body.
+const _PAVAN_MIN_PANELS = 4;
+
+# The most panels pavan_panel_solve takes: three n × n matrices, 100 MB then. A few hundred have C_l to 0.1 %.
+const PAVAN_MAX_PANELS = 2048;
+
+# A panel: its ends, its middle (the control point), its outward normal, its tangent from start to end, and its length.
+struct PavanPanel {
+    start: PavanPoint;
+    end: PavanPoint;
+    center: PavanPoint;
+    normal: PavanPoint;
+    tangent: PavanPoint;
+    length: f64;
+}
+
+# What a solve gives: the lift, pressure drag and quarter-chord moment coefficients, nose up positive; the vortex
+# strength γ per unit length, anticlockwise positive (C_l is −2γ times the perimeter); and `cp`, the pressure
+# coefficient at each panel's middle, f64s. pavan_panel_solution_init first, and pavan_panel_solution_drop at the end.
+struct PavanPanelSolution { cl: f64; cd: f64; cm: f64; gamma: f64; cp: PavanBuf; }
+
+# Makes `s` a solution with nothing in it.
+fn pavan_panel_solution_init(s: *PavanPanelSolution): i64 {
+    s.cl = 0.0;
+    s.cd = 0.0;
+    s.cm = 0.0;
+    s.gamma = 0.0;
+    return pavan_buf_init(_pavan_field(s, offsetof(PavanPanelSolution, cp)), 0);
+}
+
+# Frees what `s` holds.
+fn pavan_panel_solution_drop(s: *PavanPanelSolution): i64 {
+    return pavan_buf_drop(_pavan_field(s, offsetof(PavanPanelSolution, cp)));
+}
+
+# Panel i of a buffer of PavanPanels.
+#must_use
+fn pavan_panel_at(panels: *PavanBuf, i): *PavanPanel {
+    var p = panels.ptr;
+    return p + sizeof(PavanPanel) * i;
+}
+
+# Solution i of a buffer of PavanPanelSolutions.
+#must_use
+fn pavan_panel_solution_at(solutions: *PavanBuf, i): *PavanPanelSolution {
+    var p = solutions.ptr;
+    return p + sizeof(PavanPanelSolution) * i;
+}
+
+# Frees a buffer of PavanPanelSolutions and what each of them holds.
+fn pavan_panel_solutions_drop(solutions: *PavanBuf): i64 {
+    var i = 0;
+    while (i < solutions.len) {
+        pavan_panel_solution_drop(pavan_panel_solution_at(solutions, i));
+        i = i + 1;
+    }
+    return pavan_buf_drop(solutions);
+}
+
+# Fills the buffer `out` with the PavanPanels of a section's two surfaces, buffers of PavanPoints from the leading edge
+# to the trailing edge: along the upper one from the trailing edge and back along the lower one, anticlockwise, so that
+# the normals point outward. The trailing edge stays open, a side of no length is left out, and a surface of fewer than
+# two points gives no panels. The lower surface's first point is taken to be the upper one's.
+fn pavan_panels_from_surface(out: *PavanBuf, upper: *PavanBuf, lower: *PavanBuf): i64 {
+    out.len = 0;
+    if (upper.len < 2 || lower.len < 2) { return PAVAN_ERR_NONE; }
+    var sides = upper.len + lower.len - 2;
+    var e = _pavan_buf_reserve(out, sides, sizeof(PavanPanel));
+    if (e != PAVAN_ERR_NONE) { return e; }
+    var from: *PavanPoint = pavan_point_at(upper, upper.len - 1);
+    var i = 0;
+    while (i < sides) {
+        var to: *PavanPoint = pavan_point_at(upper, upper.len - 2 - i);
+        if (i > upper.len - 2) { to = pavan_point_at(lower, i + 2 - upper.len); }
+        var dx: f64 = to.x - from.x;
+        var dy: f64 = to.y - from.y;
+        var length: f64 = _pavan_hypot(dx, dy);
+        if (length != 0.0) {
+            var p: *PavanPanel = pavan_panel_at(out, out.len);
+            p.start.x = from.x;
+            p.start.y = from.y;
+            p.end.x = to.x;
+            p.end.y = to.y;
+            p.center.x = 0.5 * (from.x + to.x);
+            p.center.y = 0.5 * (from.y + to.y);
+            p.tangent.x = dx / length;
+            p.tangent.y = dy / length;
+            p.normal.x = p.tangent.y;
+            p.normal.y = -p.tangent.x;
+            p.length = length;
+            out.len = out.len + 1;
+        }
+        from = to;
+        i = i + 1;
+    }
+    return PAVAN_ERR_NONE;
+}
+
+# (normal, tangential) velocity that a unit source on panel j makes at the middle of panel i. A unit vortex makes
+# (−tangential, normal), the source's field turned by a right angle.
+#must_use
+fn _pavan_panel_influence(pi: *PavanPanel, pj: *PavanPanel): (f64, f64) {
+    if (pi == pj) { return (0.5, 0.0); }
+    # The point in panel j's frame, ξ along it and η outward.
+    var dx: f64 = pi.center.x - pj.start.x;
+    var dy: f64 = pi.center.y - pj.start.y;
+    var s: f64 = pj.length;
+    var xi: f64 = _pavan_dot2(dx, pj.tangent.x, dy, pj.tangent.y);
+    var eta: f64 = _pavan_dot2(dx, pj.normal.x, dy, pj.normal.y);
+    var after: f64 = xi - s;
+    var near: f64 = after * after + eta * eta;
+    var far: f64 = xi * xi + eta * eta;
+    if (near == 0.0 || far == 0.0) {
+        #ifdef PAVAN_LOGGING
+        _pavan_warn("degenerate panel influence: a control point is on another panel's end", 0, 0);
+        #endif
+        return (0.0, 0.0);
+    }
+    # Along the panel ln(r₁/r₂)/2π, and outward the angle it is seen at over 2π.
+    var grow: f64 = s * (xi + after);
+    var along: f64 = 0.0;
+    if (f64_abs(grow) <= 0.5 * near) {
+        along = 0.5 * _pavan_log1p(grow / near);
+    } else {
+        along = 0.5 * _pavan_ln(far / near);
+    }
+    var angle: f64 = _pavan_atan2(eta * s, xi * after + eta * eta);
+    # Turned by the angle between the two panels.
+    var c: f64 = _pavan_dot2(pj.tangent.x, pi.tangent.x, pj.tangent.y, pi.tangent.y);
+    var d: f64 = _pavan_dot2(pj.tangent.y, pi.tangent.x, -pj.tangent.x, pi.tangent.y);
+    var normal: f64 = _pavan_dot2(angle, c, -along, d);
+    var tangential: f64 = _pavan_dot2(along, c, angle, d);
+    return (normal * _PAVAN_INV_TAU, tangential * _PAVAN_INV_TAU);
+}
+
+# PAVAN_ERR_NONE for panels that enclose a body, or why they do not.
+fn _pavan_panels_check(panels: *PavanBuf, err: *PavanError): i64 {
+    var n = panels.len;
+    if (n < _PAVAN_MIN_PANELS) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY, "need at least {i} panels, got {i}",
+          _PAVAN_MIN_PANELS, n, 0, 0);
+    }
+    if (n > PAVAN_MAX_PANELS) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY, "at most {i} panels are supported, got {i}",
+          PAVAN_MAX_PANELS, n, 0, 0);
+    }
+    # Twice the area inside, the trailing edge closed.
+    var first: *PavanPanel = pavan_panel_at(panels, 0);
+    var last: *PavanPanel = pavan_panel_at(panels, n - 1);
+    var area: f64 = _pavan_dot2(last.end.x, first.start.y, -first.start.x, last.end.y);
+    var perimeter: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var p: *PavanPanel = pavan_panel_at(panels, i);
+        area = area + _pavan_dot2(p.start.x, p.end.y, -p.end.x, p.start.y);
+        perimeter = perimeter + p.length;
+        i = i + 1;
+    }
+    if (_pavan_is_finite(perimeter) == 0 || _pavan_is_finite(area) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "panel geometry contains non-finite coordinates");
+    }
+    # A body's area is of the order of its thickness times its chord; a flat plate cannot carry these sources.
+    if (f64_abs(area) < 0.000000001 * perimeter * perimeter) {
+        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "panels enclose no area (zero-thickness body)");
+    }
+    if (area < 0.0) {
+        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY,
+          "panels run clockwise (normals point inward); build them with pavan_panels_from_surface(upper, lower)");
+    }
+    return PAVAN_ERR_NONE;
+}
+
+# Fills the system's matrix. Rows and columns 0 to n − 1 are the panels' normal velocities and sources, column n the
+# vortex, and row n the Kutta condition, the first and last panels' tangential speeds adding up to 0. Behind the matrix,
+# `tangential` takes the n × n tangential velocities and `swirl` each panel's from the unit vortex.
+fn _pavan_panel_matrix(s: *PavanSystem, panels: *PavanBuf, tangential: *f64, swirl: *f64): i64 {
+    var n = panels.len;
+    var a: *f64 = s.cells;
+    var i = 0;
+    while (i < n) {
+        var row: *f64 = a + (n + 1) * i;
+        var along: *f64 = tangential + n * i;
+        var nh: f64 = 0.0;
+        var nl: f64 = 0.0;
+        var th: f64 = 0.0;
+        var tl: f64 = 0.0;
+        var j = 0;
+        while (j < n) {
+            var normal, tangent = _pavan_panel_influence(pavan_panel_at(panels, i), pavan_panel_at(panels, j));
+            row[j] = normal;
+            along[j] = tangent;
+            var h, e = _pavan_two_sum(nh, normal);
+            nh = h;
+            nl = nl + e;
+            h, e = _pavan_two_sum(th, tangent);
+            th = h;
+            tl = tl + e;
+            j = j + 1;
+        }
+        row[n] = -(th + tl);
+        swirl[i] = nh + nl;
+        i = i + 1;
+    }
+    var kutta: *f64 = a + (n + 1) * n;
+    var end: *f64 = tangential + n * (n - 1);
+    var k = 0;
+    while (k < n) {
+        kutta[k] = tangential[k] + end[k];
+        k = k + 1;
+    }
+    kutta[n] = swirl[0] + swirl[n - 1];
+    return 0;
+}
+
+# Puts at `out` the solution for one angle of attack, its `cp` having room for the n values. `b` and `x` are n + 1 f64s
+# of scratch each. Returns 1, or 0 when the system has no finite solution.
+#must_use
+fn _pavan_panel_angle(out: *PavanPanelSolution, s: *PavanSystem, panels: *PavanBuf, alpha: f64, tangential: *f64,
+  swirl: *f64, b: *f64, x: *f64): i64 {
+    var n = panels.len;
+    var sin_a, cos_a = _pavan_sin_cos(alpha);
+    var i = 0;
+    while (i < n) {
+        var p: *PavanPanel = pavan_panel_at(panels, i);
+        b[i] = -_pavan_dot2(cos_a, p.normal.x, sin_a, p.normal.y);
+        i = i + 1;
+    }
+    var first: *PavanPanel = pavan_panel_at(panels, 0);
+    var last: *PavanPanel = pavan_panel_at(panels, n - 1);
+    b[n] = -_pavan_dot2(cos_a, first.tangent.x + last.tangent.x, sin_a, first.tangent.y + last.tangent.y);
+    if (_pavan_system_solve(s, b, x) == 0) { return 0; }
+    var gamma: f64 = x[n];
+    var cp: *f64 = _pavan_buf_cells(_pavan_field(out, offsetof(PavanPanelSolution, cp)));
+    # The normal and axial force and the moment, each a pair of f64s: most of each sum cancels.
+    var nh: f64 = 0.0;
+    var nl: f64 = 0.0;
+    var ah: f64 = 0.0;
+    var al: f64 = 0.0;
+    var mh: f64 = 0.0;
+    var ml: f64 = 0.0;
+    i = 0;
+    while (i < n) {
+        var p: *PavanPanel = pavan_panel_at(panels, i);
+        var along: *f64 = tangential + n * i;
+        # The tangential speed, and 1 − its square.
+        var vh, vl = _pavan_two_prod(cos_a, p.tangent.x);
+        var qh, ql = _pavan_two_prod(sin_a, p.tangent.y);
+        vh, vl = _pavan_dd_add(vh, vl, qh, ql);
+        qh, ql = _pavan_two_prod(gamma, swirl[i]);
+        vh, vl = _pavan_dd_add(vh, vl, qh, ql);
+        var j = 0;
+        while (j < n) {
+            qh, ql = _pavan_two_prod(x[j], along[j]);
+            var t, e = _pavan_two_sum(vh, qh);
+            vh = t;
+            vl = vl + (e + ql);
+            j = j + 1;
+        }
+        vh, vl = _pavan_dd_mul(vh, vl, vh, vl);
+        qh, ql = _pavan_dd_add(1.0, 0.0, -vh, -vl);
+        cp[i] = qh;
+        var dx: f64 = p.end.x - p.start.x;
+        var dy: f64 = p.end.y - p.start.y;
+        vh, vl = _pavan_dd_mul(qh, ql, dx, 0.0);
+        nh, nl = _pavan_dd_add(nh, nl, vh, vl);
+        vh, vl = _pavan_dd_mul(qh, ql, -dy, 0.0);
+        ah, al = _pavan_dd_add(ah, al, vh, vl);
+        # Both forces' arms: −C_p ((x − ¼) dx + y dy).
+        vh, vl = _pavan_dd_mul(qh, ql, -_pavan_dot2(p.center.x - 0.25, dx, p.center.y, dy), 0.0);
+        mh, ml = _pavan_dd_add(mh, ml, vh, vl);
+        i = i + 1;
+    }
+    out.cp.len = n;
+    out.gamma = gamma;
+    out.cl = _pavan_dot2(nh, cos_a, -ah, sin_a) + (nl * cos_a - al * sin_a);
+    out.cd = _pavan_dot2(nh, sin_a, ah, cos_a) + (nl * sin_a + al * cos_a);
+    out.cm = mh + ml;
+    return 1;
+}
+
+# Fills the buffer `out` with the PavanPanelSolutions of `count` angles of attack (rad), f64s at `alphas`: the matrix is
+# factored once for all. pavan_panel_solutions_drop frees them.
+#
+# PAVAN_ERR_INVALID_GEOMETRY for fewer than 4 panels or more than PAVAN_MAX_PANELS, coordinates that are not finite, no
+# area inside, or panels that run clockwise; PAVAN_ERR_INVALID_ANGLE for an angle that is not finite;
+# PAVAN_ERR_COMPUTATION for a singular system; PAVAN_ERR_OUT_OF_MEMORY. `out` is as it was then.
+fn pavan_panel_solve_multi(out: *PavanBuf, panels: *PavanBuf, alphas: *f64, count, err: *PavanError): i64 {
+    var e = _pavan_panels_check(panels, err);
+    if (e != PAVAN_ERR_NONE) { return e; }
+    var k = 0;
+    while (k < count) {
+        var alpha: f64 = alphas[k];
+        if (_pavan_is_finite(alpha) == 0) {
+            return _pavan_fail(err, PAVAN_ERR_INVALID_ANGLE, "angle of attack must be finite, got {}", load64(&alpha),
+              0, 0, 0);
+        }
+        k = k + 1;
+    }
+    var n = panels.len;
+    var made: PavanBuf;
+    pavan_buf_init(&made, out.owner);
+    var s: PavanSystem;
+    e = _pavan_system_init(&s, n + 1, 8 * n * n + 8 * n + 16 * (n + 1));
+    if (e == PAVAN_ERR_NONE) { e = _pavan_buf_reserve(&made, count, sizeof(PavanPanelSolution)); }
+    if (e == PAVAN_ERR_NONE) {
+        var tangential: *f64 = s.extra;
+        var swirl: *f64 = tangential + n * n;
+        var b: *f64 = swirl + n;
+        _pavan_panel_matrix(&s, panels, tangential, swirl);
+        if (_pavan_system_factor(&s) == 0) { e = PAVAN_ERR_COMPUTATION; }
+        while (made.len < count && e == PAVAN_ERR_NONE) {
+            var one: *PavanPanelSolution = pavan_panel_solution_at(&made, made.len);
+            pavan_panel_solution_init(one);
+            e = _pavan_buf_reserve(_pavan_field(one, offsetof(PavanPanelSolution, cp)), n, 8);
+            if (e == PAVAN_ERR_NONE) {
+                made.len = made.len + 1;
+                if (_pavan_panel_angle(one, &s, panels, alphas[made.len - 1], tangential, swirl, b, b + n + 1) == 0) {
+                    e = PAVAN_ERR_COMPUTATION;
+                }
+            }
+        }
+    }
+    _pavan_system_drop(&s);
+    if (e != PAVAN_ERR_NONE) {
+        pavan_panel_solutions_drop(&made);
+        if (e == PAVAN_ERR_COMPUTATION) {
+            return _pavan_refuse(err, e, "the influence system of the panels is singular");
+        }
+        return _pavan_refuse(err, e, "no memory for the panel method");
+    }
+    pavan_panel_solutions_drop(out);
+    memcpy(out, &made, sizeof(PavanBuf));
+    return PAVAN_ERR_NONE;
+}
+
+# Puts at `out`, an initialised solution, the flow at one angle of attack (rad), and frees what it held. The errors are
+# pavan_panel_solve_multi's, and leave it as it was.
+fn pavan_panel_solve(out: *PavanPanelSolution, panels: *PavanBuf, alpha_rad: f64, err: *PavanError): i64 {
+    var one: PavanBuf;
+    pavan_buf_init(&one, 0);
+    var alpha: f64 = alpha_rad;
+    var e = pavan_panel_solve_multi(&one, panels, &alpha, 1, err);
+    if (e != PAVAN_ERR_NONE) { return e; }
+    pavan_panel_solution_drop(out);
+    memcpy(out, one.ptr, sizeof(PavanPanelSolution));
+    pavan_buf_drop(&one);                      # the list, not what the solution, moved out of it, holds
+    return PAVAN_ERR_NONE;
+}
+
+# ── JSON, as serde_json writes 1.1.1's types ────────────────────────────────────────────────────────────────────────
+
+# Appends a panel's JSON.
+fn pavan_panel_to_json(p: *PavanPanel, out: *PavanBuf): i64 {
+    var before = out.len;
+    var parts = p;
+    var e = _pavan_buf_cstr(out, "{\"start\":") | _pavan_json_put_f64s(out, parts + offsetof(PavanPanel, start), 2)
+    | _pavan_buf_cstr(out, ",\"end\":") | _pavan_json_put_f64s(out, parts + offsetof(PavanPanel, end), 2)
+    | _pavan_buf_cstr(out, ",\"center\":") | _pavan_json_put_f64s(out, parts + offsetof(PavanPanel, center), 2)
+    | _pavan_buf_cstr(out, ",\"normal\":") | _pavan_json_put_f64s(out, parts + offsetof(PavanPanel, normal), 2)
+    | _pavan_buf_cstr(out, ",\"tangent\":") | _pavan_json_put_f64s(out, parts + offsetof(PavanPanel, tangent), 2)
+    | _pavan_buf_cstr(out, ",\"length\":") | _pavan_json_put_f64(out, p.length) | _pavan_buf_cstr(out, "}");
+    if (e != PAVAN_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_panel_from_json(panel: *PavanPanel, p, n, err: *PavanError): i64 {
+    var read: PavanPanel;
+    var r: PavanJson;
+    var v = _pavan_json_struct(&r, _pavan_json_open(&r, p, n, err), 6);
+    _pavan_json_f64s(&r, _pavan_json_field(&r, v, 0, "start"), &read + offsetof(PavanPanel, start), 2);
+    _pavan_json_f64s(&r, _pavan_json_field(&r, v, 1, "end"), &read + offsetof(PavanPanel, end), 2);
+    _pavan_json_f64s(&r, _pavan_json_field(&r, v, 2, "center"), &read + offsetof(PavanPanel, center), 2);
+    _pavan_json_f64s(&r, _pavan_json_field(&r, v, 3, "normal"), &read + offsetof(PavanPanel, normal), 2);
+    _pavan_json_f64s(&r, _pavan_json_field(&r, v, 4, "tangent"), &read + offsetof(PavanPanel, tangent), 2);
+    read.length = _pavan_json_f64(&r, _pavan_json_field(&r, v, 5, "length"));
+    var e = _pavan_json_close(&r);
+    if (e == PAVAN_ERR_NONE) { memcpy(panel, &read, sizeof(PavanPanel)); }
+    return e;
+}
+
+# Appends a solution's JSON.
+fn pavan_panel_solution_to_json(s: *PavanPanelSolution, out: *PavanBuf): i64 {
+    var before = out.len;
+    var cp = _pavan_field(s, offsetof(PavanPanelSolution, cp));
+    var e = _pavan_buf_cstr(out, "{\"cl\":") | _pavan_json_put_f64(out, s.cl) | _pavan_buf_cstr(out, ",\"cd\":")
+    | _pavan_json_put_f64(out, s.cd) | _pavan_buf_cstr(out, ",\"cm\":") | _pavan_json_put_f64(out, s.cm)
+    | _pavan_buf_cstr(out, ",\"cp\":") | _pavan_json_put_rows(out, cp, 1) | _pavan_buf_cstr(out, ",\"gamma\":")
+    | _pavan_json_put_f64(out, s.gamma) | _pavan_buf_cstr(out, "}");
+    if (e != PAVAN_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads one from the `n` bytes at `p` into an initialised solution, and frees what it held.
+fn pavan_panel_solution_from_json(solution: *PavanPanelSolution, p, n, err: *PavanError): i64 {
+    var read: PavanPanelSolution;
+    pavan_panel_solution_init(&read);
+    var r: PavanJson;
+    var v = _pavan_json_struct(&r, _pavan_json_open(&r, p, n, err), 5);
+    read.cl = _pavan_json_f64(&r, _pavan_json_field(&r, v, 0, "cl"));
+    read.cd = _pavan_json_f64(&r, _pavan_json_field(&r, v, 1, "cd"));
+    read.cm = _pavan_json_f64(&r, _pavan_json_field(&r, v, 2, "cm"));
+    _pavan_json_rows(&r, _pavan_json_field(&r, v, 3, "cp"), &read + offsetof(PavanPanelSolution, cp), 1);
+    read.gamma = _pavan_json_f64(&r, _pavan_json_field(&r, v, 4, "gamma"));
+    var e = _pavan_json_close(&r);
+    if (e != PAVAN_ERR_NONE) {
+        pavan_panel_solution_drop(&read);
+        return e;
+    }
+    pavan_panel_solution_drop(solution);
+    memcpy(solution, &read, sizeof(PavanPanelSolution));
+    return e;
+}

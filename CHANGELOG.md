@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+pavan is now a Cyrius library ([ADR 001](docs/adr/001-cyrius-port.md)), for Cyrius 6.7.24. Every feature of 1.1.1 is carried over, and its results are
+now held to exact values ([ADR 002](docs/adr/002-accuracy-and-the-error-limit.md)).
+
+### Breaking
+- **The Rust crate ends with 1.1.1.** Names keep their words: `atmosphere::standard_density` is `pavan_standard_density`, `NacaProfile` is `PavanNacaProfile`.
+  Functions that can refuse return a code and write through a pointer; lists are `PavanBuf`s that the caller drops.
+  [The guide](docs/guides/getting-started.md#coming-from-the-rust-crate) has a table. JSON is unchanged, to the byte.
+- **Results differ where 1.1.1's were not accurate**: [each one, with both values](docs/development/conflicts.md). The largest at ordinary inputs:
+  - **boundary**: the laminar thickness is 1.8 % less (Blasius's 4.90999 for 5.0), and its skin friction 0.017 % more (0.66411 for 0.664).
+  - **forces**: viscosity follows US76, 1.7894e-5 Pa·s at 15 °C; it was 0.005 % low.
+  - **propulsion**: 2500 rpm is 41.6667 rev/s (was 41.7), 0.013 % more cruise thrust in the example case. At sea level an engine gives exactly its rated thrust.
+  - **compressible**: Mach numbers from an area ratio or a Prandtl-Meyer angle, and oblique shock angles, are solved to the last bits (were within 1e-10 to 1e-12);
+    γ = 1 is its limit, not 1.
+  - **coefficients**, **stability** and others: only a true zero is zero. Anything below 2.2e-16 was, whatever its unit.
+  - **cfd**: the surface's slope in the first and last 1 % of the chord was half of what it is. C_l of NACA 0012 at 5° is 0.07 % more.
+- **soorat**: the visualisation types are always built. **logging** is `-D PAVAN_LOGGING`, and **cfd** a bundle of its own, `dist/pavan-cfd.cyr`, on pravash 2.0.1.
+
+### Added
+- **Accuracy gate** — `scripts/oracle`: every function against its exact value at 400 bits, about 31,000 values, with one error limit for all. The worst
+  result is at 11.0 of 16.
+- **One result on every target** — x86-64, aarch64 and Windows give the same bits, which `scripts/gates.sh` checks for the functions, the solvers and the CFD.
+- **error** — `PAVAN_ERR_OUT_OF_MEMORY` and `PAVAN_ERR_DESERIALIZE`. Memory that is refused no longer aborts the process.
+- **tests** — seven suites, a fuzz harness, and twins of the criterion benches.
+
+### Changed
+- **panel**, **vlm**: hisab is no longer a dependency. Solutions are refined until their last bit is settled.
+- **boundary**: the turbulent friction 0.027/Re^(1/7) is attributed to White (was Schlichting). The value is the same.
+
+### Performance
+- Accuracy costs time: the median bench takes 10 times as long as in Rust ([all 62](docs/benchmarks.md)). `atmosphere/standard_density` 13 ns → 138 ns,
+  `panel/naca0012_solve_100panels` 1.04 ms → 6.61 ms, `vlm/rect_20x2_solve` 56.6 µs → 642 µs, `cfd/step_100x50` 8.26 ms → 13.7 ms.
+- `compressible/oblique_shock_angle` 1.5 µs → 0.69 µs.
+
+### Removed
+- The Rust crate's build files. Its source is in `rust-old/`, unchanged.
+
 ## [1.1.1] - 2026-12-14
 
 P(-1) hardening pass: toolchain and dependency refresh, a review of every

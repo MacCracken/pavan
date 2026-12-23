@@ -1,0 +1,104 @@
+# lib.cyr — what the suites share: the sources of the core bundle, in its order, and checks of f64s and text.
+
+include "lib/assert.cyr"                        # `cyrius build`, which the gate uses for each target, adds no [test] leaf
+include "src/constants_data.cyr"
+include "src/mathx.cyr"
+include "src/numtext.cyr"
+include "src/owned.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/json.cyr"
+include "src/atmosphere.cyr"
+include "src/coefficients.cyr"
+include "src/forces.cyr"
+include "src/airfoil.cyr"
+include "src/boundary.cyr"
+include "src/wind.cyr"
+include "src/vehicle.cyr"
+include "src/compressible.cyr"
+include "src/propulsion.cyr"
+include "src/stability.cyr"
+include "src/bridge.cyr"
+include "src/linsolve.cyr"
+include "src/panel.cyr"
+include "src/vlm.cyr"
+include "src/soorat.cyr"
+
+const NAN = 0x7FF8000000000000;
+const INFINITY = 0x7FF0000000000000;
+const NEG_INFINITY = 0xFFF0000000000000;        # these are bits: a minus sign before one negates an integer
+const PI = 3.141592653589793;
+const G = 1.4;
+
+# More of anything than memory has: what Rust's tests pass as usize::MAX.
+const TOO_MANY = 4611686018427387904;
+
+# x degrees in radians, and radians in degrees.
+#must_use
+fn rad(x: f64): f64 {
+    return x * 0.017453292519943295;
+}
+
+#must_use
+fn deg(x: f64): f64 {
+    return x * 57.29577951308232;
+}
+
+# Writes " (got x, want y)" on standard error.
+fn _test_values(got: f64, want: f64): i64 {
+    var text: PavanBuf;
+    pavan_buf_init(&text, 0);
+    if ((_pavan_buf_cstr(&text, "        got ") | _pavan_buf_debug(&text, got) | _pavan_buf_cstr(&text, ", want ")
+        | _pavan_buf_debug(&text, want) | _pavan_buf_cstr(&text, "\n")) == 0) {
+        sys_write(2, text.ptr, text.len);
+    }
+    return pavan_buf_drop(&text);
+}
+
+# `got` is within `room` of `want`; a NaN is within none.
+fn near(got: f64, want: f64, room: f64, name): i64 {
+    var ok = f64_abs(got - want) <= room;
+    assert(ok, name);
+    if (!ok) { _test_values(got, want); }
+    return ok;
+}
+
+# `got` is `want`, to the bit but for a zero's sign.
+fn same(got: f64, want: f64, name): i64 {
+    var ok = got == want;
+    assert(ok, name);
+    if (!ok) { _test_values(got, want); }
+    return ok;
+}
+
+# x is a NaN.
+fn is_nan(x: f64, name): i64 {
+    return assert(x != x, name);
+}
+
+# The buffer holds this text.
+fn reads(b: *PavanBuf, want, name): i64 {
+    var ok = b.len == strlen(want);
+    if (ok) { ok = memeq(b.ptr, want, b.len) == 1; }
+    assert(ok, name);
+    if (!ok) {
+        sys_write(2, "        got ", 12);
+        sys_write(2, b.ptr, b.len);
+        sys_write(2, "\n", 1);
+    }
+    return ok;
+}
+
+# `err` has this code and its message is this text; and it is emptied for the next.
+fn refused(err: *PavanError, code, want, name): i64 {
+    assert_eq(err.code, code, name);
+    reads(_pavan_error_msg(err), want, name);
+    return pavan_error_set(err, PAVAN_ERR_NONE, 0, 0);
+}
+
+# What a suite ends with: its exit code, 1 for any failure.
+#must_use
+fn verdict(failed): i64 {
+    if (failed > 0) { return 1; }
+    return 0;
+}

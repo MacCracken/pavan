@@ -1,0 +1,69 @@
+[package]
+name = "pavan"
+version = "${file:VERSION}"
+description = "Pavan — aerodynamics engine: ISA atmosphere, airfoils, panel method, vortex lattice, compressible flow, stability, propulsion and CFD"
+license = "GPL-3.0-only"
+repository = "https://github.com/MacCracken/pavan"
+language = "cyrius"
+cyrius = "6.7.24"
+
+[build]
+entry = "src/main.cyr"
+output = "build/pavan"
+dce = true
+
+# stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile.
+#   math, ganita    the correctly rounded functions, f64_fma, and the LU of the panel and vortex-lattice systems
+#   fnptr, result   the codecs' and tables' fn pointers; pravash's Result, for the cfd bundle
+#   atomic, chrono  pravash's (the cfd bundle); the core uses neither
+#   bayan, float_text   the text Rust and serde_json give an f64, and the JSON tree
+#   freelist        src/owned.cyr: the owner of a buffer that is freed
+#   sakshi          src/logging.cyr, under -D PAVAN_LOGGING
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "math", "ganita", "fnptr", "result", "atomic", "chrono", "bayan", "float_text", "freelist", "sakshi"]
+
+# What the cfd bundle stands on, at a released tag: resolved here only when the feature asks (`cyrius deps --features cfd`). A program that
+# uses dist/pavan-cfd.cyr lists pravash itself, and one that does not gets none of it.
+[deps.pravash]
+git = "https://github.com/MacCracken/pravash.git"
+tag = "2.0.1"
+modules = ["dist/pravash.cyr"]
+optional = true
+
+# The core bundle, dist/pavan.cyr, in dependency order; no src/ file includes another. *_data.cyr are written by scripts/oracle/gen.py.
+[lib]
+modules = [
+    "src/constants_data.cyr",
+    "src/mathx.cyr",
+    "src/numtext.cyr",
+    "src/owned.cyr",
+    "src/error.cyr",
+    "src/logging.cyr",
+    "src/json.cyr",
+    "src/atmosphere.cyr",
+    "src/coefficients.cyr",
+    "src/forces.cyr",
+    "src/airfoil.cyr",
+    "src/boundary.cyr",
+    "src/wind.cyr",
+    "src/vehicle.cyr",
+    "src/compressible.cyr",
+    "src/propulsion.cyr",
+    "src/stability.cyr",
+    "src/bridge.cyr",
+    "src/linsolve.cyr",
+    "src/panel.cyr",
+    "src/vlm.cyr",
+    "src/soorat.cyr",
+]
+
+# 1.1.1's `cfd` feature, as a bundle of its own on pravash: dist/pavan-cfd.cyr.
+[lib.cfd]
+modules = ["src/cfd.cyr"]
+
+[features]
+default = []
+cfd = ["pravash"]
+
+[test]
+stdlib = ["assert", "bench"]

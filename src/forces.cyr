@@ -1,0 +1,67 @@
+# forces.cyr — aerodynamic forces, the Reynolds number and air's viscosity (forces.rs).
+
+# The aerodynamic force on a body: lift and drag (N), and the pitching moment (N·m).
+struct PavanAeroForce { lift: f64; drag: f64; moment: f64; }
+
+# Lift L = q S C_L (N).
+#must_use
+#pure
+fn pavan_lift(dynamic_pressure: f64, reference_area: f64, cl: f64): f64 {
+    return dynamic_pressure * reference_area * cl;
+}
+
+# Drag D = q S C_D (N).
+#must_use
+#pure
+fn pavan_drag(dynamic_pressure: f64, reference_area: f64, cd: f64): f64 {
+    return dynamic_pressure * reference_area * cd;
+}
+
+# Reynolds number ρVL/μ, in kg/m³, m/s, m and Pa·s; 0 for a viscosity that is not positive.
+#must_use
+#pure
+fn pavan_reynolds_number(density: f64, velocity: f64, length: f64, dynamic_viscosity: f64): f64 {
+    if (dynamic_viscosity <= 0.0) { return 0.0; }
+    return density * velocity * length / dynamic_viscosity;
+}
+
+# Dynamic viscosity of air (Pa·s) at a temperature (K), by Sutherland's law as US76 eq. 51 has it: βT^(3/2)/(T + S),
+# β = 1.458e-6 kg/(s·m·K^½) and S = 110.4 K. A temperature that is not positive gives the value at 273.15 K.
+#must_use
+#pure
+fn pavan_air_dynamic_viscosity(temperature_k: f64): f64 {
+    if (temperature_k <= 0.0) { return _PAVAN_MU_REF; }
+    var root: f64 = f64_sqrt(temperature_k);
+    return _PAVAN_SUTHERLAND_BETA * root / (1.0 + _PAVAN_SUTHERLAND_S / temperature_k);
+}
+
+# Puts at `out` the force on a body of reference area S (m²) and chord c (m) at a density (kg/m³) and a speed (m/s):
+# q S C_L, q S C_D and q S c C_m. Returns PAVAN_ERR_NONE.
+fn pavan_compute_aero_force(out: *PavanAeroForce, density: f64, velocity: f64, reference_area: f64, cl: f64, cd: f64,
+  cm: f64, chord: f64): i64 {
+    var qs: f64 = pavan_dynamic_pressure(density, velocity) * reference_area;
+    out.lift = qs * cl;
+    out.drag = qs * cd;
+    out.moment = qs * chord * cm;
+    return PAVAN_ERR_NONE;
+}
+
+# (C_L, C_D) in the wind frame from the normal (positive up) and axial (positive aft) coefficients of the body's:
+# C_n cos α − C_a sin α and C_n sin α + C_a cos α.
+#must_use
+fn pavan_body_to_wind(cn: f64, ca: f64, alpha_rad: f64): (f64, f64) {
+    var s, c = _pavan_sin_cos(alpha_rad);
+    var cl: f64 = _pavan_dot2(cn, c, -ca, s);
+    var cd: f64 = _pavan_dot2(cn, s, ca, c);
+    return (cl, cd);
+}
+
+# Appends the force's JSON, as serde_json writes 1.1.1's AeroForce.
+fn pavan_aero_force_to_json(f: *PavanAeroForce, out: *PavanBuf): i64 {
+    return _pavan_json_put_record(out, f, "lift\0drag\0moment\0");
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_aero_force_from_json(f: *PavanAeroForce, p, n, err: *PavanError): i64 {
+    return _pavan_json_read_record(f, "lift\0drag\0moment\0", p, n, err);
+}

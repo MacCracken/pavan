@@ -44,30 +44,37 @@ All criteria met:
 
 ---
 
-## Backlog (deferred to after the Cyrius port)
+## The Cyrius port (unreleased)
 
-1.1.1 is the last Rust release. These items change the public API or depend on pravash,
-so they will be designed in the Cyrius port once it reproduces 1.1.1's results. Ordered
-by impact; **behavior** marks items that change results.
+- [x] Every module, feature, test, bench and example of 1.1.1, on Cyrius 6.7.24
+- [x] Every function within one error limit of its exact value ([ADR 002](../adr/002-accuracy-and-the-error-limit.md)); [differences from Rust](conflicts.md) listed
+- [x] The same bits on x86-64, aarch64 and Windows
+- [ ] `rust-old/` removed, once nobody needs it (the maintainer's to decide)
 
-- [ ] **cfd: higher effective Reynolds number** — semi-Lagrangian interpolation acts as a
-  viscosity ~V·dx, so the grid flow is laminar at Re ~ 10² and Cl is about half the
-  inviscid value; above ~25 cells per chord the leading-edge flow turns unsteady. Needs
-  less diffusive advection: MacCormack/BFECC exist in pravash only for wall boundaries, so
-  this wants an inflow/outflow boundary in pravash (or advection in pavan), then
-  validation against published low-Re NACA 0012 data. **behavior**
-- [ ] **propulsion: figure of merit and charged engines** — static thrust is the ideal
-  momentum-theory value, an upper bound (fixed-pitch propellers reach ≈ 0.63 of it), and
-  every propeller engine lapses as naturally aspirated. A figure of merit or a critical
-  altitude needs a new `PropulsionType::Propeller` field, which breaks construction:
-  minor version. **behavior**
-- [ ] **stability: trim with CL₀ and CL_δe** — `trim` measures α from the zero-lift line and
-  ignores elevator lift.
+---
+
+## Better models
+
+pavan computes these models as 1.1.1 did, exactly, but the models are simplified and say so. What would be better, by impact; each changes results:
+
+| Now | Better |
+|---|---|
+| CFD: semi-Lagrangian advection acts as a viscosity ~V·dx, so Re ~ 10² and C_l is about half the inviscid value | MacCormack or BFECC advection with an inflow/outflow boundary, in pravash or here; then checks against published low-Re NACA 0012 data |
+| Static thrust: the momentum theory's ideal, an upper bound (fixed-pitch propellers reach ≈ 0.63 of it) | A figure of merit, a new field of the propeller |
+| Every piston engine is naturally aspirated (Gagg-Ferrar) | A critical altitude for charged engines |
+| Propeller efficiency η_max(1 − e^(−5J)) | A propeller's measured C_T(J) and C_P(J), or blade elements |
+| Jet thrust σ^0.7, whatever the Mach number; a fixed TSFC; efficiency 1 | A lapse with Mach number, θ₀ and δ₀ (Mattingly's), and TSFC with √θ |
+| `trim` measures α from the zero-lift line and leaves out the elevator's lift | C_L0 and C_Lδe |
+| The panel method and the lattice: no viscosity, no compressibility | A boundary layer on the panels' C_p; Prandtl-Glauert or Kármán-Tsien |
+| Panels of constant strength; flat lattice panels, evenly spaced along the chord | Linear strengths; cosine spacing and camber in the lattice |
+| Finite-wing lift slope (Helmbold): unswept, incompressible | Diederich's or Polhamus's, with sweep and Mach number |
+| Turbulent layers: 0.37/Re^(1/5), 0.027/Re^(1/7), a transition at Re = 500,000 | Prandtl-Schlichting or Kármán-Schoenherr; a transition by pressure gradient (Michel's) |
+| Above 84.852 km: isothermal, and still air of one composition | US76's upper atmosphere to 1000 km |
+| Aeroacoustic power: Lighthill's scaling, a level relative to 1e-12 W; shock noise by a ramp | A spectrum for the source |
+| Heating: a given coefficient, or Reynolds' analogy | Fay-Riddell at a stagnation point; Pr^(−2/3) in the analogy |
 
 ## Future (demand-gated)
 
-- Cosine/arbitrary chordwise spacing and cambered lattices in the VLM
-- Viscous–inviscid coupling (boundary layer on panel Cp)
 - NACA 5-digit and custom coordinate import
 
 ## v2.0 criteria

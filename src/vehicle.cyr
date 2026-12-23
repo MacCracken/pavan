@@ -1,0 +1,65 @@
+# vehicle.cyr — a whole aircraft by its reference numbers (vehicle.rs): lift from the finite-wing slope, drag from the
+# parabolic polar C_D = C_D0 + C_L²/(π e A), no stall and no pitching moment.
+
+# A body: its reference area (m²), zero-lift drag coefficient, wing aspect ratio (span²/area; one that is not positive
+# means no finite-span correction), Oswald efficiency and chord (m).
+struct PavanAeroBody {
+    reference_area: f64;
+    cd0: f64;
+    aspect_ratio: f64;
+    oswald_efficiency: f64;
+    chord: f64;
+}
+
+# Puts these five at `out`. Returns PAVAN_ERR_NONE.
+fn pavan_aero_body_new(out: *PavanAeroBody, reference_area: f64, cd0: f64, aspect_ratio: f64, oswald_efficiency: f64,
+  chord: f64): i64 {
+    out.reference_area = reference_area;
+    out.cd0 = cd0;
+    out.aspect_ratio = aspect_ratio;
+    out.oswald_efficiency = oswald_efficiency;
+    out.chord = chord;
+    return PAVAN_ERR_NONE;
+}
+
+# A typical light aircraft, of the Cessna 172's class.
+fn pavan_aero_body_light_aircraft(out: *PavanAeroBody): i64 {
+    return pavan_aero_body_new(out, 16.2, 0.027, 7.5, 0.8, 1.5);
+}
+
+# A high-performance glider.
+fn pavan_aero_body_glider(out: *PavanAeroBody): i64 {
+    return pavan_aero_body_new(out, 9.5, 0.01, 23.0, 0.9, 0.8);
+}
+
+# The wing's lift-curve slope (1/rad): Helmbold's, of a thin airfoil's 2π. 4.83 for the light aircraft, 5.76 for the
+# glider.
+#must_use
+fn pavan_aero_body_lift_curve_slope(b: *PavanAeroBody): f64 {
+    return pavan_finite_wing_lift_slope(_PAVAN_TAU, b.aspect_ratio);
+}
+
+# Puts at `out` the force on the body at a speed (m/s), a geopotential altitude (m) and an angle of attack (rad):
+# C_L = C_Lα sin α, C_D by the polar, and no moment. Returns PAVAN_ERR_NONE.
+fn pavan_aero_body_compute_forces(out: *PavanAeroForce, b: *PavanAeroBody, velocity: f64, altitude: f64,
+  angle_of_attack_rad: f64): i64 {
+    var rho: f64 = pavan_standard_density(altitude);
+    var s: f64 = _pavan_sin(angle_of_attack_rad);
+    var cl: f64 = pavan_aero_body_lift_curve_slope(b) * s;
+    var cd: f64 = pavan_drag_coefficient(b.cd0, cl, b.aspect_ratio, b.oswald_efficiency);
+    var qs: f64 = pavan_dynamic_pressure(rho, velocity) * b.reference_area;
+    out.lift = qs * cl;
+    out.drag = qs * cd;
+    out.moment = 0.0;
+    return PAVAN_ERR_NONE;
+}
+
+# Appends the body's JSON, as serde_json writes 1.1.1's AeroBody.
+fn pavan_aero_body_to_json(b: *PavanAeroBody, out: *PavanBuf): i64 {
+    return _pavan_json_put_record(out, b, "reference_area\0cd0\0aspect_ratio\0oswald_efficiency\0chord\0");
+}
+
+# Reads one from the `n` bytes at `p`.
+fn pavan_aero_body_from_json(b: *PavanAeroBody, p, n, err: *PavanError): i64 {
+    return _pavan_json_read_record(b, "reference_area\0cd0\0aspect_ratio\0oswald_efficiency\0chord\0", p, n, err);
+}

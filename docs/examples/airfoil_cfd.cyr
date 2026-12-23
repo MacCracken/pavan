@@ -1,0 +1,81 @@
+# airfoil_cfd.cyr — the settled lift of NACA 0012 at 5° on pravash's grid, beside the panel method's.
+#
+# pavan's cfd bundle stands on pravash 2.0.1, so a program names both:
+#
+#   cyrius deps --features cfd && cyrius run docs/examples/airfoil_cfd.cyr
+
+include "lib/thread.cyr"
+include "lib/pravash.cyr"
+include "dist/pavan.cyr"
+include "dist/pavan-cfd.cyr"
+
+fn say(name, x: f64): i64 {
+    var text[64];
+    print(name, strlen(name));
+    print(": ", 2);
+    print(&text, fmt_float_fixed_buf(load64(&x), &text, 3));
+    println("");
+    return 0;
+}
+
+# Prints what went wrong, and frees it.
+fn failed(err: *PavanError): i64 {
+    var text: PavanBuf;
+    pavan_buf_init(&text, 0);
+    if (pavan_error_display(err, &text) == PAVAN_ERR_NONE) { print(text.ptr, text.len); }
+    println("");
+    pavan_buf_drop(&text);
+    pavan_error_drop(err);
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    var alpha: f64 = 0.08726646259971647;                          # 5°
+    var profile: PavanNacaProfile;
+    pavan_naca0012(&profile);
+
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    var panels: PavanBuf;
+    var flow: PavanPanelSolution;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    pavan_buf_init(&panels, 0);
+    pavan_panel_solution_init(&flow);
+    if (pavan_naca_surface_coordinates(&profile, 60, &upper, &lower) != PAVAN_ERR_NONE) { return 1; }
+    if (pavan_panels_from_surface(&panels, &upper, &lower) != PAVAN_ERR_NONE) { return 1; }
+    if (pavan_panel_solve(&flow, &panels, alpha, &err) != PAVAN_ERR_NONE) { return failed(&err); }
+    say("lift coefficient without friction", flow.cl);
+
+    var config: PavanAirfoilCfdConfig;
+    pavan_airfoil_cfd_config_default_for(&config, 50.0, 0.0);
+    config.grid_nx = 60;                                           # coarse, to be quick
+    config.grid_ny = 30;
+    config.domain_width = 6.0;
+    config.domain_height = 3.0;
+    config.angle_of_attack_rad = alpha;
+    var cfd: PavanAirfoilCfd;
+    if (pavan_airfoil_cfd_new(&cfd, &profile, &config, &err) != PAVAN_ERR_NONE) { return failed(&err); }
+    var history: PavanBuf;
+    pavan_buf_init(&history, 0);
+    if (pavan_airfoil_cfd_run(&cfd, 250, &history, &err) != PAVAN_ERR_NONE) { return failed(&err); }
+    var last: PavanCfdSnapshot;
+    pavan_airfoil_cfd_snapshot(&cfd, &last);
+    say("on the grid, after 250 steps", last.cl);
+    say("drag coefficient", last.cd);
+    say("seconds simulated", last.time);
+
+    pavan_buf_drop(&history);
+    pavan_airfoil_cfd_drop(&cfd);
+    pavan_panel_solution_drop(&flow);
+    pavan_buf_drop(&panels);
+    pavan_buf_drop(&lower);
+    pavan_buf_drop(&upper);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

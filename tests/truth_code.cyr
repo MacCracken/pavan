@@ -1,0 +1,244 @@
+# truth_code.cyr — every function of pavan behind its number in scripts/oracle/exact.py, for tests/truth.cyr, which the
+# accuracy gate runs, and tests/pavan.fcyr.
+include "lib/thread.cyr"
+include "lib/pravash.cyr"
+include "src/constants_data.cyr"
+include "src/mathx.cyr"
+include "src/numtext.cyr"
+include "src/owned.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/json.cyr"
+include "src/atmosphere.cyr"
+include "src/coefficients.cyr"
+include "src/forces.cyr"
+include "src/airfoil.cyr"
+include "src/boundary.cyr"
+include "src/wind.cyr"
+include "src/vehicle.cyr"
+include "src/compressible.cyr"
+include "src/propulsion.cyr"
+include "src/stability.cyr"
+include "src/bridge.cyr"
+include "src/linsolve.cyr"
+include "src/panel.cyr"
+include "src/vlm.cyr"
+include "src/soorat.cyr"
+include "src/cfd.cyr"
+
+# One-valued functions, by their numbers.
+fn truth_scalar(id, x: *f64): f64 {
+    var a: f64 = x[0];
+    var b: f64 = x[1];
+    var c: f64 = x[2];
+    var d: f64 = x[3];
+    var e: f64 = x[4];
+    if (id == 1) { return pavan_standard_temperature(a); }
+    if (id == 2) { return pavan_standard_pressure(a); }
+    if (id == 3) { return pavan_standard_density(a); }
+    if (id == 4) { return pavan_dynamic_pressure(a, b); }
+    if (id == 5) { return pavan_speed_of_sound(a); }
+    if (id == 6) { return pavan_mach_number(a, b); }
+    if (id == 7) { return pavan_pressure_altitude(a); }
+    if (id == 8) { return pavan_geopotential_altitude(a); }
+    if (id == 9) { return pavan_geometric_altitude(a); }
+    if (id == 10) { return pavan_lift_coefficient_thin_airfoil(a); }
+    if (id == 11) { return pavan_finite_wing_lift_slope(a, b); }
+    if (id == 12) { return pavan_drag_coefficient(a, b, c, d); }
+    if (id == 13) { return pavan_lift_to_drag_ratio(a, b); }
+    if (id == 14) { return pavan_max_lift_to_drag_ratio(a, b, c); }
+    if (id == 15) { return pavan_cl_at_max_ld(a, b, c); }
+    if (id == 16) { return pavan_lift(a, b, c); }
+    if (id == 17) { return pavan_drag(a, b, c); }
+    if (id == 18) { return pavan_reynolds_number(a, b, c, d); }
+    if (id == 19) { return pavan_air_dynamic_viscosity(a); }
+    if (id == 22) { return pavan_blasius_thickness(a, b); }
+    if (id == 23) { return pavan_turbulent_thickness(a, b); }
+    if (id == 24) { return pavan_skin_friction_laminar(a); }
+    if (id == 25) { return pavan_skin_friction_turbulent(a); }
+    if (id == 28) { return pavan_log_wind_profile(a, b, c, d); }
+    if (id == 29) { return pavan_power_law_wind_profile(a, b, c, d); }
+    if (id == 30) { return pavan_wind_chill(a, b); }
+    if (id == 40) { return pavan_isentropic_temperature_ratio(a, b); }
+    if (id == 41) { return pavan_isentropic_pressure_ratio(a, b); }
+    if (id == 42) { return pavan_isentropic_density_ratio(a, b); }
+    if (id == 43) { return pavan_isentropic_area_ratio(a, b); }
+    if (id == 45) { return pavan_normal_shock_mach(a, b); }
+    if (id == 46) { return pavan_normal_shock_pressure_ratio(a, b); }
+    if (id == 47) { return pavan_normal_shock_temperature_ratio(a, b); }
+    if (id == 48) { return pavan_normal_shock_density_ratio(a, b); }
+    if (id == 49) { return pavan_normal_shock_total_pressure_ratio(a, b); }
+    if (id == 50) { return pavan_max_deflection_angle(a, b); }
+    if (id == 52) { return pavan_oblique_shock_mach(a, b, c, d); }
+    if (id == 53) { return pavan_prandtl_meyer_angle(a, b); }
+    if (id == 55) { return pavan_fanno_parameter(a, b); }
+    if (id == 56) { return pavan_fanno_temperature_ratio(a, b); }
+    if (id == 57) { return pavan_fanno_pressure_ratio(a, b); }
+    if (id == 58) { return pavan_rayleigh_temperature_ratio(a, b); }
+    if (id == 59) { return pavan_rayleigh_pressure_ratio(a, b); }
+    if (id == 60) { return pavan_rayleigh_total_temperature_ratio(a, b); }
+    if (id == 70) { return pavan_jet_thrust_at_altitude(a, b, c); }
+    if (id == 71) { return pavan_jet_fuel_flow(a, b); }
+    if (id == 72) { return pavan_jet_specific_range(a, b, c); }
+    if (id == 73) { return pavan_piston_power_at_altitude(a, b); }
+    if (id == 74) { return pavan_advance_ratio(a, b, c); }
+    if (id == 75) { return pavan_propeller_efficiency(a, b, c); }
+    if (id == 76) { return pavan_propeller_thrust(a, b, c); }
+    if (id == 77) { return pavan_ideal_propeller_thrust(a, b, c, d); }
+    if (id == 78) { return pavan_froude_efficiency_at_density(a, b, c, d); }
+    if (id == 79) { return pavan_froude_efficiency(a, b, c); }
+    if (id == 90) { return pavan_neutral_point(a, b, c); }
+    if (id == 92) { return pavan_cm_alpha(a, b, c, d, e, x[5], x[6]); }
+    if (id == 93) { return pavan_flap_effectiveness(a); }
+    if (id == 94) { return pavan_elevator_effectiveness(a, b, c, d); }
+    if (id == 101) { return pavan_flow_to_reynolds(a, b, c, d); }
+    if (id == 102) { return pavan_flow_to_aeroacoustic_power_db(a, b, c, d, e); }
+    if (id == 103) { return pavan_mach_to_shock_noise_db(a); }
+    if (id == 104) { return pavan_stagnation_to_heat_flux(a, b, c); }
+    if (id == 105) { return pavan_mach_to_stagnation_temperature(a, b); }
+    if (id == 106) { return pavan_skin_friction_to_heat_flux(a, b, c, d, e); }
+    return _pavan_nan();
+}
+
+# What the solvers' rows build up: a section's two surfaces, and the last solutions.
+var TRUTH_UPPER = PavanBuf { 0, 0, 0, 0 };
+var TRUTH_LOWER = PavanBuf { 0, 0, 0, 0 };
+var TRUTH_PANELS = PavanBuf { 0, 0, 0, 0 };
+var TRUTH_SECTION = PavanPanelSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0 };
+var TRUTH_WING = PavanVlmSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+# Row 119 starts a section, and row 118 adds a point to its upper or lower surface; 120 solves it, and 121 gives four of
+# the pressure coefficients. Row 130 solves a wing, 131 gives four of its circulations and 132 of its strips' lifts.
+fn truth_solver(id, x: *f64, r: *f64): i64 {
+    if (id == 118) {
+        if (x[0] == 0.0) { return _pavan_buf_append(&TRUTH_UPPER, x + 1, 1, 16); }
+        return _pavan_buf_append(&TRUTH_LOWER, x + 1, 1, 16);
+    }
+    if (id == 119) {
+        TRUTH_UPPER.len = 0;
+        TRUTH_LOWER.len = 0;
+        return 0;
+    }
+    if (id == 120) {
+        var e = pavan_panels_from_surface(&TRUTH_PANELS, &TRUTH_UPPER, &TRUTH_LOWER)
+        | pavan_panel_solve(&TRUTH_SECTION, &TRUTH_PANELS, x[0], 0);
+        memcpy(r, &TRUTH_SECTION, 32);
+        return e;
+    }
+    if (id == 129) {
+        return pavan_biot_savart_segment(r, x, x + 3, x + 6);
+    }
+    if (id == 130) {
+        var wing: PavanWingGeometry;
+        memcpy(&wing, x, 48);
+        wing.n_span = f64_to(x[6]);
+        wing.n_chord = f64_to(x[7]);
+        var e = pavan_vlm_generate_panels(&TRUTH_PANELS, &wing)
+        | pavan_vlm_solve(&TRUTH_WING, &TRUTH_PANELS, &wing, x[8], x[9], 0);
+        memcpy(r, &TRUTH_WING, 32);
+        return e;
+    }
+    var from: PavanBuf;
+    pavan_buf_init(&from, 0);
+    if (id == 121) { memcpy(&from, &TRUTH_SECTION + offsetof(PavanPanelSolution, cp), sizeof(PavanBuf)); }
+    if (id == 131) { memcpy(&from, &TRUTH_WING + offsetof(PavanVlmSolution, circulation), sizeof(PavanBuf)); }
+    if (id == 132) { memcpy(&from, &TRUTH_WING + offsetof(PavanVlmSolution, span_cl), sizeof(PavanBuf)); }
+    var k = f64_to(x[0]);
+    var i = 0;
+    while (k >= 0 && k < from.len && i < 4 && k + i < from.len) {
+        r[i] = load64(from.ptr + 8 * (k + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The others: 4 values at `r`.
+fn truth_record(id, x: *f64, r: *f64): i64 {
+    var force: PavanAeroForce;
+    var wind: PavanWindField;
+    var body: PavanAeroBody;
+    var engine: PavanPropulsion;
+    var thrust: PavanThrustResult;
+    var stable: PavanLongitudinalStability;
+    var trimmed: PavanTrimSolution;
+    var e = 0;
+    if (id == 20) {
+        e = pavan_compute_aero_force(&force, x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
+        memcpy(r, &force, 24);
+    } elif (id == 21) {
+        var cl, cd = pavan_body_to_wind(x[0], x[1], x[2]);
+        r[0] = cl;
+        r[1] = cd;
+    } elif (id == 26) {
+        e = pavan_wind_from_speed_direction(&wind, x[0], x[1]);
+        memcpy(r, &wind, 24);
+    } elif (id == 27) {
+        memcpy(&wind, x, 24);
+        r[0] = pavan_wind_speed(&wind);
+    } elif (id == 31) {
+        pavan_aero_body_new(&body, x[3], x[4], x[5], x[6], 1.0);
+        e = pavan_aero_body_compute_forces(&force, &body, x[0], x[1], x[2]);
+        memcpy(r, &force, 24);
+    } elif (id == 44) {
+        e = pavan_mach_from_area_ratio(r, x[0], x[1], x[2] != 0.0, 0);
+    } elif (id == 51) {
+        e = pavan_oblique_shock_angle(r, x[0], x[1], x[2], x[3] != 0.0, 0);
+    } elif (id == 54) {
+        e = pavan_mach_from_prandtl_meyer(r, x[0], x[1], 0);
+    } elif (id == 80) {
+        pavan_propulsion_jet(&engine, x[0], x[1]);
+        e = pavan_compute_thrust(&thrust, &engine, 100.0, x[2], 0);
+        memcpy(r, &thrust, 24);
+    } elif (id == 81) {
+        pavan_propulsion_propeller(&engine, x[0], x[1], x[2]);
+        e = pavan_compute_thrust(&thrust, &engine, x[3], x[4], 0);
+        memcpy(r, &thrust, 24);
+    } elif (id == 91) {
+        e = pavan_longitudinal_stability_new(&stable, x[0], x[1], x[2]);
+        memcpy(r, &stable, 16);
+    } elif (id == 95 || id == 96) {
+        if (id == 95) {
+            e = pavan_trim(&trimmed, x[0], x[1], x[2], x[3], x[4], 0);
+        } else {
+            e = pavan_trim_at_speed(&trimmed, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 0);
+        }
+        r[0] = trimmed.alpha_rad;
+        r[1] = trimmed.elevator_rad;
+        r[2] = trimmed.cm_residual;
+    } elif (id == 100) {
+        r[0] = pavan_cp_to_lift_per_span(x, x + 3, x + 6, 3, x[9]);
+    } elif (id == 110) {
+        var profile: PavanNacaProfile;
+        pavan_naca_new(&profile, x[0], x[1], x[2]);
+        e = truth_airfoil(&profile, f64_to(x[3]), f64_to(x[4]), r);
+    } elif (id == 133) {
+        var mesh: PavanBlMeshParams;
+        pavan_bl_mesh_params(&mesh, x[0], x[1], x[2], x[3], x[4]);
+        r[0] = mesh.first_cell_height;
+        r[1] = f64_from(mesh.bl_cells);
+        r[2] = mesh.growth_ratio;
+        r[3] = mesh.bl_thickness;
+    } elif (id >= 118 && id <= 132) {
+        e = truth_solver(id, x, r);
+    } else {
+        r[0] = truth_scalar(id, x);
+    }
+    if (e != 0) { r[0] = _pavan_nan(); }
+    return e;
+}
+
+# Both surfaces' point i of n.
+fn truth_airfoil(profile: *PavanNacaProfile, n, i, r: *f64): i64 {
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    var e = pavan_naca_surface_coordinates(profile, n, &upper, &lower);
+    if (e == 0) {
+        memcpy(r, pavan_point_at(&upper, i), 16);
+        memcpy(r + 2, pavan_point_at(&lower, i), 16);
+    }
+    pavan_buf_drop(&upper);
+    pavan_buf_drop(&lower);
+    return e;
+}

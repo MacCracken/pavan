@@ -1,0 +1,44 @@
+# lib_bench.cyr — what the benches share. Each is one of 1.1.1's criterion benches under its name, with its arguments.
+
+const WINDOWS = 15;                       # the least of these is the figure to read on a busy host
+
+# The arguments of the function timed, in memory as black_box puts criterion's, and what came back.
+var A: i64[9];
+var sink = 0;
+
+# Sets argument i.
+fn arg(i, x: f64): i64 {
+    A[i] = load64(&x);
+    return 0;
+}
+
+# What stands for no function: its time is the harness's.
+fn nothing(): i64 {
+    return 0;
+}
+
+# Times WINDOWS windows of `calls` calls of `f`, with the arguments in A. fncall8 passes the ones f has.
+fn measure(name, f, calls): i64 {
+    var b = bench_new(name);
+    var w = 0;
+    while (w < WINDOWS) {
+        var i = 0;
+        bench_batch_start(b);
+        while (i < calls) {
+            sink = sink ^ fncall8(f, A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7]);
+            i = i + 1;
+        }
+        bench_batch_stop(b, calls);
+        w = w + 1;
+    }
+    bench_report(b);
+    return 0;
+}
+
+# The same for a function of up to three f64s.
+fn scalar(name, f, x: f64, y: f64, z: f64): i64 {
+    arg(0, x);
+    arg(1, y);
+    arg(2, z);
+    return measure(name, f, 16384);
+}

@@ -1,0 +1,292 @@
+# performance.tcyr — propulsion, stability and trim: values from momentum theory and thin-airfoil theory, 1.1.1's tests,
+# and the inputs they refuse.
+
+include "tests/lib.cyr"
+
+const P150 = 150000.0;                         # the propeller's shaft power (W): 201 hp, on a disc 2 m across
+
+# rust src/propulsion.rs: the pieces
+fn test_engines() {
+    test_group("jets");
+    same(pavan_jet_thrust_at_altitude(50000.0, 0.0, 0.7), 50000.0, "the static thrust at sea level");
+    near(pavan_jet_thrust_at_altitude(50000.0, 10000.0, 1.0), 50000.0 * 0.336903, 0.05, "σ times it for a turbojet");
+    assert(pavan_jet_thrust_at_altitude(50000.0, 10000.0, 0.7) > pavan_jet_thrust_at_altitude(50000.0, 10000.0, 1.0),
+      "a turbofan loses less");
+    assert(pavan_jet_thrust_at_altitude(50000.0, 100000.0, 1.0) > 0.0, "a little is left at 100 km");
+    near(pavan_jet_fuel_flow(0.00002, 40000.0), 0.8, 0.0000000000000003, "TSFC · T");
+    near(pavan_jet_specific_range(250.0, 0.00002, 40000.0), 312.5, 0.0000000000002, "V over that");
+    same(pavan_jet_specific_range(250.0, 0.00002, 0.0), 0.0, "0 without thrust");
+
+    test_group("piston engines, by Gagg and Ferrar");
+    same(pavan_piston_power_at_altitude(1.0, 0.0), 1.0, "all of it at sea level");
+    near(pavan_piston_power_at_altitude(1.0, 1524.0), 0.843349, 0.0000005, "84.3 % at 5000 ft");
+    near(pavan_piston_power_at_altitude(1.0, 3048.0), 0.703841, 0.0000005, "70.4 % at 10 000 ft");
+    near(pavan_piston_power_at_altitude(1.0, 10000.0), 0.249076, 0.0000005, "24.9 % at 10 km");
+    assert(pavan_piston_power_at_altitude(1.0, -500.0) > 1.0, "more below sea level");
+    assert(pavan_piston_power_at_altitude(1.0, 16800.0) > 0.0, "something at 16.8 km");
+    same(pavan_piston_power_at_altitude(1.0, 17000.0), 0.0, "nothing at 17");
+    is_nan(pavan_piston_power_at_altitude(1.0, NAN), "a NaN altitude");
+
+    test_group("propellers");
+    same(pavan_advance_ratio(50.0, 40.0, 2.0), 0.625, "V/(nD)");
+    same(pavan_advance_ratio(0.0, 40.0, 2.0), 0.0, "0 at rest");
+    same(pavan_advance_ratio(50.0, 40.0, 0.0), 0.0, "and without a diameter");
+    near(pavan_propeller_efficiency(0.2, 0.85, 5.0), 0.5373, 0.00005, "0.85 (1 − 1/e)");
+    assert(pavan_propeller_efficiency(1.0, 0.85, 5.0) > pavan_propeller_efficiency(0.5, 0.85, 5.0), "it grows with J");
+    near(pavan_propeller_efficiency(10.0, 0.85, 5.0), 0.85, 0.0000000000000002, "to the greatest");
+    same(pavan_propeller_efficiency(0.0, 0.85, 5.0), 0.0, "0 at rest");
+    same(pavan_propeller_efficiency(-1.0, 0.85, 5.0), 0.0, "or backwards");
+    near(pavan_propeller_thrust(P150, 0.8, 50.0), 2400.0, 0.0000000000005, "ηP/V");
+    same(pavan_propeller_thrust(P150, 0.0, 50.0), 0.0, "0 without efficiency");
+    same(pavan_propeller_thrust(P150, 0.8, 0.0), 0.0, "and at rest");
+    return 0;
+}
+
+var SPEEDS: f64[6] = { 1.0, 5.0, 20.0, 50.0, 80.0, 200.0 };
+
+# rust src/propulsion.rs: momentum theory
+fn test_momentum_theory() {
+    test_group("the ideal propeller");
+    var rest: f64 = pavan_ideal_propeller_thrust(P150, 0.0, PI, 1.225);
+    near(rest, 5573.989655, 0.0000005, "(2ρA P²)^⅓ at rest");
+    near(pavan_ideal_propeller_thrust(P150, 10.0, PI, 1.225), 4887.517574, 0.0000005, "at 10 m/s");
+    near(pavan_ideal_propeller_thrust(P150, 20.0, PI, 1.225), 4227.649735, 0.0000005, "at 20");
+    near(pavan_ideal_propeller_thrust(P150, 50.0, PI, 1.225), 2670.198059, 0.0000005, "at 50");
+    var i = 0;
+    while (i < 6) {
+        var v: f64 = SPEEDS[i];
+        var rho: f64 = 1.225;
+        while (rho > 0.4) {
+            var t: f64 = pavan_ideal_propeller_thrust(P150, v, PI, rho);
+            near(t * v / P150, pavan_froude_efficiency_at_density(t, v, PI, rho), 0.000000000000001, "is Froude's");
+            rho = rho - 0.8123;
+        }
+        i = i + 1;
+    }
+    near(pavan_ideal_propeller_thrust(P150, 10000.0, PI, 1.225) / 15.0, 1.0, 0.0000001, "P/V when fast");
+    var fast: f64 = 10000000000000000000000000000000000000000.0;
+    near(pavan_ideal_propeller_thrust(P150, fast, PI, 1.225) * fast / P150, 1.0, 0.000000000000001, "very fast");
+    same(pavan_ideal_propeller_thrust(P150, INFINITY, PI, 1.225), 0.0, "and none at no end of speed");
+    same(pavan_ideal_propeller_thrust(P150, -5.0, PI, 1.225), rest, "backwards is at rest");
+    near(pavan_ideal_propeller_thrust(P150, 0.0, PI, 0.909122) / rest, 0.905375, 0.0000005, "less in thin air");
+    assert(pavan_ideal_propeller_thrust(0.000000000000000000000000000001, 0.0, PI, 1.225) > 0.0, "a very small one");
+    same(pavan_ideal_propeller_thrust(0.0, 10.0, PI, 1.225), 0.0, "0 without power");
+    same(pavan_ideal_propeller_thrust(-1.0, 10.0, PI, 1.225), 0.0, "with a negative one");
+    same(pavan_ideal_propeller_thrust(P150, 10.0, 0.0, 1.225), 0.0, "without a disc");
+    same(pavan_ideal_propeller_thrust(P150, 10.0, PI, 0.0), 0.0, "or air");
+    is_nan(pavan_ideal_propeller_thrust(NAN, 10.0, PI, 1.225), "a NaN power");
+    is_nan(pavan_ideal_propeller_thrust(P150, NAN, PI, 1.225), "or speed");
+    test_group("the Froude efficiency");
+    near(pavan_froude_efficiency(2400.0, 50.0, PI), 0.89916, 0.000005, "2/(1 + √(1 + T/qA))");
+    near(pavan_froude_efficiency_at_density(2400.0, 50.0, PI, pavan_standard_density(10000.0)), 0.77668, 0.000005,
+      "lower at 10 km");
+    same(pavan_froude_efficiency(2400.0, 50.0, 0.0), 0.0, "0 without a disc");
+    same(pavan_froude_efficiency(2400.0, 0.0, PI), 0.0, "at rest");
+    same(pavan_froude_efficiency_at_density(2400.0, 50.0, 1.0, 0.0), 0.0, "or without air");
+    return 0;
+}
+
+# rust src/propulsion.rs: compute_thrust
+fn test_systems() {
+    test_group("a jet");
+    var jet: PavanPropulsion;
+    var prop: PavanPropulsion;
+    var r: PavanThrustResult;
+    pavan_propulsion_jet(&jet, 50000.0, 0.00002);
+    pavan_propulsion_propeller(&prop, P150, 0.85, 2.0);
+    assert_eq(pavan_compute_thrust(&r, &jet, 250.0, 10000.0, 0), 0, "at 10 km");
+    same(r.thrust, pavan_jet_thrust_at_altitude(50000.0, 10000.0, 0.7), "a turbofan's thrust");
+    same(r.fuel_flow, pavan_jet_fuel_flow(0.00002, r.thrust), "its fuel flow");
+    same(r.efficiency, 1.0, "and no efficiency modelled");
+
+    test_group("a propeller, slow");
+    pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0);
+    near(r.thrust, 5573.989655, 0.0005, "the ideal thrust at rest");
+    same(r.efficiency, 0.0, "does no work");
+    var rest: f64 = r.thrust;
+    pavan_compute_thrust(&r, &prop, 0.000001, 0.0, 0);
+    near(r.thrust, rest, 0.001, "nor does it jump when it moves off");
+    pavan_compute_thrust(&r, &prop, -3.0, 0.0, 0);
+    same(r.thrust, rest, "backwards is at rest");
+    pavan_compute_thrust(&r, &prop, 20.0, 0.0, 0);
+    near(r.thrust, 4227.649735, 0.0005, "the ideal thrust bounds it at 20 m/s");
+    var rho: f64 = pavan_standard_density(0.0);
+    near(r.efficiency, pavan_froude_efficiency_at_density(r.thrust, 20.0, PI, rho), 0.000000000000001, "by Froude's");
+
+    test_group("a propeller, cruising");
+    # J = 50/(2500/60 · 2) = 0.6
+    pavan_compute_thrust(&r, &prop, 50.0, 0.0, 0);
+    near(r.efficiency, 0.807681, 0.0000005, "0.85 (1 − e⁻³)");
+    near(r.thrust, 2423.043448, 0.0005, "ηP/V");
+    near(r.fuel_flow, 0.01275, 0.00000000000000001, "8.5e-8 kg/(W·s)");
+    pavan_compute_thrust(&r, &prop, 50.0, 3000.0, 0);
+    near(pavan_piston_power_at_altitude(P150, 3000.0) / P150, 0.707987, 0.0000005, "70.8 % of the power at 3 km");
+    near(r.thrust, 1715.4825, 0.005, "and of the thrust");
+    near(r.fuel_flow, 0.000000085 * pavan_piston_power_at_altitude(P150, 3000.0), 0.00000000000000001, "and fuel");
+    pavan_compute_thrust(&r, &prop, 0.0, 3000.0, 0);
+    near(r.thrust, 4008.774, 0.0005, "at rest there");
+    pavan_compute_thrust(&r, &prop, 50.0, 10000.0, 0);
+    near(r.thrust, 603.521, 0.005, "at 10 km");
+
+    test_group("a propeller falls with speed, under momentum theory");
+    var h: f64 = 0.0;
+    while (h <= 16000.0) {
+        var p: f64 = pavan_piston_power_at_altitude(P150, h);
+        var last: f64 = INFINITY;
+        var falls = 1;
+        var bounded = 1;
+        var v: f64 = 0.0;
+        while (v <= 100.0) {
+            pavan_compute_thrust(&r, &prop, v, h, 0);
+            falls = falls & (r.thrust < last);
+            bounded = bounded & (r.thrust <= pavan_ideal_propeller_thrust(p, v, PI, pavan_standard_density(h)))
+            & (r.efficiency >= 0.0) & (r.efficiency <= 0.85);
+            last = r.thrust;
+            v = v + 1.0;
+        }
+        assert_eq(falls, 1, "falls all the way to 100 m/s");
+        assert_eq(bounded, 1, "and stays under it");
+        h = h + 4000.0;
+    }
+    pavan_compute_thrust(&r, &prop, 50.0, 17000.0, 0);
+    same(r.thrust + r.fuel_flow + r.efficiency, 0.0, "nothing at 17 km");
+    pavan_compute_thrust(&r, &prop, 50.0, INFINITY, 0);
+    same(r.thrust + r.fuel_flow + r.efficiency, 0.0, "or anywhere above");
+    return 0;
+}
+
+# The code that a system's thrust at this speed and altitude gives.
+#must_use
+fn thrust_code(p: *PavanPropulsion, v: f64, h: f64): i64 {
+    var r: PavanThrustResult;
+    return pavan_compute_thrust(&r, p, v, h, 0);
+}
+
+fn test_refused_systems() {
+    test_group("systems that are refused");
+    var p: PavanPropulsion;
+    pavan_propulsion_propeller(&p, P150, 0.8, 0.0);
+    assert_eq(thrust_code(&p, 50.0, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "no diameter");
+    pavan_propulsion_propeller(&p, P150, 1.5, 2.0);
+    assert_eq(thrust_code(&p, 50.0, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "an efficiency above 1");
+    pavan_propulsion_propeller(&p, 0.0, 0.85, 2.0);
+    assert_eq(thrust_code(&p, 50.0, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "no power");
+    pavan_propulsion_jet(&p, 50000.0, -0.00001);
+    assert_eq(thrust_code(&p, 200.0, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "a negative TSFC");
+    pavan_propulsion_jet(&p, 0.0, 0.00002);
+    assert_eq(thrust_code(&p, 250.0, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "no thrust");
+    pavan_propulsion_jet(&p, 50000.0, 0.00002);
+    assert_eq(thrust_code(&p, 200.0, NAN), PAVAN_ERR_INVALID_ALTITUDE, "a jet at a NaN altitude");
+    pavan_propulsion_propeller(&p, P150, 0.85, 2.0);
+    assert_eq(thrust_code(&p, 50.0, NAN), PAVAN_ERR_INVALID_ALTITUDE, "a propeller there");
+    assert_eq(thrust_code(&p, NAN, 0.0), PAVAN_ERR_INVALID_VELOCITY, "at a NaN speed");
+    assert_eq(thrust_code(&p, INFINITY, 0.0), PAVAN_ERR_INVALID_VELOCITY, "an endless one");
+    assert_eq(thrust_code(&p, NEG_INFINITY, 0.0), PAVAN_ERR_INVALID_VELOCITY, "or that backwards");
+    return 0;
+}
+
+# rust src/stability.rs: stability
+fn test_stability() {
+    test_group("the neutral point and the static margin");
+    near(pavan_neutral_point(5.0, -0.5, 0.25), 0.35, 0.0000000000000001, "x_ref − C_mα/C_Lα");
+    same(pavan_neutral_point(0.0, -0.5, 0.25), 0.25, "x_ref without lift");
+    near(pavan_static_margin(0.35, 0.25), 0.1, 0.0000000000000001, "stable");
+    near(pavan_static_margin(0.25, 0.35), -0.1, 0.0000000000000001, "unstable");
+    same(pavan_static_margin(0.25, 0.25), 0.0, "neutral");
+    # 5 (0.30 − 0.25) − 0.9 · 0.7 · 4 (1 − 0.4)
+    near(pavan_cm_alpha(5.0, 0.25, 0.3, 0.7, 4.0, 0.9, 0.4), -1.262, 0.0000000000000005, "a wing and a tail");
+    near(pavan_cm_alpha(5.0, 0.25, 0.3, 0.0, 0.0, 0.0, 0.0), 0.25, 0.0000000000000003, "a wing alone is unstable");
+    var x: f64 = 0.2;
+    while (x < 0.36) {
+        # 0.25 + 0.9 · 0.7 · 4/5 · 0.6, wherever the centre of gravity is
+        var np: f64 = pavan_neutral_point(5.0, pavan_cm_alpha(5.0, 0.25, x, 0.7, 4.0, 0.9, 0.4), x);
+        near(np, 0.5524, 0.0000000000000005, "the neutral point stays");
+        near(pavan_static_margin(np, x), 0.5524 - x, 0.0000000000000005, "and the margin moves");
+        x = x + 0.05;
+    }
+    var s: PavanLongitudinalStability;
+    pavan_longitudinal_stability_new(&s, 5.0, -1.262, 0.3);
+    near(s.neutral_point, 0.5524, 0.0000000000000002, "a record's neutral point");
+    near(s.static_margin, 0.2524, 0.0000000000000001, "margin");
+    same(s.cl_alpha, 5.0, "lift slope");
+    same(s.cm_alpha, -1.262, "and moment slope");
+    pavan_longitudinal_stability_new(&s, 0.0, -0.5, 0.3);
+    same(s.neutral_point, 0.3, "the centre of gravity without lift");
+    same(s.static_margin, 0.0, "and no margin");
+
+    test_group("flaps, by thin-airfoil theory");
+    near(pavan_flap_effectiveness(0.25), 1.0 / 3.0 + 0.27566444771089604, 0.0000000000000002, "for a quarter");
+    near(pavan_flap_effectiveness(0.5), 0.5 + 0.3183098861837907, 0.0000000000000002, "½ + 1/π for a half");
+    same(pavan_flap_effectiveness(0.0), 0.0, "none");
+    same(pavan_flap_effectiveness(1.0), 1.0, "all");
+    assert(pavan_flap_effectiveness(0.3) > pavan_flap_effectiveness(0.1), "more for more");
+    near(pavan_elevator_effectiveness(4.0, 0.25, 0.7, 0.9), -1.534674, 0.0000005, "−η V_H C_Lα τ");
+    return 0;
+}
+
+# A surface's code.
+#must_use
+fn surface_code(chord: f64, start: f64, end: f64, most: f64): i64 {
+    var s: PavanControlSurface;
+    return pavan_control_surface_new(&s, chord, start, end, most, 0);
+}
+
+# rust src/stability.rs: control surfaces and trim
+fn test_control() {
+    test_group("control surfaces");
+    var s: PavanControlSurface;
+    assert_eq(pavan_control_surface_new(&s, 0.25, 0.3, 0.9, rad(25.0), 0), 0, "an aileron");
+    same(s.chord_fraction, 0.25, "its chord");
+    same(s.span_start, 0.3, "start");
+    same(s.span_end, 0.9, "end");
+    same(s.max_deflection_rad, rad(25.0), "and travel");
+    assert_eq(surface_code(1.0, 0.0, 1.0, 0.0), 0, "a flying tail");
+    assert_eq(surface_code(0.0, 0.3, 0.9, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "no chord");
+    assert_eq(surface_code(1.2, 0.3, 0.9, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "too much");
+    assert_eq(surface_code(NAN, 0.3, 0.9, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "a NaN");
+    assert_eq(surface_code(0.25, 0.9, 0.3, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "the ends swapped");
+    assert_eq(surface_code(0.25, 0.5, 0.5, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "the same");
+    assert_eq(surface_code(0.25, -0.1, 0.9, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "past the root");
+    assert_eq(surface_code(0.25, 0.3, 1.1, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "past the tip");
+    assert_eq(surface_code(0.25, NAN, 0.9, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "a NaN end");
+    assert_eq(surface_code(0.25, 0.3, 0.9, -0.1), PAVAN_ERR_INVALID_ANGLE, "a negative travel");
+    assert_eq(surface_code(0.25, 0.3, 0.9, 1.6), PAVAN_ERR_INVALID_ANGLE, "past 90°");
+    assert_eq(surface_code(0.25, 0.3, 0.9, NAN), PAVAN_ERR_INVALID_ANGLE, "a NaN travel");
+    assert_eq(surface_code(0.25, 0.3, 0.9, INFINITY), PAVAN_ERR_INVALID_ANGLE, "an endless one");
+
+    test_group("trim");
+    var t: PavanTrimSolution;
+    assert_eq(pavan_trim(&t, 0.5, 0.05, -1.0, -1.5, 5.0, 0), 0, "a trim");
+    near(t.alpha_rad, 0.1, 0.00000000000000002, "α = C_L/C_Lα");
+    near(t.elevator_rad, -1.0 / 30.0, 0.00000000000000002, "δ = −(0.05 − 0.1)/−1.5");
+    same(t.cl, 0.5, "its C_L");
+    near(t.cm_residual, 0.0, 0.00000000000000002, "no moment left");
+    assert_eq(pavan_trim_at_speed(&t, 10000.0, 60.0, 0.0, 16.2, 0.05, -1.0, -1.5, 5.0, 0), 0, "at 60 m/s");
+    near(t.cl, 0.279947, 0.0000005, "W/(q S)");
+    near(t.alpha_rad, 0.05598947, 0.000000005, "α");
+    assert_eq(pavan_trim(&t, 0.5, 0.0, -1.0, -1.5, 0.0, 0), PAVAN_ERR_COMPUTATION, "no lift slope");
+    assert_eq(pavan_trim(&t, 0.5, 0.0, -1.0, 0.0, 5.0, 0), PAVAN_ERR_COMPUTATION, "no elevator");
+    assert_eq(pavan_trim(&t, NAN, 0.05, -0.5, -1.0, 5.0, 0), PAVAN_ERR_COMPUTATION, "a NaN C_L");
+    assert_eq(pavan_trim(&t, 0.5, 0.05, -0.5, -1.0, NAN, 0), PAVAN_ERR_COMPUTATION, "or slope");
+    assert_eq(pavan_trim_at_speed(&t, 10000.0, 0.0, 0.0, 16.2, 0.0, -1.0, -1.5, 5.0, 0), PAVAN_ERR_INVALID_VELOCITY,
+      "at rest");
+    assert_eq(pavan_trim_at_speed(&t, 10000.0, 60.0, 0.0, 0.0, 0.0, -1.0, -1.5, 5.0, 0), PAVAN_ERR_INVALID_GEOMETRY,
+      "without a wing");
+    assert(pavan_trim_at_speed(&t, 10000.0, 50.0, NAN, 16.0, 0.05, -0.5, -1.0, 5.0, 0) != 0, "at a NaN altitude");
+    near(t.alpha_rad, 0.05598947, 0.000000005, "and the last trim stands");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_engines();
+    test_momentum_theory();
+    test_systems();
+    test_refused_systems();
+    test_stability();
+    test_control();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

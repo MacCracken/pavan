@@ -1,0 +1,204 @@
+# gas_dynamics.tcyr — isentropic flow, shocks, expansions, and flow with friction or heat: NACA Report 1135's tables
+# (https://ntrs.nasa.gov/citations/19930091059), 1.1.1's tests and the inputs they refuse.
+
+include "tests/lib.cyr"
+
+# NACA 1135's table II, supersonic flow of γ = 7/5. For each Mach number: p/p₀, ρ/ρ₀, T/T₀, A/A*, ν (°), and behind a
+# normal shock M₂, p₂/p₁, ρ₂/ρ₁, T₂/T₁ and p₀₂/p₀₁; and half a unit of the last figure printed of each.
+var TABLE: f64[22] = {
+    1.3, 0.3609, 0.4829, 0.7474, 1.066, 6.17, 0.786, 1.805, 1.516, 1.191, 0.9794,
+    1.5, 0.2724, 0.395, 0.6897, 1.176, 11.905, 0.7011, 2.458, 1.862, 1.32, 0.9298
+};
+var ROOM: f64[11] = { 0.0, 0.00005, 0.00005, 0.00005, 0.0005, 0.0005, 0.00005, 0.0005, 0.0005, 0.0005, 0.00005 };
+
+# rust src/compressible.rs: the tests with a table's value
+fn test_tables() {
+    test_group("NACA 1135, table II");
+    var i = 0;
+    while (i < 2) {
+        var row: *f64 = &TABLE + 88 * i;
+        var m: f64 = row[0];
+        near(pavan_isentropic_pressure_ratio(m, G), row[1], ROOM[1], "p/p₀");
+        near(pavan_isentropic_density_ratio(m, G), row[2], ROOM[2], "ρ/ρ₀");
+        near(pavan_isentropic_temperature_ratio(m, G), row[3], ROOM[3], "T/T₀");
+        near(pavan_isentropic_area_ratio(m, G), row[4], ROOM[4], "A/A*");
+        near(deg(pavan_prandtl_meyer_angle(m, G)), row[5], ROOM[5], "ν");
+        near(pavan_normal_shock_mach(m, G), row[6], ROOM[6], "M₂");
+        near(pavan_normal_shock_pressure_ratio(m, G), row[7], ROOM[7], "p₂/p₁");
+        near(pavan_normal_shock_density_ratio(m, G), row[8], ROOM[8], "ρ₂/ρ₁");
+        near(pavan_normal_shock_temperature_ratio(m, G), row[9], ROOM[9], "T₂/T₁");
+        near(pavan_normal_shock_total_pressure_ratio(m, G), row[10], ROOM[10], "p₀₂/p₀₁");
+        i = i + 1;
+    }
+    test_group("exact values at Mach 2");
+    near(pavan_isentropic_temperature_ratio(2.0, G), 5.0 / 9.0, 0.0000000000000003, "T/T₀ = 5/9");
+    near(pavan_isentropic_area_ratio(2.0, G), 1.6875, 0.000000000000003, "A/A* = 27/16");
+    near(pavan_isentropic_pressure_ratio(2.0, G), 0.1278, 0.00005, "p/p₀");
+    near(pavan_isentropic_density_ratio(2.0, G), 0.23, 0.00005, "ρ/ρ₀");
+    near(pavan_isentropic_temperature_ratio(3.0, G), 5.0 / 14.0, 0.0000000000000003, "T/T₀ = 5/14 at Mach 3");
+    near(pavan_normal_shock_mach(2.0, G), 0.5773502691896257, 0.000000000000001, "M₂ = 1/√3");
+    near(pavan_normal_shock_pressure_ratio(2.0, G), 4.5, 0.00000000000001, "p₂/p₁ = 9/2");
+    near(pavan_normal_shock_temperature_ratio(2.0, G), 1.6875, 0.00000000000001, "T₂/T₁ = 27/16");
+    near(pavan_normal_shock_density_ratio(2.0, G), 8.0 / 3.0, 0.00000000000001, "ρ₂/ρ₁ = 8/3");
+    near(pavan_normal_shock_total_pressure_ratio(2.0, G), 0.7209, 0.00005, "p₀₂/p₀₁");
+    near(deg(pavan_prandtl_meyer_angle(2.0, G)), 26.38, 0.005, "ν");
+    return 0;
+}
+
+# rust src/compressible.rs: isentropic flow
+fn test_isentropic() {
+    test_group("isentropic flow");
+    same(pavan_isentropic_temperature_ratio(0.0, G), 1.0, "all is at rest at Mach 0: T");
+    same(pavan_isentropic_pressure_ratio(0.0, G), 1.0, "p");
+    same(pavan_isentropic_density_ratio(0.0, G), 1.0, "ρ");
+    near(pavan_isentropic_temperature_ratio(1.0, G), 5.0 / 6.0, 0.0000000000000003, "T*/T₀ = 5/6");
+    near(pavan_isentropic_pressure_ratio(1.0, G), 0.5283, 0.00005, "p*/p₀");
+    same(pavan_isentropic_area_ratio(1.0, G), 1.0, "the throat");
+    same(pavan_isentropic_area_ratio(0.0, G), INFINITY, "no end of area at rest");
+    near(pavan_isentropic_temperature_ratio(2.0, 1.3), 0.625, 0.0000000000000003, "T/T₀ = 5/8 for γ = 1.3");
+    test_group("the Mach number of an area ratio");
+    var m: f64 = 0.0;
+    assert_eq(pavan_mach_from_area_ratio(&m, 1.6875, G, 1, 0), 0, "supersonic");
+    near(m, 2.0, 0.000000000000005, "Mach 2 at 27/16");
+    assert_eq(pavan_mach_from_area_ratio(&m, 1.33984375, G, 0, 0), 0, "subsonic");
+    near(m, 0.5, 0.000000000000002, "Mach 0.5 at 1.33984375");
+    pavan_mach_from_area_ratio(&m, 1.0, G, 0, 0);
+    same(m, 1.0, "the throat from one side");
+    pavan_mach_from_area_ratio(&m, 1.0, G, 1, 0);
+    same(m, 1.0, "and from the other");
+    pavan_mach_from_area_ratio(&m, 1.00000000001, G, 1, 0);
+    near(m, 1.0000034641, 0.00000000005, "close to it: 1 + √(2(γ+1)(A−1)/4)");
+    m = 7.0;
+    assert_eq(pavan_mach_from_area_ratio(&m, 0.5, G, 0, 0), PAVAN_ERR_INVALID_GEOMETRY, "no ratio is below 1");
+    assert_eq(pavan_mach_from_area_ratio(&m, NAN, G, 1, 0), PAVAN_ERR_INVALID_GEOMETRY, "or a NaN");
+    assert(pavan_mach_from_area_ratio(&m, 2.0, NAN, 1, 0) != 0, "a NaN γ");
+    assert(pavan_mach_from_area_ratio(&m, 2.0, 0.9, 0, 0) != 0, "a γ below 1");
+    same(m, 7.0, "and nothing is written then");
+    return 0;
+}
+
+# A shock's angle in degrees at Mach m1 and a deflection in degrees, or a NaN.
+#must_use
+fn shock(m1: f64, theta: f64, strong): f64 {
+    var beta: f64 = 0.0;
+    if (pavan_oblique_shock_angle(&beta, m1, rad(theta), G, strong, 0) != 0) { return NAN; }
+    return deg(beta);
+}
+
+# rust src/compressible.rs: shocks
+fn test_shocks() {
+    test_group("no shock at or below Mach 1");
+    var m: f64 = 1.0;
+    while (m >= 0.5) {
+        same(pavan_normal_shock_mach(m, G), m, "the Mach number");
+        same(pavan_normal_shock_pressure_ratio(m, G), 1.0, "pressure");
+        same(pavan_normal_shock_temperature_ratio(m, G), 1.0, "temperature");
+        same(pavan_normal_shock_density_ratio(m, G), 1.0, "density");
+        same(pavan_normal_shock_total_pressure_ratio(m, G), 1.0, "and total pressure stay");
+        m = m - 0.5;
+    }
+    m = 1.5;
+    while (m <= 5.0) {
+        assert(pavan_normal_shock_mach(m, G) < 1.0, "it is subsonic behind a normal shock");
+        assert(pavan_normal_shock_total_pressure_ratio(m, G) < 1.0, "and total pressure is lost");
+        m = m + 0.5;
+    }
+    test_group("oblique shocks");
+    near(shock(2.0, 10.0, 0), 39.3139, 0.00005, "weak, Mach 2 and 10°");
+    near(shock(2.0, 20.0, 0), 53.4229, 0.00005, "20°");
+    near(shock(3.0, 10.0, 0), 27.3827, 0.00005, "Mach 3 and 10°");
+    near(shock(5.0, 5.0, 0), 15.0727, 0.00005, "Mach 5 and 5°");
+    near(shock(2.0, 0.05, 0), 30.04, 0.00005, "Mach 2 and 0.05°");
+    near(shock(10.0, 0.05, 0), 5.7696, 0.00005, "Mach 10 and 0.05°");
+    near(shock(2.0, 10.0, 1), 83.7001, 0.00005, "strong, Mach 2 and 10°");
+    near(shock(2.0, 20.0, 1), 74.2701, 0.00005, "20°");
+    near(shock(3.0, 10.0, 1), 86.4083, 0.00005, "Mach 3 and 10°");
+    near(shock(5.0, 5.0, 1), 88.7439, 0.00005, "Mach 5 and 5°");
+    near(shock(2.0, 0.0, 0), 30.0, 0.00000000000001, "the Mach angle for no deflection");
+    near(shock(2.0, 0.0, 1), 90.0, 0.00000000000002, "or a normal shock");
+    near(pavan_oblique_shock_mach(2.0, rad(39.31393184481759), rad(10.0), G), 1.6405, 0.00005, "Mach 1.6405 behind");
+    same(pavan_oblique_shock_mach(2.0, 0.5, 0.5, G), 0.0, "0 for a shock along the wall");
+    var most: f64 = pavan_max_deflection_angle(2.0, G);
+    near(deg(most), 22.9735, 0.00005, "at most 22.97° at Mach 2");
+    near(deg(pavan_max_deflection_angle(1000000.0, G)), 45.5847, 0.00005, "and 45.58° ever: asin 1/γ");
+    same(pavan_max_deflection_angle(0.5, G), 0.0, "none at Mach 0.5");
+    var weak: f64 = 0.0;
+    var strong: f64 = 0.0;
+    pavan_oblique_shock_angle(&weak, 2.0, most, G, 0, 0);
+    pavan_oblique_shock_angle(&strong, 2.0, most, G, 1, 0);
+    near(weak, strong, 0.00000005, "where the two meet");
+    near(deg(weak), 64.669, 0.0005, "at 64.67°");
+
+    test_group("no oblique shock");
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    assert_eq(pavan_oblique_shock_angle(&weak, 2.0, rad(25.0), G, 0, &err), PAVAN_ERR_INVALID_ANGLE, "too far");
+    assert_eq(err.code, PAVAN_ERR_INVALID_ANGLE, "and it says so");
+    assert_eq(pavan_oblique_shock_angle(&weak, 1.0, rad(1.0), G, 1, 0), PAVAN_ERR_INVALID_ANGLE, "at Mach 1");
+    assert_eq(pavan_oblique_shock_angle(&weak, 2.0, -0.1, G, 0, 0), PAVAN_ERR_INVALID_ANGLE, "the other way");
+    assert_eq(pavan_oblique_shock_angle(&weak, 0.5, 0.1, G, 0, 0), PAVAN_ERR_INVALID_VELOCITY, "at Mach 0.5");
+    assert_eq(pavan_oblique_shock_angle(&weak, NAN, 0.1, G, 0, 0), PAVAN_ERR_INVALID_VELOCITY, "a NaN Mach number");
+    assert_eq(pavan_oblique_shock_angle(&weak, 2.0, NAN, G, 0, 0), PAVAN_ERR_INVALID_ANGLE, "a NaN deflection");
+    assert(pavan_oblique_shock_angle(&weak, 2.0, 0.1, 1.0, 0, 0) != 0, "γ = 1");
+    pavan_error_drop(&err);
+    return 0;
+}
+
+# rust src/compressible.rs: expansions
+fn test_expansions() {
+    test_group("Prandtl–Meyer expansions");
+    same(pavan_prandtl_meyer_angle(1.0, G), 0.0, "none at Mach 1");
+    same(pavan_prandtl_meyer_angle(0.5, G), 0.0, "or below");
+    var m: f64 = 0.0;
+    pavan_mach_from_prandtl_meyer(&m, 0.0, G, 0);
+    same(m, 1.0, "Mach 1 for none");
+    pavan_mach_from_prandtl_meyer(&m, pavan_prandtl_meyer_angle(2.5, G), G, 0);
+    near(m, 2.5, 0.000000000000005, "Mach 2.5 back");
+    var fast: f64 = 60.0;
+    while (fast <= 6000.0) {
+        pavan_mach_from_prandtl_meyer(&m, pavan_prandtl_meyer_angle(fast, G), G, 0);
+        near(m / fast, 1.0, 0.000000000001, "and close to the greatest angle");
+        fast = 10.0 * fast;
+    }
+    near(deg(pavan_prandtl_meyer_angle(INFINITY, G)), 130.454, 0.0005, "ν_max is 130.45°");
+    assert_eq(pavan_mach_from_prandtl_meyer(&m, -0.1, G, 0), PAVAN_ERR_INVALID_ANGLE, "no negative angle");
+    assert_eq(pavan_mach_from_prandtl_meyer(&m, 10.0, G, 0), PAVAN_ERR_INVALID_ANGLE, "none past ν_max");
+    assert_eq(pavan_mach_from_prandtl_meyer(&m, NAN, G, 0), PAVAN_ERR_INVALID_ANGLE, "no NaN");
+    assert(pavan_mach_from_prandtl_meyer(&m, 0.5, 1.0, 0) != 0, "and no γ = 1");
+    return 0;
+}
+
+# rust src/compressible.rs: Fanno and Rayleigh flow
+fn test_ducts() {
+    test_group("Fanno flow");
+    same(pavan_fanno_parameter(1.0, G), 0.0, "no length at Mach 1");
+    same(pavan_fanno_temperature_ratio(1.0, G), 1.0, "where T = T*");
+    same(pavan_fanno_pressure_ratio(1.0, G), 1.0, "and p = p*");
+    near(pavan_fanno_parameter(0.5, G), 1.06906, 0.000005, "4fL*/D at Mach 0.5");
+    near(pavan_fanno_parameter(2.0, G), 0.304997, 0.0000005, "and at 2");
+    same(pavan_fanno_parameter(0.0, G), INFINITY, "endless at rest");
+    same(pavan_fanno_pressure_ratio(0.0, G), INFINITY, "as is the pressure");
+    test_group("Rayleigh flow");
+    same(pavan_rayleigh_temperature_ratio(1.0, G), 1.0, "T = T* at Mach 1");
+    same(pavan_rayleigh_pressure_ratio(1.0, G), 1.0, "p = p*");
+    same(pavan_rayleigh_total_temperature_ratio(1.0, G), 1.0, "and T₀ = T₀*");
+    near(pavan_rayleigh_pressure_ratio(2.0, G), 4.0 / 11.0, 0.0000000000000003, "p/p* = 4/11 at 2");
+    near(pavan_rayleigh_total_temperature_ratio(0.5, G), 0.691358, 0.0000005, "T₀/T₀* at 0.5");
+    same(pavan_rayleigh_temperature_ratio(0.0, G), 0.0, "cold at rest");
+    same(pavan_rayleigh_total_temperature_ratio(0.0, G), 0.0, "in all");
+    near(pavan_rayleigh_pressure_ratio(0.0, G), 2.4, 0.0000000000000005, "p/p* = γ + 1 there");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_tables();
+    test_isentropic();
+    test_shocks();
+    test_expansions();
+    test_ducts();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);
