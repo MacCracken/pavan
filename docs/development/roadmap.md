@@ -44,7 +44,7 @@ All criteria met:
 
 ---
 
-## The Cyrius port (unreleased)
+## v2.0.0 — the Cyrius port (2026-12-22)
 
 - [x] Every module, feature, test, bench and example of 1.1.1, on Cyrius 6.7.24
 - [x] Every function within one error limit of its exact value ([ADR 002](../adr/002-accuracy-and-the-error-limit.md)); [differences from Rust](conflicts.md) listed
@@ -79,5 +79,8 @@ pavan computes these models as 1.1.1 did, exactly, but the models are simplified
 
 ## v2.0 criteria
 
-- CFD coefficients validated against panel/VLM and published data
-- Finite-wing vehicle model consistent with the VLM
+Written for 1.1.1, before the port was to be 2.0.0:
+
+- [ ] CFD coefficients validated against panel/VLM and published data. **Not met by 2.0.0**: the CFD is the model of 1.1.1, whose C_l is about half the
+  panel method's, and no published data has been compared. It waits for the better advection above
+- [x] Finite-wing vehicle model consistent with the VLM: its lift slope is within 2 to 6 % of the lattice's

@@ -37,6 +37,9 @@ def run(program, data):
         how = ["qemu-aarch64", program]
     env = dict(os.environ, WINEDEBUG="-all")
     out = subprocess.run(how, input=data, stdout=subprocess.PIPE, env=env, check=True).stdout
+    if how[0] == "wine" and not out:                         # wine lost it, as gates.sh's under_wine says: once more
+        print(f"truth: nothing came from {program} under wine; it was run again", flush=True)
+        out = subprocess.run(how, input=data, stdout=subprocess.PIPE, env=env, check=True).stdout
     if len(out) != len(data) // SLOTS_IN * SLOTS_OUT:
         sys.exit(f"truth: {program} answered {len(out)} bytes for {len(data)}")
     return out

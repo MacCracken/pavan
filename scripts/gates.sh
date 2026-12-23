@@ -12,7 +12,7 @@ OUT=build/gates
 mkdir -p "$OUT"
 export WINEDEBUG=-all
 ulimit -c 0                                                 # no core files from a crash under qemu
-rm -f "$OUT"/*.log "$OUT/failed" "$OUT/deps.before"
+rm -f "$OUT"/*.log "$OUT/failed" "$OUT/lost" "$OUT/deps.before"
 PARTS=("$@")
 fail() { # fail <step> [its log] : steps that run beside others are subshells, so the list is a file
     echo "$1" >> "$OUT/failed"
@@ -47,7 +47,19 @@ step() { # step <name> <pattern its output must have> <command...>
 }
 flag() { case $1 in arm) echo --aarch64 ;; win) echo --win ;; esac; }
 target() { # target <x86|arm|win> <program> : runs it
-    case $1 in x86) "$2" ;; arm) qemu-aarch64 "$2" ;; win) wine "$2" ;; esac
+    case $1 in x86) "$2" ;; arm) qemu-aarch64 "$2" ;; win) under_wine "$2" ;; esac
+}
+# Now and then wine loses all that a program printed and still exits 0, most often on a busy machine. Every program here prints, so such a
+# run says nothing about it: it is run once more, and the gate says so at the end. Any other result stands as it is.
+under_wine() {
+    local rc
+    wine "$1" > "$1.out"; rc=$?
+    if [ $rc -eq 0 ] && [ ! -s "$1.out" ]; then
+        basename "$1" >> "$OUT/lost"
+        wine "$1" > "$1.out"; rc=$?
+    fi
+    cat "$1.out"
+    return $rc
 }
 for tool in qemu-aarch64 wine python3; do
     command -v "$tool" > /dev/null || { echo "gates.sh needs $tool"; exit 2; }
@@ -92,7 +104,8 @@ for t in x86 arm win; do
 done
 step truth ' on 3 target\(s\), .* of K = 16$' python3 -B scripts/oracle/truth.py --table "$OUT/truth-x86" "$OUT/truth-arm" "$OUT/truth-win.exe" &
 wait
-# The same words from each target: what a run under wine lost shows here.
+[ ! -s "$OUT/lost" ] || echo "note    wine lost the output of $(sort "$OUT/lost" | tr '\n' ' ')and ran each again"
+# The same words from each target.
 for f in "$OUT"/test-*-x86.log; do
     for t in arm win; do
         [ ${#PARTS[@]} -eq 0 ] || [ -e "${f%-x86.log}-$t.log" ] || continue       # not one of the steps asked for

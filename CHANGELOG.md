@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-22
+
 pavan is now a Cyrius library ([ADR 001](docs/adr/001-cyrius-port.md)), for Cyrius 6.7.24. Every feature of 1.1.1 is carried over, and its results are
 now held to exact values ([ADR 002](docs/adr/002-accuracy-and-the-error-limit.md)).
 
