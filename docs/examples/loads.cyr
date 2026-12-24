@@ -1,0 +1,76 @@
+# loads.cyr — a wing of 10 m at 60 m/s: the shear force and the bending moment along it, and the stress they put on its
+# spar at the root.
+#
+#   cyrius run docs/examples/loads.cyr
+#
+# The stress is by the beam formula, on plain numbers. A program that has dravya (dist/dravya.cyr) calls its
+# dravya_bending_stress(moment, distance, i) and dravya_shear_stress_beam(shear_force, first_moment, i, width) there.
+
+include "dist/pavan.cyr"
+
+# x to `digits` decimals, and what comes after it.
+fn put(x: f64, digits, after): i64 {
+    var text[64];
+    print(&text, fmt_float_fixed_buf(load64(&x), &text, digits));
+    return print(after, strlen(after));
+}
+
+# Says why a call failed. Returns its code.
+fn fails(err: *PavanError): i64 {
+    var text: PavanBuf;
+    pavan_buf_init(&text, 0);
+    if (pavan_error_display(err, &text) == PAVAN_ERR_NONE) { print(text.ptr, text.len); }
+    println("");
+    pavan_buf_drop(&text);
+    return err.code;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var density: f64 = pavan_standard_density(1000.0);
+    var speed: f64 = 60.0;
+    var err: PavanError;
+    var wing: PavanWingGeometry;
+    var panels: PavanBuf;
+    var flow: PavanVlmSolution;
+    pavan_error_init(&err, 0);
+    pavan_buf_init(&panels, 0);
+    pavan_vlm_solution_init(&flow);
+    pavan_wing_tapered(&wing, 10.0, 1.6, 0.9, 20, 4);
+    wing.twist_tip_rad = -0.03490658503988659;                     # 2° of washout
+
+    var e = pavan_vlm_generate_panels(&panels, &wing);
+    if (e == PAVAN_ERR_NONE) { e = pavan_vlm_solve(&flow, &panels, &wing, 0.08726646259971647, speed, &err); }     # 5°
+    var root: PavanSpanLoad;
+    if (e == PAVAN_ERR_NONE) { e = pavan_vlm_span_load(&root, &flow, &wing, density, speed, 0.0, &err); }
+    if (e != PAVAN_ERR_NONE) { return fails(&err); }
+    println("station (m)  shear (N)  moment (N m)");
+    var y: f64 = 0.0;
+    while (y <= 5.0) {
+        var load: PavanSpanLoad;
+        e = pavan_vlm_span_load(&load, &flow, &wing, density, speed, y, &err);
+        if (e != PAVAN_ERR_NONE) { return fails(&err); }
+        put(y, 1, "  ");
+        put(load.shear, 0, "  ");
+        put(load.bending_moment, 0, "\n");
+        y = y + 1.0;
+    }
+
+    # A solid spar 60 mm wide and 150 mm deep, and nothing else that carries: σ = M c/I at its upper and lower faces.
+    var width: f64 = 0.06;
+    var depth: f64 = 0.15;
+    var i: f64 = width * depth * depth * depth / 12.0;
+    var stress: f64 = root.bending_moment * (depth / 2.0) / i;     # dravya_bending_stress(moment, depth/2, i)
+    print("bending stress at the root: ", 28);
+    put(stress / 1000000.0, 1, " MPa\n");
+    var first: f64 = width * depth * depth / 8.0;                  # of the half above the middle
+    var shear: f64 = root.shear * first / (i * width);             # dravya_shear_stress_beam(shear, first, i, width)
+    print("shear stress there: ", 20);
+    put(shear / 1000000.0, 2, " MPa\n");
+    pavan_vlm_solution_drop(&flow);
+    pavan_buf_drop(&panels);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

@@ -41,8 +41,8 @@ fn pavan_propulsion_propeller(out: *PavanPropulsion, power: f64, eta_max: f64, d
 # there is no air, whatever the exponent: σ is 0 at an altitude of +∞ alone, however small it is below that. An
 # engine without thrust at sea level has none at any altitude, −∞ too, where σ is infinite.
 #
-# The air is the standard atmosphere's. In other air pass its density altitude, where the standard has that density, not
-# its pressure altitude.
+# The air is the standard atmosphere's: in other air pass pavan_density_altitude of its density, not its pressure
+# altitude.
 #must_use
 fn pavan_jet_thrust_at_altitude(thrust_sl: f64, altitude: f64, lapse_exponent: f64): f64 {
     if (altitude == _pavan_inf()) { return 0.0; }
@@ -116,8 +116,8 @@ fn _pavan_piston_power(power_sl: f64, altitude: f64, rho: f64): f64 {
 
 # The shaft power (W) of a naturally aspirated piston engine at a geopotential altitude (m), by Gagg and Farrar: 70.4 %
 # of its sea-level power at 3048 m, the usual "about 3 % per 1000 ft", and none from σ = 1/8.55 (16.9 km) up.
-# Supercharged and turbocharged engines are not modelled. The air is the standard atmosphere's: in other air pass its
-# density altitude, not its pressure altitude.
+# Supercharged and turbocharged engines are not modelled. The air is the standard atmosphere's: in other air pass
+# pavan_density_altitude of its density, not its pressure altitude.
 #must_use
 fn pavan_piston_power_at_altitude(power_sl: f64, altitude: f64): f64 {
     var rho: f64 = pavan_standard_density(altitude);
@@ -276,7 +276,8 @@ fn _pavan_jet_result(out: *PavanThrustResult, p: *PavanPropulsion, altitude: f64
 }
 
 # Puts at `out` the thrust, fuel flow and efficiency of a propulsion system at a speed (m/s) and a geopotential altitude
-# (m). The air is the standard atmosphere's: in other air pass its density altitude, not its pressure altitude.
+# (m). The air is the standard atmosphere's: in other air pass pavan_density_altitude of its density, not its pressure
+# altitude.
 #
 # A jet has a turbofan's lapse, T = T_sl σ^0.7 at any speed, a fuel flow TSFC · T and the efficiency 1 (not modelled).
 # A propeller turns at 2500 rpm: η = η_max (1 − e^(−5J)), and T is ηP/V or pavan_ideal_propeller_thrust's,

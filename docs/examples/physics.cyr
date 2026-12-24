@@ -1,0 +1,92 @@
+# physics.cyr — a model glider of 2 kg let go in a crosswind, in a world of impetus's: a wing in two halves that rise
+# to their tips, a tailplane behind them and a fin. Let go too slowly, it dives and rises again about its glide, and its
+# fin turns the nose into the wind, against which it drifts. It prints its place every second: x ahead of where it was
+# let go, y up and z to its right.
+#
+# pavan's physics bundle stands on the 3D bundle of impetus 2.0.0, so a program names both:
+#
+#   cyrius deps --features physics && cyrius run docs/examples/physics.cyr
+
+include "lib/impetus-3d.cyr"
+include "dist/pavan.cyr"
+include "dist/pavan-physics.cyr"
+
+const PARTS = 4;
+
+# The surfaces of the glider, one after the other.
+var GLIDER: i64[44];
+
+# Makes part k: its area (m²) and aspect ratio, the way its upper side faces, and where it is from the centre of mass.
+fn part(k, area: f64, ar: f64, nx: f64, ny: f64, nz: f64, x: f64, y: f64, z: f64): i64 {
+    var body: PavanAeroBody;
+    var normal: PavanVec3;
+    var point: PavanVec3;
+    pavan_aero_body_new(&body, area, 0.015, ar, 0.85, 0.2);
+    normal.x = nx;
+    normal.y = ny;
+    normal.z = nz;
+    point.x = x;
+    point.y = y;
+    point.z = z;
+    return pavan_surface_new(&GLIDER + k * sizeof(PavanSurface), &body, &normal, &point, 0);
+}
+
+fn number(name, x: f64): i64 {
+    var text[64];
+    print(name, strlen(name));
+    print(&text, fmt_float_fixed_buf(load64(&x), &text, 1));
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    # The nose is along x. A wing whose normal leans back by 0.05 rad has that much more angle of attack than the nose.
+    var e = part(0, 0.2, 10.0, -0.05, 1.0, 0.1, -0.02, 0.05, -0.5);
+    e = e | part(1, 0.2, 10.0, -0.05, 1.0, -0.1, -0.02, 0.05, 0.5);
+    e = e | part(2, 0.05, 4.0, 0.04, 1.0, 0.0, -0.8, 0.0, 0.0);
+    e = e | part(3, 0.03, 1.5, 0.0, 0.0, 1.0, -0.85, 0.1, 0.0);
+    var air: PavanPhysicsAir;
+    var wind: PavanVec3;
+    wind.x = 0.0;                                                  # the world's axes: y is up
+    wind.y = 0.0;
+    wind.z = 3.0;
+    e = e | pavan_physics_air_standard(&air, &wind, 300.0, 0);     # over a field at 300 m
+
+    var config: ImWorldConfig = ImWorldConfig_default();
+    config.timestep = 0.005;
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(config);
+    var start: ImBodyDesc = ImBodyDesc_default();
+    start.position = ImVec3_new(0.0, 50.0, 0.0);
+    start.linear_velocity = ImVec3_new(10.0, 0.0, 0.0);
+    var body = world.add_body(start);
+    var hull: ImColliderDesc = ImColliderDesc_new(ImColliderShape_box(0.5, 0.05, 0.4));
+    hull.has_mass = 1;
+    hull.mass = 2.0;
+    var t, collider = world.add_collider(body, hull);
+    if (e != PAVAN_ERR_NONE || is_ok(t) == 0) { return 1; }
+
+    var glider: PavanCraft;
+    glider.body = body;
+    glider.surfaces = &GLIDER;
+    glider.count = PARTS;
+    var state: ImBodyState;
+    var step = 0;
+    while (step <= 1600) {
+        if (step % 200 == 0) {
+            var t2, missing = world.get_body_state(body, &state);
+            number("", 0.005 * f64_from(step));
+            number(" s: x ", state.position.x);
+            number(" m, y ", state.position.y);
+            number(" m, z ", state.position.z);
+            number(" m at ", ImVec3_length(state.linear_velocity));
+            println(" m/s");
+        }
+        if (pavan_physics_step(&world, &glider, 1, &air, 0) != PAVAN_ERR_NONE) { return 1; }
+        step = step + 1;
+    }
+    world.free();
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

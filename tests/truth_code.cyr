@@ -3,6 +3,7 @@
 # answered, `id == n`, and the pavan_ functions called for each.
 include "lib/thread.cyr"
 include "lib/pravash.cyr"
+include "lib/impetus-3d.cyr"
 include "src/constants_data.cyr"
 include "src/mathx.cyr"
 include "src/numtext.cyr"
@@ -24,8 +25,10 @@ include "src/bridge.cyr"
 include "src/linsolve.cyr"
 include "src/panel.cyr"
 include "src/vlm.cyr"
+include "src/loads.cyr"
 include "src/soorat.cyr"
 include "src/cfd.cyr"
+include "src/physics.cyr"
 
 # The most points of a list that a row asks for.
 const TRUTH_MOST = 100000;
@@ -118,6 +121,16 @@ fn truth_scalar(id, x: *f64): f64 {
         return 0.0;
     }
     if (id == 146) { return pavan_vlm_oswald_efficiency(a, b, c); }
+    if (id >= 170 && id < 180) { return truth_heating(id, x); }
+    return _pavan_nan();
+}
+
+# The heat of a boundary layer.
+fn truth_heating(id, x: *f64): f64 {
+    if (id == 170) { return pavan_air_thermal_conductivity(x[0]); }
+    if (id == 171) { return pavan_air_prandtl_number(x[0]); }
+    if (id == 172) { return pavan_recovery_temperature(x[0], x[1], x[2], x[3] != 0.0); }
+    if (id == 173) { return pavan_plate_heat_transfer_coefficient(x[0], x[1], x[2], x[3], x[4] != 0.0); }
     return _pavan_nan();
 }
 
@@ -291,14 +304,50 @@ fn truth_record(id, x: *f64, r: *f64): i64 {
         e = truth_field(x, r);
     } elif (id == 154) {
         e = truth_mesh(x, r);
+    } elif (id >= 190 && id <= 199) {
+        e = truth_physics(id, x, r);
+    } elif (id >= 180 && id <= 189) {
+        e = truth_loads(id, x, r);
     } elif (id >= 118 && id <= 132) {
         e = truth_solver(id, x, r);
+    } elif (id >= 160 && id <= 169) {
+        e = truth_weather(id, x, r);
     } else {
         r[0] = truth_scalar(id, x);
     }
     if (e != 0) {                                                  # a refusal: a NaN and nothing else
         memset(r, 0, 32);
         r[0] = _pavan_nan();
+    }
+    return e;
+}
+
+# The functions of the air as it is: 4 values at `r`.
+fn truth_weather(id, x: *f64, r: *f64): i64 {
+    var body: PavanAeroBody;
+    var force: PavanAeroForce;
+    var trimmed: PavanTrimSolution;
+    if (id == 160) {
+        r[0] = pavan_density_altitude(x[0]);
+        return 0;
+    }
+    if (id == 161) {
+        pavan_aero_body_new(&body, x[3], x[4], x[5], x[6], 1.0);
+        pavan_aero_body_compute_forces_in_air(&force, &body, x[0], x[1], x[2]);
+        memcpy(r, &force, 24);
+        return 0;
+    }
+    var e = 0;
+    if (id == 162) {
+        e = pavan_trim_at_speed_in_air(&trimmed, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 0);
+        r[0] = trimmed.alpha_rad;
+        r[1] = trimmed.elevator_rad;
+        r[2] = trimmed.cm_residual;
+    }
+    if (id == 163) {
+        e = pavan_trim_at_speed_in_air(&trimmed, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 0);
+        r[0] = trimmed.cl;
+        r[1] = trimmed.cd;
     }
     return e;
 }
@@ -468,4 +517,72 @@ fn truth_mesh(x: *f64, r: *f64): i64 {
     pavan_buf_drop(&panels);
     pavan_panel_solution_drop(&solution);
     return e;
+}
+
+# The surface and the body of the rows 193 and 194.
+var TRUTH_SURFACE: i64[11];
+var TRUTH_STATE: i64[15];
+
+# The bridge to impetus: 190 makes a surface, for its normal; 191 keeps a surface (its area, C_D0, aspect ratio and
+# Oswald efficiency, its normal and its point) and 192 a body's rotation, velocity and spin. 193 and 194 give the force
+# or the torque on them in air of a wind and a density, or in the standard atmosphere with a wind, the ground's
+# altitude, the body's place and the world's gravity.
+fn truth_physics(id, x: *f64, r: *f64): i64 {
+    var surface: *PavanSurface = &TRUTH_SURFACE;
+    var state: *ImBodyState = &TRUTH_STATE;
+    if (id == 190) {
+        var made: PavanSurface;
+        var bad = pavan_surface_new(&made, x + 3, x, x, 0);
+        memcpy(r, &made + offsetof(PavanSurface, normal), 24);
+        return bad;
+    }
+    if (id == 191) {
+        pavan_aero_body_new(&TRUTH_SURFACE, x[0], x[1], x[2], x[3], 1.0);
+        memcpy(&TRUTH_SURFACE + offsetof(PavanSurface, normal), x + 4, 48);
+        return 0;
+    }
+    if (id == 192) {
+        memcpy(&TRUTH_STATE + offsetof(ImBodyState, rotation), x, 80);
+        return 0;
+    }
+    var air: PavanPhysicsAir;
+    var gravity: ImVec3 = ImVec3_new(0.0, 0.0, 0.0);
+    var force: PavanVec3;
+    var torque: PavanVec3;
+    var e = 0;
+    memset(&TRUTH_STATE + offsetof(ImBodyState, position), 0, 24);
+    if (id == 193) {
+        e = pavan_physics_air_uniform(&air, x, x[3], 0);
+        if (e == 0) { e = pavan_physics_force(&force, &torque, surface, &air, state, 0, 0); }
+        memcpy(r, &force, 24);
+        if (x[4] != 0.0) { memcpy(r, &torque, 24); }
+    }
+    if (id == 194) {
+        e = pavan_physics_air_standard(&air, x, x[3], 0);
+        memcpy(&TRUTH_STATE + offsetof(ImBodyState, position), x + 4, 24);
+        gravity = ImVec3_new(x[7], x[8], x[9]);
+        if (e == 0) { e = pavan_physics_force(&force, &torque, surface, &air, state, &gravity, 0); }
+        memcpy(r, &force, 24);
+        if (x[10] != 0.0) { memcpy(r, &torque, 24); }
+    }
+    return e;
+}
+
+# Rows 180 and 181: the load at a station of a wing of 2 × 3 strips of one panel, and of 2 × 1 strips of three: the six
+# circulations, the span, the density, the speed and the station.
+fn truth_loads(id, x: *f64, r: *f64): i64 {
+    if (id == 180) { return truth_span(x, 3, 1, r, 0); }
+    if (id == 181) { return truth_span(x, 1, 3, r, 0); }
+    return 0;
+}
+
+fn truth_span(x: *f64, n_span, n_chord, r: *f64, err: *PavanError): i64 {
+    var wing: PavanWingGeometry;
+    var s: PavanVlmSolution;
+    pavan_wing_rectangular(&wing, x[6], 1.0, n_span, n_chord);
+    pavan_vlm_solution_init(&s);                                   # its circulations are the row's: nothing to free
+    s.span_cl.len = 2 * n_span;
+    s.circulation.ptr = x;
+    s.circulation.len = 6;
+    return pavan_vlm_span_load(r, &s, &wing, x[7], x[8], x[9], err);
 }

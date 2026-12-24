@@ -27,8 +27,8 @@ The spread is how far the exact value moves when each input moves by half an ulp
 can know its result better than that. A result that is defined by other results the program returned, such as the moment a trim leaves over, is measured in ulps
 alone: those are its inputs, exactly.
 
-**One limit, K = 16, never raised.** A function over it is made more accurate. The worst today is `compute_thrust_propeller` at 3.81; 93 of the 101 are below
-3.
+**One limit, K = 16, never raised.** A function over it is made more accurate. The worst today is `compute_thrust_propeller` at 3.81; 107 of
+the 115 tables of rows, which cover 113 functions, are below 3.
 
 **What each kind of result is measured against**
 - A function of numbers: its formula.
@@ -40,8 +40,10 @@ alone: those are its inputs, exactly.
 - The CFD: there is no exact solution to compare with. It is held to published solutions of the same flow ([ADR 003](003-a-laminar-solver-for-the-cfd.md)), to
   what it must satisfy (mass, momentum, symmetry, a stream that stays), to its terms worked out by hand, and to the same bits on every target.
 
-**The gate** (`scripts/oracle/truth.py`, run by `scripts/gates.sh`) draws about 101,000 values from fixed seeds: ordinary
+**The gate** (`scripts/oracle/truth.py`, run by `scripts/gates.sh`) draws about 132,000 values from fixed seeds: ordinary
 inputs, extreme ones and the places where a formula cancels. The program's output has to be the same bytes from the three targets, and within K.
+- The force on a rigid body takes 24 numbers. Its rows have each of them at a magnitude of its own too, in a body turned any way and spinning. What it adds up
+  is a polynomial in those numbers, so `exact.py` takes as many bits as the longest product has: with 400 it was itself wrong for such a row.
 - Rows cover every magnitude that a function accepts, with zeros and subnormals. A share of them is chosen so that the result, or a product on the way to it,
   lies next to an end of the f64s: the result has to be right there all the same. γ goes from 1 to the greatest f64.
 - Half an ulp of an input may take a result through ∞, as it does for `pavan_oblique_shock_mach` at a large angle with β − θ next to a multiple of π. The

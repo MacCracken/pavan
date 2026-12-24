@@ -1,0 +1,882 @@
+# physics.tcyr — the bridge to impetus (ADR 004): pavan's sources, impetus's bundle, then the bridge. The accuracy gate
+# holds the force to its exact value. Here are figures worked out by hand, a world's bodies held to what is known of
+# their motion, and what a refusal leaves.
+
+include "tests/lib.cyr"
+include "lib/impetus-3d.cyr"
+include "src/physics.cyr"
+
+const RHO = 1.225;
+
+var ERR = PavanError { 0, 0, 0, 0, 0 };
+
+#must_use
+fn vec(x: f64, y: f64, z: f64): PavanVec3 {
+    var v: PavanVec3;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
+
+# Makes `out` a surface with its numbers, facing and place.
+fn a_surface(out: *PavanSurface, area: f64, cd0: f64, ar: f64, e: f64, normal: PavanVec3, point: PavanVec3): i64 {
+    var body: PavanAeroBody;
+    pavan_aero_body_new(&body, area, cd0, ar, e, 1.0);
+    return done(pavan_surface_new(out, &body, &normal, &point, 0));
+}
+
+# Air of one density, with this wind.
+fn an_air(out: *PavanPhysicsAir, density: f64, x: f64, y: f64, z: f64): i64 {
+    var wind: PavanVec3 = vec(x, y, z);
+    return done(pavan_physics_air_uniform(out, &wind, density, 0));
+}
+
+# The state of a body at the origin that does not turn, with this velocity.
+#must_use
+fn moving(x: f64, y: f64, z: f64): ImBodyState {
+    var s: ImBodyState;
+    s.handle = 0;
+    s.body_type = IM_BODY_DYNAMIC;
+    s.position = ImVec3_zero();
+    s.rotation = ImQuat_identity();
+    s.linear_velocity = ImVec3_new(x, y, z);
+    s.angular_velocity = ImVec3_zero();
+    s.is_sleeping = 0;
+    return s;
+}
+
+# A world with this gravity along y and this step.
+#must_use
+fn a_world(g: f64, dt: f64): ImPhysicsWorld {
+    var c: ImWorldConfig = ImWorldConfig_default();
+    c.gravity = ImVec3_new(0.0, g, 0.0);
+    c.timestep = dt;
+    return ImPhysicsWorld_new(c);
+}
+
+# Adds a body of this shape and mass, and returns its handle.
+#must_use
+fn a_body(world: *ImPhysicsWorld, shape: ImColliderShape, mass: f64, place: ImVec3, speed: ImVec3): i64 {
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.position = place;
+    d.linear_velocity = speed;
+    var body = world.add_body(d);
+    var c: ImColliderDesc = ImColliderDesc_new(shape);
+    c.has_mass = 1;
+    c.mass = mass;
+    var t, e = world.add_collider(body, c);
+    assert(is_ok(t) == 1, "a body");
+    return body;
+}
+
+# A body's state.
+#must_use
+fn state_of(world: *ImPhysicsWorld, body): ImBodyState {
+    var s: ImBodyState;
+    var t, e = world.get_body_state(body, &s);
+    assert(is_ok(t) == 1, "its state");
+    return s;
+}
+
+# The force and the torque are these, but for a part in 10^13 of the larger of them.
+fn acts(f: *PavanVec3, t: *PavanVec3, force: PavanVec3, torque: PavanVec3, name): i64 {
+    var room: f64 = 0.0000000000001 * (1.0 + f64_abs(force.x) + f64_abs(force.y) + f64_abs(force.z));
+    near(f.x, force.x, room, name);
+    near(f.y, force.y, room, name);
+    near(f.z, force.z, room, name);
+    room = 0.0000000000001 * (1.0 + f64_abs(torque.x) + f64_abs(torque.y) + f64_abs(torque.z));
+    near(t.x, torque.x, room, name);
+    near(t.y, torque.y, room, name);
+    return near(t.z, torque.z, room, name);
+}
+
+# ── a surface, and the air ──────────────────────────────────────────────────────────────────────────────────────────
+
+fn test_records() {
+    test_group("a surface and the air");
+    var body: PavanAeroBody;
+    var s: PavanSurface;
+    var before: PavanSurface;
+    var none: PavanVec3 = vec(0.0, 0.0, 0.0);
+    var point: PavanVec3 = vec(0.25, -1.0, 2.0);
+    var normal: PavanVec3 = vec(0.0, 3.0, 4.0);
+    pavan_aero_body_light_aircraft(&body);
+    done(pavan_surface_new(&s, &body, &normal, &point, 0));
+    same(s.normal.x, 0.0, "a normal of 0, 3 and 4 is one");
+    same(s.normal.y, 0.6, "of 0.6");
+    same(s.normal.z, 0.8, "and 0.8");
+    assert(memeq(&s, &body, 40) == 1, "its numbers are as given");
+    assert(memeq(&s + offsetof(PavanSurface, point), &point, 24) == 1, "and so is its point");
+    done(pavan_surface_new(&s, &body, &none, &point, 0));
+    assert(s.normal.x == 0.0 && s.normal.y == 0.0 && s.normal.z == 0.0, "a ball faces nowhere");
+    memcpy(&before, &s, sizeof(PavanSurface));
+    var what = "a number of the surface is not finite";
+    normal.y = INFINITY;
+    told(pavan_surface_new(&s, &body, &normal, &point, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, what, "a normal with an infinity");
+    normal.y = 1.0;
+    point.z = NAN;
+    told(pavan_surface_new(&s, &body, &normal, &point, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, what, "a point with a NaN");
+    point.z = 0.0;
+    body.cd0 = NAN;
+    told(pavan_surface_new(&s, &body, &normal, &point, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, what, "a body with a NaN");
+    assert(memeq(&s, &before, sizeof(PavanSurface)) == 1, "a refusal leaves the surface");
+
+    var air: PavanPhysicsAir;
+    var kept: PavanPhysicsAir;
+    var wind: PavanVec3 = vec(3.0, 0.0, -4.0);
+    done(pavan_physics_air_standard(&air, &wind, 120.0, 0));
+    assert(air.kind == PAVAN_PHYSICS_AIR_STANDARD && air.ground == 120.0 && air.wind.z == -4.0, "the standard's");
+    done(pavan_physics_air_uniform(&air, &wind, RHO, 0));
+    assert(air.kind == PAVAN_PHYSICS_AIR_UNIFORM && air.density == RHO && air.wind.x == 3.0, "one density");
+    memcpy(&kept, &air, sizeof(PavanPhysicsAir));
+    told(pavan_physics_air_uniform(&air, &wind, -1.0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "the density must be finite and not negative, got -1", "a density below 0");
+    told(pavan_physics_air_uniform(&air, &wind, NAN, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "the density must be finite and not negative, got NaN", "a NaN density");
+    told(pavan_physics_air_standard(&air, &wind, INFINITY, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_ALTITUDE, "the altitude of the ground is not finite", "a ground at infinity");
+    wind.y = NAN;
+    told(pavan_physics_air_uniform(&air, &wind, RHO, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_VELOCITY, "the wind is not finite", "a wind with a NaN");
+    told(pavan_physics_air_standard(&air, &wind, 0.0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_VELOCITY, "the wind is not finite", "in either air");
+    assert(memeq(&air, &kept, sizeof(PavanPhysicsAir)) == 1, "a refusal leaves the air");
+    return 0;
+}
+
+# ── the force ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A glider with its nose along x and its wing facing up y, at a speed and an angle of attack: what
+# pavan_aero_body_compute_forces has for it, with the cosine that the bridge's lift has and that one's has not.
+fn glides(v: f64, alpha: f64): i64 {
+    var body: PavanAeroBody;
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var f: PavanVec3;
+    var t: PavanVec3;
+    var core: PavanAeroForce;
+    var up: PavanVec3 = vec(0.0, 1.0, 0.0);
+    var here: PavanVec3 = vec(0.0, 0.0, 0.0);
+    pavan_aero_body_glider(&body);
+    done(pavan_surface_new(&s, &body, &up, &here, 0));
+    done(pavan_physics_air_standard(&air, &here, 1000.0, 0));
+    var si, co = _pavan_sin_cos(alpha);
+    var state: ImBodyState = moving(v * co, -v * si, 0.0);         # the stream comes from below the nose
+    var gravity: ImVec3 = ImVec3_new(0.0, -9.81, 0.0);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, &gravity, 0));
+    pavan_aero_body_compute_forces(&core, &body, v, 1000.0, alpha);
+    var lift: f64 = f.x * si + f.y * co;                           # across the stream (−cos α, sin α), and along it
+    var drag: f64 = -f.x * co + f.y * si;
+    near(lift / (core.lift * co), 1.0, 0.000000000001, "the core's lift by cos alpha");
+    var q: f64 = pavan_dynamic_pressure(pavan_standard_density(1000.0), v);
+    var cl: f64 = core.lift * co / (q * body.reference_area);
+    var cd: f64 = pavan_drag_coefficient(body.cd0, cl, body.aspect_ratio, body.oswald_efficiency);
+    near(drag / (q * body.reference_area * cd), 1.0, 0.000000000001, "and the drag of that lift");
+    return assert(f.z == 0.0 && t.x == 0.0 && t.y == 0.0 && t.z == 0.0, "nothing sideways, and no torque");
+}
+
+fn test_forces() {
+    test_group("the force on a surface");
+    glides(25.0, rad(4.0));
+    glides(25.0, rad(-4.0));
+    glides(60.0, rad(30.0));
+    glides(3.0, rad(100.0));                                       # from behind and below
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var f: PavanVec3;
+    var t: PavanVec3;
+    # A ball of C_D 0.47 and 0.1 m² at 20 m/s: ½ ρ v² S C_D = 11.515 N, against its motion.
+    a_surface(&s, 0.1, 0.47, 0.0, 0.0, vec(0.0, 0.0, 0.0), vec(0.0, 0.0, 0.0));
+    an_air(&air, RHO, 0.0, 0.0, 0.0);
+    var state: ImBodyState = moving(0.0, -20.0, 0.0);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, 0, 0));
+    acts(&f, &t, vec(0.0, 11.515, 0.0), vec(0.0, 0.0, 0.0), "a ball's drag");
+    # Square to the stream a surface has no lift, and its drag is C_D0's.
+    a_surface(&s, 2.0, 0.02, 6.0, 0.9, vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 0.0));
+    done(pavan_physics_force(&f, &t, &s, &air, &state, 0, 0));
+    acts(&f, &t, vec(0.0, 9.8, 0.0), vec(0.0, 0.0, 0.0), "broadside: q S C_D0 alone");
+    # A fin 4 m behind the centre at 50 m/s in a crosswind of 5 m/s: sin α = 5/√2525, C_Lα = 2.2040 (Helmbold, A 1.6),
+    # C_L = 0.21822, C_D = 0.023842, q = 1546.6 Pa; and the torque is 4 m times the side force, nose into the wind.
+    a_surface(&s, 1.5, 0.012, 1.6, 0.8, vec(0.0, 0.0, 1.0), vec(-4.0, 0.0, 0.0));
+    an_air(&air, RHO, 0.0, 0.0, 5.0);
+    state = moving(50.0, 0.0, 0.0);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, 0, 0));
+    acts(&f, &t, vec(-4.663093601302258, 0.0, 509.22758940726425), vec(0.0, 2036.910357629057, 0.0),
+      "a fin in a crosswind");
+    # A wing 3 m out along z on a body that rolls at 2 rad/s about its nose, x, at 40 m/s: it goes down at 6 m/s, so
+    # sin α = 6/√1636; with C_Lα = 4.5287 (A = 6) it is lifted, and the torque, 3 m times that, slows the roll.
+    a_surface(&s, 8.0, 0.01, 6.0, 0.9, vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 3.0));
+    an_air(&air, RHO, 0.0, 0.0, 0.0);
+    state = moving(40.0, 0.0, 0.0);
+    state.angular_velocity = ImVec3_new(2.0, 0.0, 0.0);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, 0, 0));
+    acts(&f, &t, vec(504.48799783547616, 5309.61630305469, 0.0), vec(-15928.848909164071, 1513.4639935064286, 0.0),
+      "a wing on a rolling body");
+    return 0;
+}
+
+# The bridge does not know which way the world lies: with the body, its motion and the wind turned, so are the answers.
+fn test_symmetry() {
+    test_group("a world turned whole");
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var f: PavanVec3;
+    var t: PavanVec3;
+    var g: PavanVec3;
+    var u: PavanVec3;
+    a_surface(&s, 3.0, 0.02, 8.0, 0.85, vec(0.1, 1.0, -0.3), vec(-1.0, 0.5, 2.0));
+    an_air(&air, RHO, 4.0, -1.0, 2.0);
+    var state: ImBodyState = moving(30.0, -2.0, 1.0);
+    state.angular_velocity = ImVec3_new(0.5, -1.0, 0.25);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, 0, 0));
+    var by: ImQuat = ImQuat_normalize(ImQuat_new(0.3, -0.5, 0.2, 0.7));
+    var wind: ImVec3 = ImQuat_mul_vec3(by, ImVec3_new(4.0, -1.0, 2.0));
+    an_air(&air, RHO, wind.x, wind.y, wind.z);
+    state.rotation = ImQuat_mul_quat(by, state.rotation);
+    state.linear_velocity = ImQuat_mul_vec3(by, state.linear_velocity);
+    state.angular_velocity = ImQuat_mul_vec3(by, state.angular_velocity);
+    done(pavan_physics_force(&g, &u, &s, &air, &state, 0, 0));
+    var force: ImVec3 = ImQuat_mul_vec3(by, ImVec3_new(f.x, f.y, f.z));
+    var torque: ImVec3 = ImQuat_mul_vec3(by, ImVec3_new(t.x, t.y, t.z));
+    acts(&g, &u, vec(force.x, force.y, force.z), vec(torque.x, torque.y, torque.z), "the same, turned");
+    # Neither the length of the quaternion counts nor that of the normal.
+    state.rotation = ImQuat_new(3.0 * state.rotation.x, 3.0 * state.rotation.y, 3.0 * state.rotation.z,
+      3.0 * state.rotation.w);
+    s.normal = vec(11.0 * s.normal.x, 11.0 * s.normal.y, 11.0 * s.normal.z);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, 0, 0));
+    acts(&f, &t, g, u, "directions count, not lengths");
+    return 0;
+}
+
+# The drag of a ball at a place in the standard atmosphere, over that at sea level.
+#must_use
+fn thinner(ground: f64, x: f64, y: f64, z: f64, gravity: *ImVec3): f64 {
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var f: PavanVec3;
+    var t: PavanVec3;
+    var still: PavanVec3 = vec(0.0, 0.0, 0.0);
+    a_surface(&s, 2.0, 1.0, 0.0, 0.0, still, still);
+    done(pavan_physics_air_standard(&air, &still, ground, 0));
+    var state: ImBodyState = moving(-1.0, 0.0, 0.0);
+    state.position = ImVec3_new(x, y, z);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, gravity, 0));
+    return f.x / 1.225;                                            # the standards' density at sea level
+}
+
+fn test_height() {
+    test_group("the standard atmosphere's density");
+    var y_up: ImVec3 = ImVec3_new(0.0, -9.81, 0.0);
+    var z_up: ImVec3 = ImVec3_new(0.0, 0.0, -9.80665);
+    var none: ImVec3 = ImVec3_zero();
+    near(thinner(0.0, 0.0, 0.0, 0.0, &y_up), 1.0, 0.000001, "1.225 kg/m3 at sea level");
+    near(thinner(0.0, 0.0, 11000.0, 0.0, &y_up), 0.363918 / 1.225, 0.000001, "0.36392 at 11 km (ICAO Doc 7488)");
+    near(thinner(1000.0, 500.0, 4000.0, 700.0, &y_up), 0.736116 / 1.225, 0.000001, "4 km over a ground at 1 km");
+    near(thinner(0.0, 700.0, 300.0, 5000.0, &z_up), 0.736116 / 1.225, 0.000001, "up is against the gravity");
+    near(thinner(0.0, 700.0, 5000.0, 300.0, &none), 0.736116 / 1.225, 0.000001, "and y in a world without any");
+    near(thinner(0.0, 700.0, 5000.0, 300.0, 0), 0.736116 / 1.225, 0.000001, "or when none is given");
+    return 0;
+}
+
+fn test_refusals() {
+    test_group("what has no force");
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var f: PavanVec3 = vec(7.0, 7.0, 7.0);
+    var t: PavanVec3 = vec(7.0, 7.0, 7.0);
+    a_surface(&s, 2.0, 0.02, 6.0, 0.9, vec(0.0, 1.0, 0.0), vec(1.0, 0.0, 0.0));
+    an_air(&air, RHO, 1.0, 0.0, 0.0);
+    var state: ImBodyState = moving(NAN, 0.0, 0.0);
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_VELOCITY, "the body's place or motion is not finite", "a velocity with a NaN");
+    state = moving(0.0, 0.0, 0.0);
+    state.position = ImVec3_new(0.0, INFINITY, 0.0);
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_VELOCITY, "the body's place or motion is not finite", "a place at infinity");
+    state = moving(0.0, 0.0, 0.0);
+    state.rotation = ImQuat_new(0.0, 0.0, 0.0, 0.0);
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_ANGLE, "the body's rotation is no quaternion of length 1", "a quaternion of zeros");
+    var huge: f64 = 100000000000000000000.0;
+    huge = huge * huge * huge * huge * huge * huge * huge * huge;  # 1e160
+    state = moving(huge, 0.0, 0.0);
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "the force on the surface is not finite", "a force past the f64s");
+    s.point.x = huge;
+    state = moving(0.0, 0.0, 0.0);
+    state.angular_velocity = ImVec3_new(0.0, huge, 0.0);
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_VELOCITY, "the stream at the surface is not finite", "a tip past the f64s");
+    s.point.x = NAN;
+    state = moving(0.0, 0.0, 0.0);
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "a number of the surface is not finite", "a point with a NaN");
+    s.point.x = 0.0;
+    air.density = -1.0;
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "the density of the air is negative or not finite", "a record of no density");
+    air.kind = 2;
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "air of no kind", "a third kind of air");
+    air.wind.x = NAN;
+    told(pavan_physics_force(&f, &t, &s, &air, &state, 0, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_VELOCITY, "the wind is not finite", "a record with a wind of NaN");
+    assert(f.x == 7.0 && f.y == 7.0 && f.z == 7.0 && t.x == 7.0 && t.y == 7.0 && t.z == 7.0, "a refusal leaves both");
+    an_air(&air, RHO, 5.0, 6.0, 7.0);
+    state = moving(5.0, 6.0, 7.0);
+    done(pavan_physics_force(&f, &t, &s, &air, &state, 0, 0));
+    acts(&f, &t, vec(0.0, 0.0, 0.0), vec(0.0, 0.0, 0.0), "a balloon goes with the wind and feels nothing");
+    return 0;
+}
+
+# ── the world ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` a craft of one body and `count` surfaces at `surfaces`.
+fn a_craft(out: *PavanCraft, body, surfaces, count): i64 {
+    out.body = body;
+    out.surfaces = surfaces;
+    out.count = count;
+    return 0;
+}
+
+# A baseball, 0.145 kg and 36.6 mm in radius with C_D 0.47, falls at √(2 m g/(ρ S C_D)) = 34.27 m/s in the end. A
+# heavy one would pass 100 m/s, where impetus holds it.
+fn test_falling() {
+    test_group("a falling ball");
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var c: PavanCraft;
+    var nowhere: PavanVec3 = vec(0.0, 0.0, 0.0);
+    a_surface(&s, 0.004208351855042743, 0.47, 0.0, 0.0, nowhere, nowhere);
+    an_air(&air, RHO, 0.0, 0.0, 0.0);
+    var world: ImPhysicsWorld = a_world(-9.81, 0.02);
+    var light = a_body(&world, ImColliderShape_ball(0.0366), 0.145, ImVec3_zero(), ImVec3_zero());
+    a_craft(&c, light, &s, 1);
+    var k = 0;
+    while (k < 5000) {
+        done(pavan_physics_step(&world, &c, 1, &air, 0));
+        k = k + 1;
+    }
+    near(-state_of(&world, light).linear_velocity.y, 34.2657709554395, 0.00000000001, "the terminal speed");
+    # In a wind it drifts with it: across, no force is left.
+    an_air(&air, RHO, 8.0, 0.0, 0.0);
+    k = 0;
+    while (k < 5000) {
+        done(pavan_physics_step(&world, &c, 1, &air, 0));
+        k = k + 1;
+    }
+    near(state_of(&world, light).linear_velocity.x, 8.0, 0.000000001, "and it drifts with a wind");
+    near(-state_of(&world, light).linear_velocity.y, 34.2657709554395, 0.000000001, "as fast down as before");
+    world.free();
+    world = a_world(-9.81, 0.02);
+    var heavy = a_body(&world, ImColliderShape_ball(0.0366), 100.0, ImVec3_zero(), ImVec3_zero());
+    a_craft(&c, heavy, &s, 1);
+    k = 0;
+    while (k < 1000) {
+        done(pavan_physics_step(&world, &c, 1, &air, 0));
+        k = k + 1;
+    }
+    near(ImVec3_length(state_of(&world, heavy).linear_velocity), 100.0, 0.000000001, "impetus's max_velocity");
+    world.free();
+    return 0;
+}
+
+# One step gives Δv = F/m dt whatever its sub-steps, and the force is gone after it.
+fn a_push(subs): i64 {
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    a_surface(&s, 0.1, 0.47, 0.0, 0.0, vec(0.0, 0.0, 0.0), vec(0.0, 0.0, 0.0));
+    an_air(&air, RHO, 20.0, 0.0, 0.0);
+    var world: ImPhysicsWorld = a_world(0.0, 0.01);
+    var config: *ImWorldConfig = world.config();
+    config.sub_steps = subs;
+    var body = a_body(&world, ImColliderShape_ball(0.2), 2.0, ImVec3_zero(), ImVec3_zero());
+    done(pavan_physics_apply(&world, body, &s, 1, &air, 0));
+    same(state_of(&world, body).linear_velocity.x, 0.0, "to give a force moves nothing");
+    world.step();
+    near(state_of(&world, body).linear_velocity.x, 11.515 / 2.0 * 0.01, 0.000000000000001, "11.515 N on 2 kg");
+    world.step();
+    near(state_of(&world, body).linear_velocity.x, 11.515 / 2.0 * 0.01, 0.000000000000001, "and no longer");
+    world.free();
+    return 0;
+}
+
+# A dart: a fin 1 m behind the centre of a rod. Let go across the wind it comes to point into it.
+fn test_dart() {
+    test_group("a fin turns the nose into the wind");
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var c: PavanCraft;
+    a_surface(&s, 0.05, 0.01, 2.0, 0.8, vec(0.0, 0.0, 1.0), vec(-1.0, 0.0, 0.0));
+    an_air(&air, RHO, -30.0, 0.0, 10.0);                           # from ahead and from the side of −z
+    var world: ImPhysicsWorld = a_world(0.0, 0.005);
+    var body = a_body(&world, ImColliderShape_box(1.0, 0.05, 0.05), 5.0, ImVec3_zero(), ImVec3_zero());
+    a_craft(&c, body, &s, 1);
+    done(pavan_physics_step(&world, &c, 1, &air, 0));
+    assert(state_of(&world, body).angular_velocity.y > 0.0, "it starts to turn that way");
+    var k = 0;
+    var past: f64 = 0.0;
+    while (k < 2000) {
+        done(pavan_physics_step(&world, &c, 1, &air, 0));
+        var now: ImBodyState = state_of(&world, body);
+        var nose: ImVec3 = ImQuat_mul_vec3(now.rotation, ImVec3_new(1.0, 0.0, 0.0));
+        var u: ImVec3 = ImVec3_new(-30.0, 0.0, 10.0) - now.linear_velocity;
+        past = ImVec3_dot(nose, u) / ImVec3_length(u);
+        k = k + 1;
+    }
+    near(past, -1.0, 0.0001, "after 10 s it points into what is left of the wind");
+    near(state_of(&world, body).angular_velocity.y, 0.0, 0.01, "and swings no more");
+    world.free();
+    return 0;
+}
+
+# A wing that spins in still air slows down; one with its point at the centre does not.
+fn test_damping() {
+    test_group("a spinning body is damped");
+    var list: i64[22];
+    var air: PavanPhysicsAir;
+    a_surface(&list, 0.5, 0.02, 4.0, 0.9, vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 1.5));
+    a_surface(&list + sizeof(PavanSurface), 0.5, 0.02, 4.0, 0.9, vec(0.0, 1.0, 0.0), vec(0.0, 0.0, -1.5));
+    an_air(&air, RHO, 0.0, 0.0, 0.0);
+    var world: ImPhysicsWorld = a_world(0.0, 0.01);
+    var body = a_body(&world, ImColliderShape_box(0.5, 0.1, 1.5), 20.0, ImVec3_zero(), ImVec3_new(30.0, 0.0, 0.0));
+    var state: ImBodyState = state_of(&world, body);
+    state.angular_velocity = ImVec3_new(3.0, 0.0, 0.0);
+    var t, e = world.set_body_state(body, state);
+    done(pavan_physics_apply(&world, body, &list, 2, &air, 0));
+    world.step();
+    var after: ImBodyState = state_of(&world, body);
+    # By hand: sin α = 4.5/√(900 + 20.25) at each tip, C_Lα = 3.8832 (A = 4); each gives 1.5 m times its force
+    # across, and the box has I = 20 (0.2² + 3²)/12 = 15.0667 kg m² about x.
+    var u: f64 = f64_sqrt(920.25);
+    var sine: f64 = 4.5 / u;
+    var slope: f64 = pavan_finite_wing_lift_slope(2.0 * PI, 4.0);
+    near(slope, 3.8832, 0.0001, "the slope of a wing of A = 4");
+    var cl: f64 = slope * sine * f64_sqrt(1.0 - sine * sine);
+    var cd: f64 = 0.02 + cl * cl / (PI * 0.9 * 4.0);
+    var across: f64 = 0.5 * RHO * 920.25 * 0.5 * (cd * sine + slope * sine * (1.0 - sine * sine));
+    var spin: f64 = 3.0 - 2.0 * 1.5 * across / (20.0 * (0.04 + 9.0) / 12.0) * 0.01;
+    near(after.angular_velocity.x, spin, 0.0000000001, "the roll slows by what its tips' lift says");
+    near(after.angular_velocity.y, 0.0, 0.000000000001, "and by nothing else");
+    near(after.linear_velocity.y, 0.0, 0.000000000001, "the two lifts cancel");
+    world.free();
+    return 0;
+}
+
+# What a step does to a ball, whose inertia is ⅖ m r² about any axis, is F dt/m and T dt/I of pavan_physics_force.
+fn pushes_as_said(turn: ImQuat, v: ImVec3, w: ImVec3, s: *PavanSurface, air: *PavanPhysicsAir): f64 {
+    var world: ImPhysicsWorld = a_world(0.0, 0.01);
+    var body = a_body(&world, ImColliderShape_ball(0.5), 2.0, ImVec3_zero(), v);
+    var state: ImBodyState = state_of(&world, body);
+    state.rotation = turn;
+    state.angular_velocity = w;
+    var t, e = world.set_body_state(body, state);
+    state = state_of(&world, body);
+    var f: PavanVec3;
+    var torque: PavanVec3;
+    done(pavan_physics_force(&f, &torque, s, air, &state, 0, 0));
+    done(pavan_physics_apply(&world, body, s, 1, air, 0));
+    world.step();
+    var after: ImBodyState = state_of(&world, body);
+    near(after.linear_velocity.x - v.x, f.x * 0.01 / 2.0, 0.0000000000001, "F dt/m along x");
+    near(after.linear_velocity.y - v.y, f.y * 0.01 / 2.0, 0.0000000000001, "along y");
+    near(after.linear_velocity.z - v.z, f.z * 0.01 / 2.0, 0.0000000000001, "along z");
+    near(after.angular_velocity.x - w.x, torque.x * 0.01 / 0.2, 0.0000000000001, "T dt/I about x");
+    near(after.angular_velocity.y - w.y, torque.y * 0.01 / 0.2, 0.0000000000001, "about y");
+    near(after.angular_velocity.z - w.z, torque.z * 0.01 / 0.2, 0.0000000000001, "about z");
+    world.free();
+    return after.angular_velocity.y;
+}
+
+fn test_turned() {
+    test_group("a turned body through a step");
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var none: ImVec3 = ImVec3_zero();
+    var half: f64 = f64_sqrt(0.5);
+    an_air(&air, RHO, 0.0, 0.0, 0.0);
+    # A quarter turn about y takes the fin's −x to +z and its z to x: at (3, 0, −30) it has the 3 m/s across.
+    a_surface(&s, 0.1, 0.02, 2.0, 0.8, vec(0.0, 0.0, 1.0), vec(-1.0, 0.0, 0.0));
+    var w: f64 = pushes_as_said(ImQuat_new(0.0, half, 0.0, half), ImVec3_new(3.0, 0.0, -30.0), none, &s, &air);
+    near(w, -14.459507328 * 0.01 / 0.2, 0.00000000005, "the fin of a quarter turn: -14.46 N m");
+    a_surface(&s, 0.1, 0.02, 2.0, 0.8, vec(0.3, 1.0, -0.4), vec(-0.7, 0.2, 0.9));
+    an_air(&air, RHO, 4.0, -1.0, 2.0);
+    pushes_as_said(ImQuat_normalize(ImQuat_new(0.3, -0.5, 0.2, 0.7)), ImVec3_new(30.0, -2.0, 1.0),
+      ImVec3_new(0.5, -1.0, 0.25), &s, &air);
+
+    test_group("a body that spins in place");
+    # 3 rad/s moves a fin 1 m out at 3 m/s square to itself: 0.55125 N on 0.1 m² of C_D0 1.
+    an_air(&air, RHO, 0.0, 0.0, 0.0);
+    a_surface(&s, 0.1, 1.0, 2.0, 0.8, vec(0.0, 0.0, 1.0), vec(-1.0, 0.0, 0.0));
+    w = pushes_as_said(ImQuat_identity(), none, ImVec3_new(0.0, 3.0, 0.0), &s, &air);
+    near(w, 3.0 - 0.55125 * 0.01 / 0.2, 0.00000000000001, "it is slowed");
+    # As good as at rest is a body with all of its surfaces: 0.009 rad/s takes one at 2 m to 18 mm/s, at 1 m to 9.
+    a_surface(&s, 0.1, 1.0, 2.0, 0.8, vec(0.0, 0.0, 1.0), vec(-2.0, 0.0, 0.0));
+    w = pushes_as_said(ImQuat_identity(), none, ImVec3_new(0.0, 0.009, 0.0), &s, &air);
+    near(w, 0.009 - 0.5 * RHO * 0.000324 * 0.1 * 2.0 * 0.01 / 0.2, 0.00000000000000001, "by a far surface too");
+    a_surface(&s, 0.1, 1.0, 2.0, 0.8, vec(0.0, 0.0, 1.0), vec(-1.0, 0.0, 0.0));
+    var world: ImPhysicsWorld = a_world(0.0, 0.01);
+    var body = a_body(&world, ImColliderShape_ball(0.5), 2.0, none, none);
+    var state: ImBodyState = state_of(&world, body);
+    state.angular_velocity = ImVec3_new(0.0, 0.009, 0.0);
+    var t, e = world.set_body_state(body, state);
+    done(pavan_physics_apply(&world, body, &s, 1, &air, 0));
+    world.step();
+    same(state_of(&world, body).angular_velocity.y, 0.009, "and one that hardly moves is let be");
+    world.free();
+    return 0;
+}
+
+# In a world whose gravity is along −z the height is z: 5000 m, whatever y is.
+fn test_up() {
+    test_group("a world with z up");
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var nowhere: PavanVec3 = vec(0.0, 0.0, 0.0);
+    a_surface(&s, 0.1, 0.47, 0.0, 0.0, nowhere, nowhere);
+    done(pavan_physics_air_standard(&air, &nowhere, 0.0, 0));
+    var c: ImWorldConfig = ImWorldConfig_default();
+    c.gravity = ImVec3_new(0.0, 0.0, -9.81);
+    c.timestep = 0.01;
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(c);
+    var place: ImVec3 = ImVec3_new(0.0, 300.0, 5000.0);
+    var body = a_body(&world, ImColliderShape_ball(0.2), 2.0, place, ImVec3_new(30.0, 0.0, 0.0));
+    done(pavan_physics_apply(&world, body, &s, 1, &air, 0));
+    world.step();
+    var drag: f64 = 0.5 * pavan_standard_density(5000.0) * 900.0 * 0.1 * 0.47;
+    near(state_of(&world, body).linear_velocity.x, 30.0 - drag / 2.0 * 0.01, 0.0000000000001, "the air of 5000 m");
+    world.free();
+    return 0;
+}
+
+# Sleep: a body at rest in still air is left asleep, comes to rest on a floor, and is woken by a wind.
+fn test_sleep() {
+    test_group("a body at rest");
+    var s: PavanSurface;
+    var air: PavanPhysicsAir;
+    var c: PavanCraft;
+    a_surface(&s, 1.0, 1.0, 6.0, 0.9, vec(0.0, 1.0, 0.0), vec(0.1, 0.0, 0.0));
+    an_air(&air, RHO, 0.0, 0.0, 0.0);
+    var world: ImPhysicsWorld = a_world(-9.81, 0.02);
+    var ground: ImBodyDesc = ImBodyDesc_default();
+    ground.body_type = IM_BODY_STATIC;
+    ground.position = ImVec3_new(0.0, -1.0, 0.0);
+    var floor = world.add_body(ground);
+    var t, e = world.add_collider(floor, ImColliderDesc_new(ImColliderShape_box(20.0, 1.0, 20.0)));
+    var box = a_body(&world, ImColliderShape_box(0.5, 0.5, 0.5), 10.0, ImVec3_new(0.0, 0.6, 0.0), ImVec3_zero());
+    a_craft(&c, box, &s, 1);
+    var k = 0;
+    while (k < 500) {
+        done(pavan_physics_step(&world, &c, 1, &air, 0));
+        k = k + 1;
+    }
+    assert_eq(state_of(&world, box).is_sleeping, 1, "it falls to the floor, settles and falls asleep in still air");
+    done(pavan_physics_step(&world, &c, 1, &air, 0));
+    assert_eq(state_of(&world, box).is_sleeping, 1, "and goes on sleeping");
+    done(pavan_physics_apply(&world, floor, &s, 1, &air, 0));
+    an_air(&air, RHO, 12.0, 0.0, 0.0);
+    done(pavan_physics_apply(&world, box, &s, 0, &air, 0));
+    assert_eq(state_of(&world, box).is_sleeping, 1, "without a surface it feels no wind");
+    var plate: PavanSurface;
+    a_surface(&plate, 0.0, 0.02, 6.0, 0.9, vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 0.0));
+    done(pavan_physics_apply(&world, box, &plate, 1, &air, 0));
+    assert_eq(state_of(&world, box).is_sleeping, 1, "nor by a surface of no area");
+    done(pavan_physics_apply(&world, floor, &s, 1, &air, 0));
+    done(pavan_physics_apply(&world, box, &s, 1, &air, 0));
+    assert_eq(state_of(&world, box).is_sleeping, 0, "a wind wakes it");
+    k = 0;
+    while (k < 5) {
+        done(pavan_physics_step(&world, &c, 1, &air, 0));
+        k = k + 1;
+    }
+    var pushed: ImBodyState = state_of(&world, floor);
+    assert(pushed.position.x == 0.0 && pushed.linear_velocity.x == 0.0, "a static body stays, whatever blows");
+    world.free();
+    return 0;
+}
+
+# The two worlds' bodies have the same state, to the bit.
+fn alike(a: *ImPhysicsWorld, b: *ImPhysicsWorld, body, name): i64 {
+    var x: ImBodyState = state_of(a, body);
+    var y: ImBodyState = state_of(b, body);
+    return assert(memeq(&x, &y, sizeof(ImBodyState)) == 1, name);
+}
+
+# Two worlds that are the same, one of which has had every refusal: they stay so.
+fn test_nothing_done() {
+    test_group("a refusal leaves the world");
+    var good: PavanSurface;
+    var list: i64[22];
+    var air: PavanPhysicsAir;
+    var crafts: i64[6];
+    var last = &crafts + sizeof(PavanCraft);
+    var up: PavanVec3 = vec(0.0, 1.0, 0.0);
+    a_surface(&good, 1.0, 0.02, 6.0, 0.9, up, vec(0.0, 0.0, 0.5));
+    memcpy(&list, &good, sizeof(PavanSurface));
+    memcpy(&list + sizeof(PavanSurface), &good, sizeof(PavanSurface));
+    list[21] = NAN;                                                # the second one's point
+    an_air(&air, RHO, 3.0, 1.0, 0.0);
+    var one: ImPhysicsWorld = a_world(-9.81, 0.02);
+    var two: ImPhysicsWorld = a_world(-9.81, 0.02);
+    var speed: ImVec3 = ImVec3_new(10.0, 0.0, 1.0);
+    var a = a_body(&one, ImColliderShape_ball(0.5), 3.0, ImVec3_zero(), speed);
+    var b = a_body(&one, ImColliderShape_ball(0.5), 3.0, ImVec3_new(5.0, 0.0, 0.0), speed);
+    var gone = a_body(&one, ImColliderShape_ball(0.5), 3.0, ImVec3_new(9.0, 0.0, 0.0), speed);
+    assert_eq(a_body(&two, ImColliderShape_ball(0.5), 3.0, ImVec3_zero(), speed), a, "the same");
+    assert_eq(a_body(&two, ImColliderShape_ball(0.5), 3.0, ImVec3_new(5.0, 0.0, 0.0), speed), b, "in both");
+    assert_eq(a_body(&two, ImColliderShape_ball(0.5), 3.0, ImVec3_new(9.0, 0.0, 0.0), speed), gone, "worlds");
+    var t, e = one.remove_body(gone);
+    var t2, e2 = two.remove_body(gone);
+    told(pavan_physics_apply(&one, gone, &good, 1, &air, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "the body is not in the world", "a handle that is not live");
+    told(pavan_physics_apply(&one, a, &list, 2, &air, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "a number of the surface is not finite", "the second surface is refused");
+    a_craft(&crafts, a, &good, 1);
+    a_craft(last, gone, &good, 1);
+    told(pavan_physics_step(&one, &crafts, 2, &air, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "the body is not in the world", "the second craft is gone");
+    a_craft(last, b, &list, 2);
+    told(pavan_physics_step(&one, &crafts, 2, &air, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_INVALID_GEOMETRY, "a number of the surface is not finite", "or has a bad surface");
+    air.density = NAN;
+    a_craft(last, b, &good, 1);
+    told(pavan_physics_step(&one, &crafts, 2, &air, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "the density of the air is negative or not finite", "or the air is none");
+    # Two surfaces, each with a force that is an f64, and a sum that is none.
+    var most: f64 = 1.0;
+    var k = 0;
+    while (k < 15) {
+        most = most * 100000000000000000000.0;
+        k = k + 1;
+    }
+    a_surface(&list, most * 10000000.0, 0.3, 0.0, 0.0, vec(0.0, 0.0, 0.0), vec(0.0, 0.0, 0.0));
+    a_surface(&list + sizeof(PavanSurface), most * 10000000.0, 0.3, 0.0, 0.0, vec(0.0, 0.0, 0.0), vec(0.0, 0.0, 0.0));
+    air.density = RHO * 1.3;
+    done(pavan_physics_apply(&two, b, &list, 0, &air, 0));
+    told(pavan_physics_apply(&one, a, &list, 2, &air, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "the force on the body is not finite", "a sum past the f64s");
+    # A force along its own arm turns nothing, but impetus's products of the two are past the f64s.
+    var far: f64 = 10000000000.0;
+    k = 0;
+    while (k < 4) {
+        far = far * far;
+        k = k + 1;
+    }                                                              # 1e160
+    a_surface(&list, far, 0.02, 0.0, 0.0, vec(0.0, 0.0, 0.0), vec(far, far, 0.0));
+    an_air(&air, RHO, 1.0, 1.0, 0.0);
+    var idle = a_body(&one, ImColliderShape_ball(0.5), 1.0, ImVec3_new(-9.0, 0.0, 0.0), ImVec3_zero());
+    assert_eq(a_body(&two, ImColliderShape_ball(0.5), 1.0, ImVec3_new(-9.0, 0.0, 0.0), ImVec3_zero()), idle, "a third");
+    told(pavan_physics_apply(&one, idle, &list, 1, &air, &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_COMPUTATION, "the force on the body is not finite", "a torque that impetus cannot form");
+    alike(&one, &two, idle, "the third is as it was");
+    an_air(&air, RHO * 1.3, 3.0, 1.0, 0.0);
+    assert_eq(one.current_step(), 0, "no step was taken");
+    alike(&one, &two, a, "the first body is where it was");
+    alike(&one, &two, b, "and the second");
+    one.step();
+    two.step();
+    alike(&one, &two, a, "and no force was waiting");
+    alike(&one, &two, b, "for either");
+    a_craft(last, b, &good, 1);
+    done(pavan_physics_step(&one, &crafts, 2, &air, 0));
+    done(pavan_physics_apply(&two, a, &good, 1, &air, 0));
+    done(pavan_physics_apply(&two, b, &good, 1, &air, 0));
+    two.step();
+    assert_eq(one.current_step(), 2, "a step");
+    alike(&one, &two, a, "is every craft's force");
+    alike(&one, &two, b, "and impetus's step");
+    one.free();
+    two.free();
+    return 0;
+}
+
+# The forces of a craft with many surfaces, and of many craft, are those of its surfaces given one after the other. Few
+# are found on the stack, and as many as here in memory of their own.
+fn test_many() {
+    test_group("many surfaces");
+    var list: i64[440];                                            # 40 of 11 words
+    var crafts: i64[15];
+    var bodies: i64[5];
+    var air: PavanPhysicsAir;
+    an_air(&air, RHO, -3.0, 0.5, 1.0);
+    var one: ImPhysicsWorld = a_world(-9.81, 0.01);
+    var two: ImPhysicsWorld = a_world(-9.81, 0.01);
+    var k = 0;
+    while (k < 40) {
+        var x: f64 = f64_from(k);
+        a_surface(&list + k * sizeof(PavanSurface), 0.1 + 0.01 * x, 0.02, 1.0 + x, 0.9, vec(0.1 * x, 1.0, 0.02 * x),
+          vec(1.0 - 0.1 * x, 0.0, 0.05 * x));
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 5) {                                                # 8 surfaces each
+        var place: ImVec3 = ImVec3_new(0.0, 0.0, 10.0 * f64_from(k));
+        bodies[k] = a_body(&one, ImColliderShape_ball(1.0), 50.0, place, ImVec3_new(20.0, 0.0, 0.0));
+        var other = a_body(&two, ImColliderShape_ball(1.0), 50.0, place, ImVec3_new(20.0, 0.0, 0.0));
+        assert_eq(other, bodies[k], "a pair");
+        a_craft(&crafts + k * sizeof(PavanCraft), bodies[k], &list + 8 * k * sizeof(PavanSurface), 8);
+        k = k + 1;
+    }
+    var step = 0;
+    while (step < 3) {
+        done(pavan_physics_step(&one, &crafts, 5, &air, 0));
+        k = 0;
+        while (k < 40) {
+            done(pavan_physics_apply(&two, bodies[k / 8], &list + k * sizeof(PavanSurface), 1, &air, 0));
+            k = k + 1;
+        }
+        two.step();
+        step = step + 1;
+    }
+    k = 0;
+    while (k < 5) {
+        alike(&one, &two, bodies[k], "the same flight");
+        k = k + 1;
+    }
+    # And 40 on one body, wherever the memory ends: no force is given until there is enough for all.
+    var enough = 0;
+    k = 0;
+    while (enough == 0 && k < 5000) {
+        fl_fail_after(k);
+        var code = pavan_physics_apply(&one, bodies[0], &list, 40, &air, 0);
+        fl_fail_after(-1);
+        if (code == PAVAN_ERR_NONE) {
+            enough = 1;
+        } elif (code != PAVAN_ERR_OUT_OF_MEMORY) {
+            k = 5000;
+        }
+        k = k + 1;
+    }
+    assert(enough == 1 && k > 40, "each refusal says that there is no memory");
+    one.step();
+    k = 0;
+    while (k < 40) {
+        done(pavan_physics_apply(&two, bodies[0], &list + k * sizeof(PavanSurface), 1, &air, 0));
+        k = k + 1;
+    }
+    two.step();
+    alike(&one, &two, bodies[0], "40 surfaces on one");
+    # What pavan takes it gives back, refused or not. A static body's forces are found, and not given to impetus.
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.body_type = IM_BODY_STATIC;
+    d.position = ImVec3_new(0.0, 0.0, -50.0);
+    var still = one.add_body(d);
+    fl_poison_enable();
+    var live = fl_live_count();
+    var held = 0;
+    enough = 0;
+    k = 0;
+    while (enough == 0 && k < 5000) {
+        fl_fail_after(k);
+        enough = pavan_physics_apply(&one, still, &list, 40, &air, 0) == PAVAN_ERR_NONE;
+        fl_fail_after(-1);
+        held = held + fl_live_count() - live;
+        k = k + 1;
+    }
+    assert(enough == 1 && k > 40, "there is enough in the end");
+    assert_eq(held, 0, "and none is held after any of the calls");
+    assert_eq(fl_poison_violations(), 0, "nor written past its end");
+    fl_poison_disable();
+    one.free();
+    two.free();
+    return 0;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# `text` is refused for `why`, and leaves the record.
+fn not_read(from, size, text, why): i64 {
+    var record: i64[16];
+    var before: i64[16];
+    memset(&record, 85, 128);
+    memset(&before, 85, 128);
+    told(fncall4(from, &record, text, strlen(text), &ERR), &ERR);
+    refused(&ERR, PAVAN_ERR_DESERIALIZE, why, text);
+    return assert(memeq(&record, &before, size) == 1, "and the record is as it was");
+}
+
+# `text` is read, and written again as `want`.
+fn reads_as(from, to, text, want): i64 {
+    var record: i64[16];
+    var out: PavanBuf;
+    pavan_buf_init(&out, 0);
+    done(fncall4(from, &record, text, strlen(text), 0));
+    done(fncall2(to, &record, &out));
+    reads(&out, want, want);
+    pavan_buf_drop(&out);
+    return 0;
+}
+
+fn test_json() {
+    test_group("JSON");
+    var body = "{\"reference_area\":16.2,\"cd0\":0.027,\"aspect_ratio\":7.5,\"oswald_efficiency\":0.8,\"chord\":1.5}";
+    var surface = "{\"body\":{\"reference_area\":16.2,\"cd0\":0.027,\"aspect_ratio\":7.5,\"oswald_efficiency\":0.8,"
+        + "\"chord\":1.5},\"normal\":[0.0,1.0,0.0],\"point\":[0.25,-1.0,2.0]}";
+    var s: PavanSurface;
+    var out: PavanBuf;
+    pavan_buf_init(&out, 0);
+    a_surface(&s, 16.2, 0.027, 7.5, 0.8, vec(0.0, 2.0, 0.0), vec(0.25, -1.0, 2.0));
+    s.body.chord = 1.5;
+    done(pavan_surface_to_json(&s, &out));
+    reads(&out, surface, "a surface");
+    var back: PavanSurface;
+    done(pavan_surface_from_json(&back, out.ptr, out.len, 0));
+    assert(memeq(&back, &s, sizeof(PavanSurface)) == 1, "read back");
+    reads_as(&pavan_surface_from_json, &pavan_surface_to_json,
+      "[[16.2,0.027,7.5,0.8,1.5],[0,1,0],[0.25,-1,2]]", surface);
+    not_read(&pavan_surface_from_json, 88, "{}", "body: missing");
+    not_read(&pavan_surface_from_json, 88, "[[1,2,3,4,5],[0,1],[0,0,0]]",
+      "normal: expected an array of another length");
+    not_read(&pavan_surface_from_json, 88, "[[1,2,3,4,5],[0,1,0],[0,0,\"0\"]]", "point: expected a number");
+    var uniform = "{\"wind\":[3.0,0.0,-4.0],\"density\":{\"Uniform\":1.225}}";
+    var standard = "{\"wind\":[3.0,0.0,-4.0],\"density\":{\"Standard\":120.0}}";
+    reads_as(&pavan_physics_air_from_json, &pavan_physics_air_to_json, uniform, uniform);
+    reads_as(&pavan_physics_air_from_json, &pavan_physics_air_to_json, standard, standard);
+    var air: PavanPhysicsAir;
+    var again: PavanPhysicsAir;
+    an_air(&air, RHO, 3.0, 0.0, -4.0);
+    done(pavan_physics_air_from_json(&again, uniform, strlen(uniform), 0));
+    assert(memeq(&again, &air, sizeof(PavanPhysicsAir)) == 1, "the air read is the air made");
+    not_read(&pavan_physics_air_from_json, 48, "{\"wind\":[0,0,0]}", "density: missing");
+    not_read(&pavan_physics_air_from_json, 48, "{\"wind\":[0,0,0],\"density\":1.2}",
+      "density: expected one of \"Uniform\" and \"Standard\"");
+    not_read(&pavan_physics_air_from_json, 48, "{\"wind\":[0,0,0],\"density\":{\"Thin\":1.2}}",
+      "density: expected \"Uniform\" or \"Standard\"");
+    not_read(&pavan_physics_air_from_json, 48, "{\"density\":{\"Uniform\":1.2}}", "wind: missing");
+    air.kind = 9;
+    out.len = 1;
+    assert_eq(pavan_physics_air_to_json(&air, &out), PAVAN_ERR_INVALID_GEOMETRY, "air of no kind is not written");
+    assert_eq(out.len, 1, "at all");
+    pavan_buf_drop(&out);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    pavan_error_init(&ERR, 0);
+    test_records();
+    test_forces();
+    test_symmetry();
+    test_height();
+    test_refusals();
+    test_group("a force through a step");
+    a_push(1);
+    a_push(4);
+    test_falling();
+    test_dart();
+    test_damping();
+    test_turned();
+    test_up();
+    test_sleep();
+    test_nothing_done();
+    test_many();
+    test_json();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

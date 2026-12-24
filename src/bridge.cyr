@@ -168,8 +168,9 @@ fn pavan_mach_to_shock_noise_db(mach: f64): f64 {
 # ── ushma: heat ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # Heating rate h (T₀ − T_w) (W/m²) of a wall by a flow of stagnation temperature T₀ (K), h the convective coefficient
-# (W/(m²·K)). T₀ gives an upper bound: a boundary layer heats with the recovery temperature T(1 + r(γ − 1)/2 M²), r
-# about 0.85 laminar and 0.89 turbulent, which may be passed in its place.
+# (W/(m²·K)). T₀ gives an upper bound: a boundary layer heats with the recovery temperature, which may be passed in its
+# place: pavan_recovery_temperature has it, and pavan_plate_heat_transfer_coefficient the h of a flat plate. These two
+# are also the t_fluid and the h of ushma's us_boundary_convective.
 #must_use
 #pure
 fn pavan_stagnation_to_heat_flux(stag_temperature_k: f64, wall_temperature_k: f64, convection_coeff_w_m2_k: f64): f64 {

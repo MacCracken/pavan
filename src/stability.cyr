@@ -210,24 +210,18 @@ fn pavan_trim(out: *PavanTrimSolution, cl_required: f64, cm_0: f64, cm_alpha: f6
     return _pavan_trim_put(out, cl_required, cl_required, 0, cm_0, cm_alpha, cm_delta_e, cl_alpha, err);
 }
 
-# The same for a weight (N) at a speed (m/s), a geopotential altitude (m) and a wing area (m²): C_L = W/(q S). The air
-# is the standard atmosphere's: in other air pass its density altitude, not its pressure altitude, or give pavan_trim
-# C_L = W/(q S).
-#
-# PAVAN_ERR_INVALID_VELOCITY or PAVAN_ERR_INVALID_GEOMETRY for a speed or an area that is not positive;
-# PAVAN_ERR_COMPUTATION for a weight, speed, altitude or area that is not finite, a NaN among them, for a density or a
-# dynamic pressure that is below 2^−1022 (the density is from about 3900 km up) or past the finite numbers, for a C_L
-# past them, and where pavan_trim gives it.
+# The trim for a weight (N) at a speed (m/s) and a wing area (m²) in air of the density rho (kg/m³), C_L = W/(q S).
+# `air` is what the caller has of the air, its altitude or the density itself, and `unfit` what to say when one of these
+# is not finite.
 #must_use
-fn pavan_trim_at_speed(out: *PavanTrimSolution, weight_n: f64, velocity: f64, altitude: f64, wing_area: f64, cm_0: f64,
-  cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64, err: *PavanError): i64 {
+fn _pavan_trim_in(out: *PavanTrimSolution, weight_n: f64, velocity: f64, air: f64, rho: f64, wing_area: f64, cm_0: f64,
+  cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64, unfit: cstring, err: *PavanError): i64 {
     if (velocity <= 0.0) { return _pavan_refuse(err, PAVAN_ERR_INVALID_VELOCITY, "velocity must be positive"); }
     if (wing_area <= 0.0) { return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "wing area must be positive"); }
-    if (_pavan_is_finite(weight_n) == 0 || _pavan_is_finite(velocity) == 0 || _pavan_is_finite(altitude) == 0
+    if (_pavan_is_finite(weight_n) == 0 || _pavan_is_finite(velocity) == 0 || _pavan_is_finite(air) == 0
       || _pavan_is_finite(wing_area) == 0) {
-        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "weight, velocity, altitude and wing area must be finite");
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, unfit);
     }
-    var rho: f64 = pavan_standard_density(altitude);
     var q: f64 = pavan_dynamic_pressure(rho, velocity);
     if (_pavan_is_normal(rho) == 0 || _pavan_is_normal(q) == 0) {
         return _pavan_refuse(err, PAVAN_ERR_COMPUTATION,
@@ -243,6 +237,34 @@ fn pavan_trim_at_speed(out: *PavanTrimSolution, weight_n: f64, velocity: f64, al
         return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the lift coefficient W/(q S) is past the finite numbers");
     }
     return _pavan_trim_put(out, cl, c, k, cm_0, cm_alpha, cm_delta_e, cl_alpha, err);
+}
+
+# pavan_trim for a weight (N) at a speed (m/s), a geopotential altitude (m) and a wing area (m²): C_L = W/(q S). The air
+# is the standard atmosphere's; pavan_trim_at_speed_in_air takes the density of any other.
+#
+# PAVAN_ERR_INVALID_VELOCITY or PAVAN_ERR_INVALID_GEOMETRY for a speed or an area that is not positive;
+# PAVAN_ERR_COMPUTATION for a weight, speed, altitude or area that is not finite, a NaN among them, for a density or a
+# dynamic pressure that is below 2^−1022 (the density is from about 3900 km up) or past the finite numbers, for a C_L
+# past them, and where pavan_trim gives it.
+#must_use
+fn pavan_trim_at_speed(out: *PavanTrimSolution, weight_n: f64, velocity: f64, altitude: f64, wing_area: f64, cm_0: f64,
+  cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64, err: *PavanError): i64 {
+    var rho: f64 = pavan_standard_density(altitude);
+    return _pavan_trim_in(out, weight_n, velocity, altitude, rho, wing_area, cm_0, cm_alpha, cm_delta_e, cl_alpha,
+      "weight, velocity, altitude and wing area must be finite", err);
+}
+
+# The same in air of a given density (kg/m³), such as badal_atmospheric_state_density has it.
+#
+# It refuses what pavan_trim_at_speed does, with the same codes, a density in the place of the altitude, and first of
+# all, with PAVAN_ERR_COMPUTATION too, a density that is not positive: that is what pavan_trim_at_speed gives at an
+# altitude where the standard atmosphere has no air left.
+#must_use
+fn pavan_trim_at_speed_in_air(out: *PavanTrimSolution, weight_n: f64, velocity: f64, density: f64, wing_area: f64,
+  cm_0: f64, cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64, err: *PavanError): i64 {
+    if (density <= 0.0) { return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "density must be positive"); }
+    return _pavan_trim_in(out, weight_n, velocity, density, density, wing_area, cm_0, cm_alpha, cm_delta_e, cl_alpha,
+      "weight, velocity, density and wing area must be finite", err);
 }
 
 # ── JSON, as serde_json writes 1.1.1's types ────────────────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-# boundary.cyr — flat-plate boundary layers: thickness, skin friction and transition (boundary.rs).
+# boundary.cyr — flat-plate boundary layers: thickness, skin friction and transition (boundary.rs), and heat.
 #
 # The laminar constants are those of Blasius' equation f''' + ½ f f'' = 0 itself, solved in scripts/oracle/sources.py.
 # The turbulent ones are published fits of the 1/7-power profile, kept as they are published, and not of one family: the
@@ -50,4 +50,43 @@ fn pavan_skin_friction_turbulent(reynolds_x: f64): f64 {
     if (reynolds_x <= 0.0) { return 0.0; }
     var root, rest = _pavan_pow_ratio(reynolds_x, 1, 7);
     return 0.027 / root;
+}
+
+# The recovery temperature T(1 + r M²/5) (K) of air, γ = 1.4: what a wall that takes no heat comes to beside a stream
+# of temperature T at Mach M, and the fluid's temperature that drives the heat into one that does. The recovery factor
+# r is √Pr in a laminar layer (Pr from 0.72 to 1.2, M to 10) and ∛Pr in a turbulent one, where `turbulent` is not 0
+# (Pr from 0.5 to 2): NACA TN 2077, eqs. 2 and 3, some 0.845 and 0.89 for air. Its own plate had 0.881 and from 0.884 to
+# 0.897, each to 0.007, at M = 2.4. T itself for a Prandtl number that is not positive.
+#must_use
+fn pavan_recovery_temperature(temperature_k: f64, mach: f64, prandtl: f64, turbulent): f64 {
+    if (prandtl <= 0.0) { return temperature_k; }
+    var factor: f64 = f64_sqrt(prandtl);
+    if (turbulent) { factor = _pavan_cbrt(prandtl); }
+    var rise: f64 = factor * (mach * mach);
+    if (rise == _pavan_inf()) { return _pavan_product(temperature_k, mach, mach, factor, 5.0, 1.0, 1.0); }
+    return temperature_k * (1.0 + rise / 5.0);
+}
+
+# The heat transfer coefficient h = Nu_x k/x (W/(m²·K)) of a flat plate, x metres from its leading edge, for a stream
+# with a Reynolds number Re_x and a Prandtl number there, and a fluid of conductivity k (W/(m·K)). It is that of the
+# skin frictions above by the analogy St Pr^(2/3) = C_f/2 of Reynolds and Colburn:
+# Nu_x = f''(0) √Re_x ∛Pr = 0.332 √Re_x ∛Pr laminar, and 0.0135 Re_x^(6/7) ∛Pr where `turbulent` is not 0.
+#
+# The plate is smooth and of one temperature from its leading edge on, with no pressure gradient. The laminar law is
+# then within 2 % of the exact solution (Pohlhausen's) for any Prandtl number of 0.6 or more, and gives too much below:
+# 2 % at 0.45, 10 % at 0.1, and more in a liquid metal. The turbulent one is as uncertain as its friction: beside the
+# usual 0.0296 Re_x^(4/5) ∛Pr, which is for Prandtl numbers from 0.6 to 60 (table 7.1 of Brigham Young University's
+# ME 340), it is 3 % less at Re_x = 5e5 and 15 % more at 1e7. Take it for the same Prandtl numbers.
+# 0 for a length, a Reynolds number or a Prandtl number that is not positive.
+#must_use
+fn pavan_plate_heat_transfer_coefficient(x: f64, reynolds_x: f64, prandtl: f64, conductivity: f64, turbulent): f64 {
+    if (x <= 0.0 || reynolds_x <= 0.0 || prandtl <= 0.0) { return 0.0; }
+    var third: f64 = _pavan_cbrt(prandtl);
+    if (turbulent) {
+        var root, rest = _pavan_pow_ratio(reynolds_x, 1, 7);
+        if (reynolds_x == _pavan_inf()) { root = 1.0; }            # not ∞/∞
+        return _pavan_product(0.0135, reynolds_x, third, conductivity, root, x, 1.0);
+    }
+    var speed: f64 = f64_sqrt(reynolds_x);
+    return _pavan_product(0.5 * _PAVAN_BLASIUS_CF, speed, third, conductivity, x, 1.0, 1.0);
 }

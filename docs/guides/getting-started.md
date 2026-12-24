@@ -19,9 +19,10 @@ sys_exit_group(0);
 Units are SI and angles radians, but for `pavan_wind_chill`, in degrees Celsius and km/h, and the two noise levels, in dB. Altitudes are geopotential;
 `pavan_geopotential_altitude` converts a geometric one.
 
-Where a function takes an altitude, its air is the standard atmosphere's. In other air pass the density altitude, where the standard has that density
-(`badal_density_altitude` gives it), not the pressure altitude. Or give the density itself to `pavan_compute_aero_force`, with C_L from
-`pavan_aero_body_lift_curve_slope` and C_D from `pavan_drag_coefficient`.
+Where a function takes an altitude, its air is the standard atmosphere's. In other air an engine, `pavan_compute_thrust`, takes the density altitude, which
+`pavan_density_altitude` gives and which is not the pressure altitude. An aircraft's forces and its trim take the density itself, by
+`pavan_aero_body_compute_forces_in_air` and `pavan_trim_at_speed_in_air`. That altitude stands for the density alone: what also takes the temperature or the
+viscosity from an altitude, such as `pavan_bl_mesh_params` and the CFD's flight conditions, has no altitude for a hotter day.
 
 ## A function that can refuse
 
@@ -134,7 +135,7 @@ modules = ["dist/pravash.cyr"]
 
 [deps.pavan]
 git = "https://github.com/MacCracken/pavan.git"
-tag = "2.0.1"
+tag = "2.1.0"
 modules = ["dist/pavan.cyr", "dist/pavan-cfd.cyr"]
 ```
 
@@ -192,6 +193,10 @@ Every function is within the error limit of its own formula. How well the formul
 | `PavanAeroBody` | Wings. An aspect ratio of 0 means no finite-span correction, 2π sin α | A body without a wing: `pavan_drag` |
 | Panel method, vortex lattice | Attached flow without viscosity, far below the speed of sound | No stall and no friction |
 | Boundary layer | A flat plate. `pavan_is_turbulent` changes over at Re = 500,000 | |
+| A plate's heat transfer | A Prandtl number of 0.6 or more, one temperature along the plate, no pressure gradient | Laminar, 10 % too much at Pr = 0.1 |
+| Air's Prandtl number | Up to some 400 K, where it is 0.8 % low | 5 % low at 600 K, 14 % at 1000 K |
+| `pavan_vlm_span_load` | The air's load alone | The wing's weight is the caller's to take off |
+| `dist/pavan-physics.cyr` | Surfaces that do not stall: the lift goes as sin α cos α | No wake of one surface on another |
 | `pavan_wind_chill` | Up to 10 °C, from 4.8 km/h at 10 m above the ground | The temperature itself: a step |
 | Wind profiles | Above the roughness length; above the ground | 0 |
 | Piston engine | Naturally aspirated | No power from 16.9 km up |
@@ -293,7 +298,8 @@ to one thread at a time.
 
 ## Beside badal, pravash and goonj
 
-The same quantity can have another order or direction there:
+[Beside the other libraries](bridges.md) has what pavan answers for a program that uses it with impetus, badal, ushma or dravya. The same quantity can have
+another order or direction there:
 
 | There | pavan |
 |---|---|

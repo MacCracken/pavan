@@ -151,6 +151,33 @@ fn pavan_pressure_altitude(pressure_pa: f64): f64 {
     return _PAVAN_ISA_H[i] + _PAVAN_ISA_IX[i] * x;
 }
 
+# Density altitude (geopotential m) of a density (kg/m³): where the standard atmosphere has it, the inverse of
+# pavan_standard_density in every layer. The density falls all the way up, in the inversions too: with ρ = p/(R T) its
+# exponent in a gradient layer is the pressure's less one. A density above sea level's gives a negative altitude, one
+# that is not positive 0, an infinite one −∞ and a NaN a NaN.
+#
+# In other air than the standard's this altitude stands for the density, and for nothing else of that air. It is the one
+# to give pavan_compute_thrust, which takes only the density from it; ask first that the density is positive, for at 0
+# an engine has all its power. A function that takes the temperature or the viscosity too, such as pavan_bl_mesh_params
+# or pavan_altitude_to_flight_conditions, finds the standard's there: no altitude stands for a hotter day.
+#must_use
+fn pavan_density_altitude(density: f64): f64 {
+    if (density <= 0.0) { return 0.0; }
+    if (density > 200.0) {
+        # Under _PAVAN_ISA_DEEP: by the power, as there. The f64 IED[0] lacks 1.1e-19 of its exact value, which is less
+        # than a last bit of the power for every density, and needs no _pavan_pow_low.
+        var h: f64 = _pavan_pow(density / _PAVAN_ISA_RHO[0], _PAVAN_ISA_IED[0]);
+        return _PAVAN_ISA_IX[0] * (h - 1.0);
+    }
+    # The highest layer whose base density is at or above the given one.
+    var i = 0;
+    while (i < 7 && density <= _PAVAN_ISA_RHO[i + 1]) { i = i + 1; }
+    var ln_ratio: f64 = _pavan_ln_ratio(density, _PAVAN_ISA_RHO[i]);
+    if (_PAVAN_ISA_L[i] == 0.0) { return _PAVAN_ISA_H[i] + _PAVAN_ISA_IED[i] * ln_ratio; }
+    var x: f64 = _pavan_expm1(_PAVAN_ISA_IED[i] * ln_ratio);
+    return _PAVAN_ISA_H[i] + _PAVAN_ISA_IX[i] * x;
+}
+
 # Geopotential altitude h = r₀z/(r₀ + z) (m) of a geometric altitude z (m) above mean sea level, r₀ =
 # PAVAN_EARTH_RADIUS: what the other functions here take. US76's top, 86 km geometric, is 84 852 m. A NaN for z ≤ −r₀,
 # where there is no altitude.

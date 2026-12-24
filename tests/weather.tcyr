@@ -1,0 +1,228 @@
+# weather.tcyr — the air as it is, by its density: the altitude that has it in the standard atmosphere, and the forces
+# and the trim of an aircraft in it. The days are worked out by hand from the gas law ρ = p/(R T) and the troposphere's
+# ρ/ρ₀ = (1 − 0.0065 h/288.15)^4.255879735.
+
+include "tests/lib.cyr"
+
+# ICAO Doc 7488/3, Manual of the ICAO Standard Atmosphere (3rd ed., 1993), table 1: geopotential altitude (m), and the
+# density (kg/m³) to the six digits printed, up to 2.5 units of the last from the table's own equations.
+var ICAO: f64[20] = {
+    -5000.0, 1.93047, 0.0, 1.225, 11000.0, 0.363918, 20000.0, 0.0880345, 32000.0, 0.0132249, 47000.0, 0.00142752,
+    50000.0, 0.000977519, 51000.0, 0.0008616, 71000.0, 0.0000642105, 80000.0, 0.0000157004
+};
+
+# Altitudes (m) to go there and back from, two or more in each layer.
+var ALTITUDES: f64[22] = { -150000.0, -99000.0, -2000.0, 0.0, 5000.0, 10999.0, 11001.0, 15000.0, 19999.0, 20001.0,
+    25000.0, 31999.0, 40000.0, 46999.0, 49000.0, 50999.0, 52000.0, 60000.0, 72000.0, 80000.0, 90000.0, 500000.0 };
+
+# A day of 35 °C at sea level's pressure: 1.225 · 288.15/308.15 kg/m³.
+const HOT = 1.1454932662664288;
+
+fn test_density_altitude() {
+    test_group("the density altitude");
+    var i = 0;
+    while (i < 8) {
+        same(pavan_density_altitude(_PAVAN_ISA_RHO[i]), _PAVAN_ISA_H[i], "a layer's base has its own altitude");
+        same(pavan_density_altitude(pavan_standard_density(_PAVAN_ISA_H[i])), _PAVAN_ISA_H[i], "there and back");
+        i = i + 1;
+    }
+    same(pavan_density_altitude(1.225), 0.0, "sea level's density is at 0 m");
+    i = 0;
+    while (i < 10) {
+        # What the digits left out are worth: at most 0.04 m, and nothing at sea level.
+        near(pavan_density_altitude(ICAO[2 * i + 1]), ICAO[2 * i], 0.04, "a row of ICAO's table");
+        i = i + 1;
+    }
+    i = 0;
+    var last: f64 = NEG_INFINITY;
+    while (i < 22) {
+        var h: f64 = ALTITUDES[i];
+        var back: f64 = pavan_density_altitude(pavan_standard_density(h));
+        near(back, h, 0.0000000003, "the way back from an altitude");
+        assert(back > last, "thinner air is higher, in the inversions too");
+        last = back;
+        i = i + 1;
+    }
+    # The two ways to the altitude meet at 200 kg/m³, some 102 km down.
+    near(pavan_density_altitude(200.0), -102449.21505301079, 0.0000000002, "200 kg/m³ is at −102 449 m");
+    near(pavan_density_altitude(200.00000000000003), -102449.21505301079, 0.0000000002, "and so is what is next to it");
+
+    test_group("the density altitude of a day");
+    near(pavan_density_altitude(HOT), 693.5130169090220, 0.0000000003, "35 °C at sea level is 694 m, 2275 ft");
+    near(pavan_density_altitude(1.225 * 288.15 / 253.15), -1369.6400011864518, 0.000000001,
+      "and −20 °C is 1370 m below it");
+    # The standard's pressure at 1655 m, 82 960.0361 Pa, at 35 °C.
+    var rho: f64 = pavan_standard_pressure(1655.0) / (PAVAN_GAS_CONSTANT_AIR * 308.15);
+    near(rho, 0.9378747868043013, 0.000000000000001, "Denver's air at 35 °C: 0.938 kg/m³");
+    near(pavan_density_altitude(rho), 2696.5026026701901, 0.000000005, "is that of 2697 m, 8847 ft");
+    near(pavan_pressure_altitude(82960.03614467595), 1655.0, 0.0000000003, "a kilometre above its pressure altitude");
+
+    test_group("densities that no day has");
+    same(pavan_density_altitude(0.0), 0.0, "0 for no air");
+    same(pavan_density_altitude(-1.2), 0.0, "0 for less than none");
+    same(pavan_density_altitude(NEG_INFINITY), 0.0, "however much");
+    same(pavan_density_altitude(INFINITY), NEG_INFINITY, "no bottom");
+    is_nan(pavan_density_altitude(NAN), "a NaN of a NaN");
+    var dense: f64 = 0x6974E718D7D7625A;                            # 1e200
+    near(pavan_density_altitude(dense) / -4166824006540256000000000000000000000000000000000000.0, 1.0,
+      0.000000000000001, "1e200 kg/m³ is 4.2e51 m down");
+    var least = 1;
+    var thin: f64 = load64(&least);                                 # 2^−1074: 84 852 m and 5472.14 m · ln(ρ_b/ρ)
+    near(pavan_density_altitude(thin), 4093548.97, 0.005, "the least density there is, 4094 km up");
+    return 0;
+}
+
+fn test_forces() {
+    test_group("an aircraft in air of a density");
+    var a: PavanAeroBody;
+    var f: PavanAeroForce;
+    var g: PavanAeroForce;
+    pavan_aero_body_light_aircraft(&a);
+    # q = 2061.89 Pa on 16.2 m², C_L = 4.827235 sin 5° = 0.420721 and C_D = 0.027 + C_L²/(6π) = 0.0363905
+    pavan_aero_body_compute_forces_in_air(&f, &a, 60.0, HOT, rad(5.0));
+    near(f.lift, 14053.176830635086, 0.00000000005, "a lift of 14 053 N at 60 m/s, 5° and 35 °C");
+    near(f.drag, 1215.5360422969162, 0.00000000001, "a drag of 1216 N");
+    same(f.moment, 0.0, "and no moment");
+    pavan_aero_body_compute_forces(&g, &a, 60.0, 0.0, rad(5.0));
+    near(f.lift / g.lift, 288.15 / 308.15, 0.0000000000000005, "less than the standard's by the temperatures");
+    near(f.drag / g.drag, 288.15 / 308.15, 0.0000000000000005, "and the drag");
+    pavan_aero_body_compute_forces(&g, &a, 60.0, pavan_density_altitude(HOT), rad(5.0));
+    near(g.lift / f.lift, 1.0, 0.000000000000001, "the same at the density altitude");
+    near(g.drag / f.drag, 1.0, 0.000000000000001, "and that drag");
+    var i = 0;
+    while (i < 22) {
+        pavan_aero_body_compute_forces(&f, &a, 60.0, ALTITUDES[i], 0.05);
+        pavan_aero_body_compute_forces_in_air(&g, &a, 60.0, pavan_standard_density(ALTITUDES[i]), 0.05);
+        same(g.lift, f.lift, "an altitude's density gives its lift");
+        same(g.drag, f.drag, "and its drag");
+        i = i + 1;
+    }
+
+    test_group("air that is hardly there, or none");
+    # V² is 2^1000 and the density 2^−1050, no f64 with all its digits: q is 2^−51 Pa, as it is at 1 m/s and
+    # 2^−50 kg/m³.
+    var bits = 1 << 24;
+    var thin: f64 = load64(&bits);
+    bits = (1023 + 500) << 52;
+    var fast: f64 = load64(&bits);
+    bits = (1023 - 50) << 52;
+    var plain: f64 = load64(&bits);
+    pavan_aero_body_compute_forces_in_air(&f, &a, fast, thin, 0.05);
+    pavan_aero_body_compute_forces_in_air(&g, &a, 1.0, plain, 0.05);
+    assert(g.lift > 0.0, "a lift");
+    near(f.lift / g.lift, 1.0, 0.0000000000000005, "for q, and not for the density");
+    near(f.drag / g.drag, 1.0, 0.0000000000000005, "and a drag");
+    pavan_aero_body_compute_forces_in_air(&f, &a, 60.0, 0.0, 0.05);
+    same(f.lift, 0.0, "no lift without air");
+    same(f.drag, 0.0, "and no drag");
+    pavan_aero_body_compute_forces_in_air(&f, &a, 60.0, NAN, 0.05);
+    is_nan(f.lift, "a NaN density has a NaN lift");
+    is_nan(f.drag, "and drag");
+    pavan_aero_body_compute_forces_in_air(&f, &a, 60.0, HOT, 0.05);
+    pavan_aero_body_compute_forces_in_air(_pavan_field(&a, 0), &a, 60.0, HOT, 0.05);
+    same(load64(&a), load64(&f), "the same in the body's own place");
+    same(load64(&a + 8), load64(&f + 8), "and its drag there");
+    return 0;
+}
+
+# The code of a trim in air, which has to be what `err` says too; −1 when a refusal changed the result.
+#must_use
+fn trim_code(weight: f64, v: f64, density: f64, area: f64, elevator: f64, slope: f64, err: *PavanError): i64 {
+    var t: PavanTrimSolution;
+    t.alpha_rad = 1.0;
+    t.elevator_rad = 2.0;
+    t.cl = 3.0;
+    t.cd = 4.0;
+    t.cm_residual = 5.0;
+    var e = pavan_trim_at_speed_in_air(&t, weight, v, density, area, 0.05, -1.0, elevator, slope, err);
+    told(e, err);
+    if (e != 0 && !(t.alpha_rad == 1.0 && t.elevator_rad == 2.0 && t.cl == 3.0 && t.cd == 4.0
+        && t.cm_residual == 5.0)) { return -1; }
+    return e;
+}
+
+fn test_trim() {
+    test_group("a trim in air of a density");
+    var t: PavanTrimSolution;
+    var s: PavanTrimSolution;
+    done(pavan_trim_at_speed_in_air(&t, 10000.0, 60.0, HOT, 16.2, 0.05, -1.0, -1.5, 5.0, 0));
+    near(t.cl, 0.29937803933013291, 0.0000000000000002, "C_L = 10 000/(2061.89 · 16.2)");
+    near(t.alpha_rad, 0.059875607866026584, 0.00000000000000003, "α = C_L/5");
+    near(t.elevator_rad, -0.0065837385773510557, 0.00000000000000003, "δ = (0.05 − α)/1.5");
+    near(t.cm_residual, 0.0, 0.00000000000000002, "no moment left");
+    same(t.cd, 0.0, "nor a drag given");
+    done(pavan_trim_at_speed(&s, 10000.0, 60.0, 0.0, 16.2, 0.05, -1.0, -1.5, 5.0, 0));
+    near(t.alpha_rad / s.alpha_rad, 308.15 / 288.15, 0.0000000000000005, "more α than the standard day's");
+    done(pavan_trim_at_speed(&s, 10000.0, 60.0, pavan_density_altitude(HOT), 16.2, 0.05, -1.0, -1.5, 5.0, 0));
+    near(s.alpha_rad / t.alpha_rad, 1.0, 0.000000000000001, "the same α at the density altitude");
+    var i = 0;
+    while (i < 22) {
+        var rho: f64 = pavan_standard_density(ALTITUDES[i]);
+        done(pavan_trim_at_speed(&s, 10000.0, 60.0, ALTITUDES[i], 16.2, 0.05, -1.0, -1.5, 5.0, 0));
+        done(pavan_trim_at_speed_in_air(&t, 10000.0, 60.0, rho, 16.2, 0.05, -1.0, -1.5, 5.0, 0));
+        same(t.cl, s.cl, "an altitude's density gives its C_L");
+        same(t.alpha_rad, s.alpha_rad, "its α");
+        same(t.elevator_rad, s.elevator_rad, "and its δ");
+        i = i + 1;
+    }
+
+    test_group("trims in air that are refused");
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    var bad = PAVAN_ERR_COMPUTATION;
+    assert_eq(trim_code(10000.0, 60.0, 0.0, 16.2, -1.5, 5.0, &err), bad, "without air");
+    refused(&err, bad, "density must be positive", "a density of 0 says so");
+    assert_eq(trim_code(10000.0, 0.0, -1.2, 0.0, -1.5, 5.0, &err), bad, "less than none");
+    refused(&err, bad, "density must be positive", "which is said first");
+    var unfit = "weight, velocity, density and wing area must be finite";
+    assert_eq(trim_code(10000.0, 60.0, NAN, 16.2, -1.5, 5.0, &err), bad, "a NaN density");
+    refused(&err, bad, unfit, "names the four");
+    assert_eq(trim_code(10000.0, 60.0, INFINITY, 16.2, -1.5, 5.0, &err), bad, "an endless one");
+    refused(&err, bad, unfit, "names them too");
+    assert_eq(trim_code(NAN, 60.0, HOT, 16.2, -1.5, 5.0, &err), bad, "a NaN weight");
+    refused(&err, bad, unfit, "as well");
+    assert_eq(trim_code(10000.0, NAN, HOT, 16.2, -1.5, 5.0, &err), bad, "a NaN speed");
+    refused(&err, bad, unfit, "as well");
+    assert_eq(trim_code(10000.0, 60.0, HOT, INFINITY, -1.5, 5.0, &err), bad, "an endless wing");
+    refused(&err, bad, unfit, "as well");
+    assert_eq(trim_code(10000.0, 0.0, HOT, 16.2, -1.5, 5.0, &err), PAVAN_ERR_INVALID_VELOCITY, "at rest");
+    refused(&err, PAVAN_ERR_INVALID_VELOCITY, "velocity must be positive", "says so");
+    assert_eq(trim_code(10000.0, 60.0, HOT, 0.0, -1.5, 5.0, &err), PAVAN_ERR_INVALID_GEOMETRY, "without a wing");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "wing area must be positive", "says so");
+    var few = 1 << 24;
+    var thin: f64 = load64(&few);                                   # 2^−1050
+    var small = "the dynamic pressure is too small or past the finite numbers";
+    assert_eq(trim_code(10000.0, 60.0, thin, 16.2, -1.5, 5.0, &err), bad, "a density of few digits");
+    refused(&err, bad, small, "is too small");
+    var huge: f64 = 0x6974E718D7D7625A;                             # 1e200
+    assert_eq(trim_code(10000.0, huge, HOT, 16.2, -1.5, 5.0, &err), bad, "a speed whose square is past the f64s");
+    refused(&err, bad, small, "is too fast");
+    assert_eq(trim_code(10000.0, 60.0, HOT, 16.2, 0.0, 5.0, &err), bad, "no elevator");
+    refused(&err, bad, "zero elevator effectiveness: cannot trim", "as pavan_trim says it");
+    assert_eq(trim_code(10000.0, 60.0, HOT, 16.2, -1.5, 0.0, &err), bad, "no lift slope");
+    refused(&err, bad, "zero lift curve slope: cannot trim", "as it says that");
+    pavan_error_drop(&err);
+    return 0;
+}
+
+# The recipe for the engines, which take an altitude: the density altitude.
+fn test_thrust() {
+    test_group("engines in air of a density");
+    var h: f64 = pavan_density_altitude(HOT);
+    near(pavan_jet_thrust_at_altitude(50000.0, h, 0.7), 47705.617380944565, 0.0000000001, "a jet's T σ^0.7");
+    near(pavan_piston_power_at_altitude(150000.0, h), 138975.00894571643, 0.0000000003,
+      "a piston's P (8.55 σ − 1)/7.55");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_density_altitude();
+    test_forces();
+    test_trim();
+    test_thrust();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

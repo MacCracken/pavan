@@ -123,18 +123,19 @@ modules() { # every file of src/ but main.cyr is in one of the bundles that cyri
     diff <(ls src/*.cyr | grep -vx src/main.cyr | LC_ALL=C sort) \
         <(sed -n '/^\[lib/,/^\]/p' cyrius.cyml | sed 's/#.*//' | grep -o 'src/[^"]*' | LC_ALL=C sort) && echo clean
 }
-version() { # the documents tell a program to depend on this version, and on the pravash that cyrius.cyml names
-    local v pravash f rc=0
+version() { # the documents tell a program to depend on this version, and on the partners' that cyrius.cyml names
+    local v partner tag f rc=0
     v=$(tr -d '[:space:]' < VERSION)
-    pravash=$(sed -n '/^\[deps\.pravash\]/,/^tag = /s/^tag = "\(.*\)".*/\1/p' cyrius.cyml)
-    for f in README.md docs/guides/getting-started.md; do
+    for f in README.md docs/guides/getting-started.md docs/guides/bridges.md; do
         [ "$(tags "$f" pavan)" = "$v" ] || { echo "$f asks for pavan $(tags "$f" pavan) and VERSION is $v"; rc=1; }
     done
-    f=docs/guides/getting-started.md
-    if [ "$(tags "$f" pravash)" != "$pravash" ]; then
-        echo "$f asks for pravash $(tags "$f" pravash) and cyrius.cyml for $pravash"
+    while read -r partner f; do
+        tag=$(sed -n '/^\[deps\.'"$partner"'\]/,/^tag = /s/^tag = "\(.*\)".*/\1/p' cyrius.cyml)
+        [ "$(tags "$f" "$partner")" = "$tag" ] && continue
+        echo "$f asks for $partner $(tags "$f" "$partner") and cyrius.cyml for $tag"
         rc=1
-    fi
+    done <<< 'pravash docs/guides/getting-started.md
+impetus docs/guides/bridges.md'
     [ $rc -ne 0 ] || echo clean
     return $rc
 }
@@ -176,13 +177,16 @@ lint() { # what cyrlint says, but for the lines it has for a file without a warn
         !/^0 (untracked deferrals|warnings)$/{if (file) print file; file = ""; print}' <<< "$said"
     return 1
 }
-# --check also builds each bundle by itself but for the names of the library it stands on; the examples build both with
-# them.
-bundles() { # what distlib says of the bundles, or of what is wrong with one
-    local said
-    said=$(cyrius distlib --check 2>&1) && { echo "$said"; return 0; }
-    grep -E 'STALE|error:' <<< "$said" || echo "$said"
-    return 1
+# --check also builds each bundle by itself but for the names of the library it stands on; the examples build them all
+# with those.
+bundles() { # each bundle of cyrius.cyml is current, or what distlib says is wrong with one
+    local said b rc=0
+    said=$(cyrius distlib --check 2>&1) || { grep -E 'STALE|error:' <<< "$said" || echo "$said"; return 1; }
+    for b in pavan $(sed -n 's/^\[lib\.\(.*\)\]$/pavan-\1/p' cyrius.cyml); do
+        grep -qx "  current: dist/$b.cyr" <<< "$said" || { echo "nothing is said of dist/$b.cyr"; rc=1; }
+    done
+    echo "$said"
+    return $rc
 }
 reached() { # the fuzz harness enters every public function, but for the one that only a build with -D PAVAN_LOGGING has
     limited "$OUT/fuzz-reach" || return 1
@@ -214,7 +218,7 @@ for f in docs/examples/*.cyr; do examples+=("$(basename "$f" .cyr)"); done
 
 # A build that resolves dependencies writes lib/ again, so the lock is looked at first and compared at the end.
 sha256sum cyrius.lock $(find lib -type f | sort) > "$OUT/deps.before"
-step lock '^1 deps resolved$' cyrius deps --locked --features cfd
+step lock '^2 deps resolved$' cyrius deps --locked --features cfd,physics
 stop_if_failed
 step modules '^clean$' modules
 step version '^clean$' version
@@ -222,7 +226,7 @@ step results '^clean$' results
 step constants 'is current$' python3 -B scripts/oracle/gen.py --check
 step format '^clean$' format
 step lint '^clean$' lint
-step bundles '^  current: dist/pavan-cfd.cyr$' bundles
+step bundles '^  current: dist/pavan-physics.cyr$' bundles
 
 for t in x86 arm win; do
     e=; [ $t = win ] && e=.exe

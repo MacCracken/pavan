@@ -1,0 +1,404 @@
+# loads.tcyr — the shear force and the bending moment along a wing: loadings whose loads are known, the lattice's own
+# solutions, sums that cancel or leave the f64s, and what is refused.
+
+include "tests/lib.cyr"
+
+var ERR = PavanError { 0, 0, 0, 0, 0 };
+var WING = PavanWingGeometry { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0 };
+var SOLUTION = PavanVlmSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0 };
+var LOAD = PavanSpanLoad { 0.0, 0.0 };
+
+# Air and a speed whose ρ V is 80, exactly.
+const RHO = 1.25;
+const V = 64.0;
+
+# Makes SOLUTION one with these circulations for WING, a rectangular wing of this lattice, and with zeros for the lifts
+# of the strips.
+fn made_by_hand(span: f64, n_span, n_chord, circulations): i64 {
+    pavan_wing_rectangular(&WING, span, 1.0, n_span, n_chord);
+    pavan_vlm_solution_drop(&SOLUTION);
+    var i = 0;
+    while (i < 2 * n_span) {
+        done(pavan_buf_add_f64(&SOLUTION + offsetof(PavanVlmSolution, span_cl), 0.0));
+        i = i + 1;
+    }
+    return done(_pavan_buf_append(&SOLUTION + offsetof(PavanVlmSolution, circulation), circulations,
+        2 * n_span * n_chord, 8));
+}
+
+# LOAD is that of the station y.
+fn load_at(rho: f64, v: f64, y: f64): i64 {
+    return done(pavan_vlm_span_load(&LOAD, &SOLUTION, &WING, rho, v, y, &ERR));
+}
+
+# The station's load is these two numbers times ρ V = 80.
+fn has(y: f64, shear: f64, moment: f64, name): i64 {
+    load_at(RHO, V, y);
+    same(LOAD.shear, 80.0 * shear, name);
+    return same(LOAD.bending_moment, 80.0 * moment, name);
+}
+
+var ALIKE: f64[4] = { 2.0, 2.0, 2.0, 2.0 };
+var FOUR: f64[4] = { 1.0, 2.0, 3.0, 4.0 };
+var DOWN: f64[4] = { -1.0, 0.0, 0.0, -1.0 };
+var ENDLESS: f64[4] = { 1.0, 1.0, 1.0, INFINITY };
+var EIGHT: f64[8] = { 0.25, 0.75, 5.0, -3.0, 1.0, 2.0, 3.5, 0.5 };
+
+# Four strips on a span of 9 m are 2 m wide each: their edges are at −4, −2, 0, 2 and 4 m, ¼ of a strip inside the tips.
+fn test_by_hand() {
+    test_group("a circulation of 2 m²/s all along: l = 160 N/m, l (4 − y) and l (4 − y)²/2");
+    made_by_hand(9.0, 2, 1, &ALIKE);
+    has(0.0, 8.0, 16.0, "at the root 640 N and 1280 N m");
+    has(-0.0, 8.0, 16.0, "at −0 too");
+    has(1.0, 6.0, 9.0, "in a strip");
+    has(-1.0, 6.0, 9.0, "and on the left, as much");
+    has(2.0, 4.0, 4.0, "between two strips");
+    has(3.5, 1.0, 0.25, "in the last one");
+    has(4.0, 0.0, 0.0, "nothing where the lattice ends");
+    has(4.25, 0.0, 0.0, "nor beyond that");
+    has(4.5, 0.0, 0.0, "nor at the tip");
+    has(-4.5, 0.0, 0.0, "nor at the left one");
+
+    test_group("1, 2, 3 and 4 m²/s from the left tip on");
+    made_by_hand(9.0, 2, 1, &FOUR);
+    has(0.0, 14.0, 30.0, "2 (3 + 4), and 2 (3 · 1 + 4 · 3), at the right half's root");
+    has(-0.0, 14.0, 30.0, "which −0 is too");
+    has(-1.0 / _pavan_two_to(1000), 6.0, 10.0, "2 (2 + 1), and 2 (2 · 1 + 1 · 3), at the left one's");
+    has(1.0, 11.0, 17.5, "3 + 2 · 4, and 3/2 + 2 · 4 · 2");
+    has(-1.0, 4.0, 5.0, "2 + 2 · 1, and 2/2 + 2 · 1 · 2");
+    has(2.0, 8.0, 8.0, "2 · 4 and 4 · 2²/2");
+    has(3.0, 4.0, 2.0, "4 and 4/2");
+    has(-3.0, 1.0, 0.5, "1 and 1/2");
+
+    test_group("strips of two panels: 1, 2, 3 and 4 m²/s again, with a lift down among them");
+    made_by_hand(9.0, 2, 2, &EIGHT);
+    has(0.0, 14.0, 30.0, "at the right root");
+    has(-1.0, 4.0, 5.0, "on the left");
+
+    test_group("a lift down bends the tip down");
+    made_by_hand(9.0, 2, 1, &DOWN);
+    has(0.0, -2.0, -6.0, "both are negative");
+    DOWN[1] = 1.0;
+    DOWN[2] = 1.0;
+    made_by_hand(9.0, 2, 1, &DOWN);
+    has(0.0, 0.0, -4.0, "a tip as much down as the root is up: no force, and a moment");
+    has(-1.0, -1.0, -3.5, "and in the strip beside the root");
+}
+
+# Γ₀ √(1 − η²), η = 2y/b, taken at the middle of each of 2n strips.
+fn elliptic(n, span: f64, strength: f64): i64 {
+    var g: PavanBuf;
+    pavan_buf_init(&g, 0);
+    var i = 0;
+    while (i < 2 * n) {
+        var part: f64 = f64_from(2 * (2 * i + 1 - 2 * n)) / f64_from(4 * n + 1);
+        done(pavan_buf_add_f64(&g, strength * f64_sqrt(1.0 - part * part)));
+        i = i + 1;
+    }
+    made_by_hand(span, n, 1, g.ptr);
+    return pavan_buf_drop(&g);
+}
+
+# With η = cos θ: ∫ √(1 − η²) dη from η to 1 is A = (θ − sin θ cos θ)/2, and ∫ (η′ − η) √(1 − η′²) dη′ is
+# sin³ θ/3 − η A. The shear is ρ V Γ₀ b/2 of the one, and the moment ρ V Γ₀ b²/4 of the other. At the root those are π/4
+# and 1/3: with L = ρ V Γ₀ b π/4 on the whole wing the shear is L/2, and the moment L b/(3π).
+fn test_elliptic() {
+    test_group("an elliptic loading, against its integrals");
+    var span: f64 = 12.0;
+    var strength: f64 = 20.0;
+    var whole: f64 = RHO * V * strength * span * PI / 4.0;
+    elliptic(500, span, strength);
+    load_at(RHO, V, 0.0);
+    var off: f64 = f64_abs(LOAD.bending_moment / (whole * span / (3.0 * PI)) - 1.0);
+    elliptic(2000, span, strength);
+    load_at(RHO, V, 0.0);
+    near(LOAD.shear / (whole / 2.0), 1.0, 0.0001, "half the wing's lift at the root");
+    near(LOAD.bending_moment / (whole * span / (3.0 * PI)), 1.0, 0.00001, "and a moment of L b/(3π)");
+    assert(f64_abs(LOAD.bending_moment / (whole * span / (3.0 * PI)) - 1.0) < off / 4.0, "nearer with more strips");
+    var i = -9;
+    while (i < 10) {
+        var part: f64 = f64_from(i) / 10.0;
+        var turn: f64 = _pavan_atan2(f64_sqrt(1.0 - part * part), f64_abs(part));
+        var sine: f64 = _pavan_sin(turn);
+        var area: f64 = (turn - sine * f64_abs(part)) / 2.0;
+        load_at(RHO, V, part * span / 2.0);
+        near(LOAD.shear, 80.0 * strength * span / 2.0 * area, 0.0001 * whole, "the shear along the span");
+        var turned: f64 = sine * sine * sine / 3.0 - f64_abs(part) * area;
+        near(LOAD.bending_moment, 80.0 * strength * span * span / 4.0 * turned, 0.0001 * whole * span,
+          "and the moment");
+        i = i + 1;
+    }
+
+    test_group("the same circulation all along, on a wing of 2 · 5000 strips");
+    var g: PavanBuf;
+    pavan_buf_init(&g, 0);
+    i = 0;
+    while (i < 10000) {
+        done(pavan_buf_add_f64(&g, 2.0));
+        i = i + 1;
+    }
+    made_by_hand(10.0, 5000, 1, g.ptr);
+    pavan_buf_drop(&g);
+    load_at(RHO, V, 1.0);
+    near(LOAD.shear, 160.0 * 4.0, 160.0 * 0.00026, "l (b/2 − y), less the ¼ of a strip at the tip");
+    near(LOAD.bending_moment, 160.0 * 8.0, 160.0 * 0.00102, "and l (b/2 − y)²/2");
+}
+
+# WING, solved at an angle in a stream of v m/s.
+fn solve(alpha: f64, v: f64): i64 {
+    var panels: PavanBuf;
+    pavan_buf_init(&panels, 0);
+    done(pavan_vlm_generate_panels(&panels, &WING));
+    done(pavan_vlm_solve(&SOLUTION, &panels, &WING, alpha, v, &ERR));
+    return pavan_buf_drop(&panels);
+}
+
+# The root's two shears are the wing's whole lift, and the loads at any station are those of the strips' own lift
+# coefficients, c_l q c per metre at each strip's chord c, which the solver finds beside the circulations.
+fn as_solved(alpha: f64, rho: f64, v: f64, name): i64 {
+    solve(alpha, v);
+    var q: f64 = pavan_dynamic_pressure(rho, v);
+    var lift: f64 = q * pavan_wing_reference_area(&WING) * SOLUTION.cl;
+    load_at(rho, v, 0.0);
+    var shear: f64 = LOAD.shear;
+    var moment: f64 = LOAD.bending_moment;
+    load_at(rho, v, -1.0 / _pavan_two_to(1000));
+    same(LOAD.shear, shear, name);
+    same(LOAD.bending_moment, moment, "the same moment at the root's left side");
+    var strips = 2 * WING.n_span;
+    var den: f64 = f64_from(2 * strips + 1);
+    var width: f64 = 2.0 * WING.span / den;
+    var cl: *f64 = _pavan_buf_cells(&SOLUTION + offsetof(PavanVlmSolution, span_cl));
+    var forces: f64 = 0.0;
+    var turns: f64 = 0.0;
+    var size: f64 = 0.0;
+    var i = WING.n_span;
+    while (i < strips) {
+        var middle: f64 = f64_from(2 * i + 1 - strips) / den;      # of the span
+        var chord: f64 = WING.root_chord + 2.0 * middle * (WING.tip_chord - WING.root_chord);
+        var part: f64 = cl[i] * q * chord * width;
+        forces = forces + part;
+        turns = turns + part * middle * WING.span;
+        size = size + f64_abs(part);
+        i = i + 1;
+    }
+    var room: f64 = size * 0.00000000000001;                       # 1e-14, some 50 last places
+    near(2.0 * shear, lift, 2.0 * room, "both sides' shears are q S C_L");
+    near(shear, forces, room, "the shear is the strips' lift");
+    near(moment, turns, room * WING.span, "and the moment is their lift's");
+    var y: f64 = 0.3 * WING.span;
+    load_at(rho, v, y);
+    shear = LOAD.shear;
+    moment = LOAD.bending_moment;
+    load_at(rho, v, -y);
+    same(LOAD.shear, shear, "right and left alike further out");
+    return same(LOAD.bending_moment, moment, "in the moment too");
+}
+
+fn test_solved() {
+    test_group("wings that the lattice solved");
+    pavan_wing_rectangular(&WING, 8.0, 1.0, 10, 2);
+    as_solved(0.08726646259971647, 1.225, 50.0, "a rectangular wing at 5°");
+    pavan_wing_tapered(&WING, 11.0, 1.6, 0.8, 16, 4);
+    WING.sweep_le_rad = 0.5;
+    as_solved(0.05, 0.9, 120.0, "a swept, tapered one");
+    WING.twist_tip_rad = -0.1;
+    as_solved(0.05, 0.9, 120.0, "with washout: down at the tips");
+    load_at(0.9, 120.0, 4.5);
+    assert(LOAD.shear < 0.0 && LOAD.bending_moment < 0.0, "where the load is down");
+    load_at(0.9, 120.0, 0.0);
+    assert(LOAD.shear > 0.0, "and up at the root");
+    WING.dihedral_rad = 0.3;
+    as_solved(0.05, 0.9, 120.0, "with a dihedral: the lift's part, as C_L is");
+    as_solved(0.0, 0.9, 120.0, "that hangs down");
+
+    test_group("where the lift of a rectangular wing acts");
+    pavan_wing_rectangular(&WING, 8.0, 1.0, 20, 1);
+    solve(0.1, 50.0);
+    load_at(1.225, 50.0, 0.0);
+    var arm: f64 = LOAD.bending_moment / LOAD.shear / 4.0;         # of the half span
+    assert(arm > 4.0 / (3.0 * PI) && arm < 0.5, "between 4/(3π) of an ellipse and ½ of an even load");
+}
+
+var HIDDEN: f64[6] = { 0.0, 0.0, 0.0, 10000000000000000.0, 1.0, -10000000000000000.0 };
+var APART: f64[8] = { 0.0, 0.0, 0.0, 0.0, 10000000000000000.0, 1.0, 0.0, -10000000000000000.0 };
+
+fn test_sizes() {
+    test_group("circulations that cancel");
+    made_by_hand(3.0 + 2.0, 1, 3, &HIDDEN);                        # two strips, 2 m wide each
+    has(0.0, 2.0, 2.0, "1e16 + 1 − 1e16 in one strip is 1");
+    made_by_hand(17.0, 4, 1, &APART);
+    has(0.0, 2.0, 6.0 - 120000000000000000.0, "in three strips too, though not in the moment");
+
+    test_group("a moment of 2000 strips");
+    var many: PavanBuf;
+    pavan_buf_init(&many, 0);
+    var strip = 0;
+    while (strip < 4000) {
+        var strength: f64 = 0.0;
+        if (strip == 3999) { strength = 1.1; }                     # 2 m of it, 3999 m out: 80 · 1.1 · 2 · 3999
+        done(pavan_buf_add_f64(&many, strength));
+        strip = strip + 1;
+    }
+    made_by_hand(8001.0, 2000, 1, many.ptr);
+    pavan_buf_drop(&many);
+    load_at(RHO, V, 0.0);
+    near(LOAD.bending_moment, 703824.0, 0.000000001, "each strip's rounding does not add up");
+
+    test_group("numbers past the f64s on the way");
+    var g: f64[4];
+    var big: f64 = _pavan_two_to(1000);
+    var small: f64 = _pavan_two_to(-1000);
+    g[0] = 0.0;
+    g[1] = 0.0;
+    g[2] = 3.0 * big;
+    g[3] = 4.0 * big;
+    made_by_hand(9.0, 2, 1, &g);
+    load_at(small, small * V, 0.0);
+    same(LOAD.shear, 14.0 * V * small, "circulations near the greatest");
+    same(LOAD.bending_moment, 30.0 * V * small, "and their moment");
+    var i = 0;
+    while (i < 4) {
+        g[i] = 1.75 * _pavan_two_to(1023);
+        i = i + 1;
+    }
+    made_by_hand(9.0, 2, 1, &g);
+    load_at(small, V, 0.0);
+    same(LOAD.shear, 7.0 * V * _pavan_two_to(23), "circulations whose sum is past them");
+    same(LOAD.bending_moment, 14.0 * V * _pavan_two_to(23), "and that sum's moment");
+    g[2] = 3.0 * big;
+    g[3] = 4.0 * big;
+    made_by_hand(9.0, 2, 1, &g);
+    WING.span = 9.0 * small;
+    load_at(V, V, 0.0);
+    same(LOAD.shear, 14.0 * V * V, "on a wing next to nothing in size");
+    same(LOAD.bending_moment, 30.0 * V * V * small, "and there");
+    g[2] = 3.0 * small;
+    g[3] = 4.0 * small;
+    made_by_hand(9.0, 2, 1, &g);
+    load_at(small, big, 0.0);
+    same(LOAD.shear, 14.0 * small, "circulations near the least");
+    load_at(big, V, 0.0);
+    same(LOAD.bending_moment, 30.0 * V, "and their moment");
+    g[2] = big;
+    made_by_hand(9.0, 2, 1, &g);
+    load_at(big, V, 2.0);
+    same(LOAD.shear, 8.0 * V, "what is inboard does not count, however great");
+    g[2] = INFINITY;
+    made_by_hand(9.0, 2, 1, &g);
+    load_at(big, V, 2.0);
+    same(LOAD.shear, 8.0 * V, "nor when it is infinite");
+}
+
+# The call for the station y is refused with this code and text, and LOAD stays what it was.
+fn no_load(code, rho: f64, v: f64, y: f64, want, name): i64 {
+    LOAD.shear = 7.0;
+    LOAD.bending_moment = 11.0;
+    assert_eq(told(pavan_vlm_span_load(&LOAD, &SOLUTION, &WING, rho, v, y, &ERR), &ERR), code, name);
+    refused(&ERR, code, want, name);
+    assert_eq(pavan_vlm_span_load(&LOAD, &SOLUTION, &WING, rho, v, y, 0), code, "without a record for the error too");
+    assert(LOAD.shear == 7.0 && LOAD.bending_moment == 11.0, "and what was there stands");
+    return 0;
+}
+
+fn test_refused() {
+    test_group("what is refused");
+    made_by_hand(9.0, 2, 1, &FOUR);
+    var past: f64 = 4.500000000000001;
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, past, "a wing of span 9 has no station at 4.500000000000001",
+      "a station beyond the tip");
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, -5.0, "a wing of span 9 has no station at -5", "and the left one");
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, NAN, "a wing of span 9 has no station at NaN", "a NaN");
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, INFINITY, "a wing of span 9 has no station at inf", "∞");
+    no_load(PAVAN_ERR_COMPUTATION, 0.0, V, 0.0, "density must be positive and finite, got 0", "no air");
+    no_load(PAVAN_ERR_COMPUTATION, -1.0, V, 0.0, "density must be positive and finite, got -1", "less");
+    no_load(PAVAN_ERR_COMPUTATION, NAN, V, 0.0, "density must be positive and finite, got NaN", "a density of NaN");
+    no_load(PAVAN_ERR_COMPUTATION, INFINITY, V, 0.0, "density must be positive and finite, got inf", "and of ∞");
+    no_load(PAVAN_ERR_INVALID_VELOCITY, RHO, 0.0, 0.0, "freestream velocity must be positive and finite, got 0",
+      "no speed");
+    no_load(PAVAN_ERR_INVALID_VELOCITY, RHO, -V, 0.0, "freestream velocity must be positive and finite, got -64",
+      "one backwards");
+    no_load(PAVAN_ERR_INVALID_VELOCITY, RHO, NAN, 0.0, "freestream velocity must be positive and finite, got NaN",
+      "a speed of NaN");
+    no_load(PAVAN_ERR_INVALID_VELOCITY, RHO, INFINITY, 0.0, "freestream velocity must be positive and finite, got inf",
+      "and of ∞");
+    WING.n_chord = 2;
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, 0.0,
+      "a solution of 4 strips and 4 panels is not of a wing lattice 2 × 2 × 2", "a wing with more panels");
+    WING.n_span = 1;
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, 0.0,
+      "a solution of 4 strips and 4 panels is not of a wing lattice 2 × 1 × 2", "one with as many, in fewer strips");
+    WING.n_span = 0;
+    pavan_vlm_solution_drop(&SOLUTION);
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, 0.0,
+      "a solution of 0 strips and 0 panels is not of a wing lattice 2 × 0 × 2", "nothing solved, for no lattice");
+    made_by_hand(9.0, 2, 1, &FOUR);
+    WING.span = -9.0;
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, 0.0,
+      "wing needs span > 0, root chord > 0 and tip chord >= 0 (span=-9, root=1, tip=1)", "a wing that is none");
+    WING.span = INFINITY;
+    no_load(PAVAN_ERR_INVALID_GEOMETRY, RHO, V, 0.0, "wing geometry contains a non-finite value", "or is infinite");
+
+    test_group("loads that are no number");
+    var past_all = "the load is past the finite numbers";
+    made_by_hand(9.0, 2, 1, &ENDLESS);
+    no_load(PAVAN_ERR_COMPUTATION, RHO, V, 0.0, past_all, "an infinite circulation outboard");
+    ENDLESS[2] = NEG_INFINITY;
+    made_by_hand(9.0, 2, 1, &ENDLESS);
+    no_load(PAVAN_ERR_COMPUTATION, RHO, V, 0.0, past_all, "two that are opposite");
+    ENDLESS[3] = NAN;
+    made_by_hand(9.0, 2, 1, &ENDLESS);
+    no_load(PAVAN_ERR_COMPUTATION, RHO, V, 3.0, past_all, "a NaN");
+    made_by_hand(9.0, 2, 1, &FOUR);
+    no_load(PAVAN_ERR_COMPUTATION, _pavan_two_to(1000), _pavan_two_to(23), 0.0, past_all, "a force past the f64s");
+    no_load(PAVAN_ERR_COMPUTATION, _pavan_two_to(1000), _pavan_two_to(20), 0.0, past_all, "and a moment alone");
+    load_at(_pavan_two_to(1000), _pavan_two_to(19), 0.0);
+    same(LOAD.bending_moment, 30.0 * _pavan_two_to(1019), "and half of that is a load");
+}
+
+fn test_json() {
+    test_group("a load's JSON");
+    var text: PavanBuf;
+    pavan_buf_init(&text, 0);
+    var read: PavanSpanLoad;
+    LOAD.shear = 1120.5;
+    LOAD.bending_moment = -2400.0;
+    assert_eq(pavan_span_load_to_json(&LOAD, &text), 0, "is written");
+    reads(&text, "{\"shear\":1120.5,\"bending_moment\":-2400.0}", "by the fields' names");
+    assert_eq(pavan_span_load_from_json(&read, text.ptr, text.len, &ERR), 0, "and read");
+    same(read.shear, 1120.5, "the shear");
+    same(read.bending_moment, -2400.0, "and the moment");
+    var row = "[0.1,5e-324]";
+    assert_eq(pavan_span_load_from_json(&read, row, strlen(row), &ERR), 0, "by position too");
+    same(read.shear, 0.1, "first the shear");
+    same(read.bending_moment, 1.0 / _pavan_two_to(1022) / _pavan_two_to(52), "then the moment");
+    row = "{\"shear\":3}";
+    assert_eq(pavan_span_load_from_json(&read, row, strlen(row), &ERR), PAVAN_ERR_DESERIALIZE, "half of one is not");
+    refused(&ERR, PAVAN_ERR_DESERIALIZE, "bending_moment: missing", "and is told so");
+    same(read.shear, 0.1, "and what was there stands");
+    return pavan_buf_drop(&text);
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();                         # what is freed is written over, and the blocks in use are counted
+    test_by_hand();
+    test_elliptic();
+    test_solved();
+    test_sizes();
+    test_refused();
+    test_json();
+    test_group("in all of it");
+    made_by_hand(9.0, 2, 1, &FOUR);
+    var live = fl_live_count();
+    load_at(RHO, V, 0.0);
+    assert_eq(fl_live_count(), live, "a load takes no memory");
+    pavan_vlm_solution_drop(&SOLUTION);
+    pavan_error_drop(&ERR);
+    assert_eq(fl_live_count(), 0, "every block is freed");
+    assert_eq(fl_poison_violations(), 0, "nothing is written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

@@ -4,7 +4,7 @@
 
 **Pavan** (Sanskrit: पवन — wind, breeze) — Aerodynamics engine for AGNOS
 
-- **Type**: Flat Cyrius library: `dist/pavan.cyr`, and `dist/pavan-cfd.cyr` on pravash
+- **Type**: Flat Cyrius library: `dist/pavan.cyr`, `dist/pavan-cfd.cyr` on pravash, and `dist/pavan-physics.cyr` on impetus
 - **License**: GPL-3.0
 - **Cyrius**: the version that `cyrius.cyml` names
 - **Version**: SemVer, in `VERSION`
@@ -25,8 +25,7 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 6. Cleanliness check — must be clean after review
 7. Additional tests/benchmarks from findings
 8. Post-review benchmarks — prove the wins
-9. Repeat if heavy with benchmarks
-7. Repeat if heavy
+9. Repeat if heavy, with benchmarks
 
 ### Work Loop / Working Loop (continuous)
 
@@ -60,7 +59,7 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 - Never skip benchmarks
 - Accuracy first: every function within K = 16 of its exact value (ADR 002). The limit is one for all and is never raised
 - Truth is exact mathematics and cited sources, never an implementation's output
-- The same bits on every target
+- The same bits on every target, but for the sign and payload of a NaN, which are the processor's
 - `#must_use` on functions whose result is the point
 - ISA atmosphere values must match standard tables
 - All physics formulas must have correctness tests with known engineering values
@@ -78,7 +77,7 @@ Root files (required):
   README.md          — quick start, features, dependency stack, consumers, license
   CHANGELOG.md       — per-version changes (Added/Changed/Fixed/Removed)
   CLAUDE.md          — this file (development process, principles, DO NOTs)
-  CONTRIBUTING.md    — fork, branch, make check, PR workflow
+  CONTRIBUTING.md    — fork, branch, `bash scripts/gates.sh`, PR workflow
   SECURITY.md        — supported versions, scope, reporting
   CODE_OF_CONDUCT.md — Contributor Covenant
   LICENSE            — GPL-3.0

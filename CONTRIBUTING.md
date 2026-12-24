@@ -3,7 +3,7 @@
 ## Workflow
 1. Fork and clone. Install the Cyrius version that `cyrius.cyml` names.
 2. Create a feature branch.
-3. `cyrius deps --features cfd`, then write the change with its tests, and a bench for a new function.
+3. `cyrius deps --features cfd,physics`, then write the change with its tests, and a bench for a new function.
 4. A new public function gets an entry in `scripts/oracle/exact.py`, with its formula, its source and its inputs, and a
    number in `tests/truth_code.cyr`; or, where no exact value exists, a line in `NO_SPEC` with the reason. A suite runs it, and
    the fuzz harness calls it: its arguments go into `KINDS` of `tests/pavan.fcyr`. The gate names one that lacks any of these.
@@ -22,5 +22,5 @@ suite on the three targets, and `fuzz` the harness: a step's name, or its beginn
 - Physics has tests against published engineering values.
 - `cyrius fmt` and `cyrius lint` are clean. No library function ends the process.
 - `src/constants_data.cyr` is written by `scripts/oracle/gen.py --write`, and `dist/` by `cyrius distlib --all`. Commit both when they change.
-  `distlib --all` ends with an error about `pavan-cfd.cyr`, which cannot stand alone; `cyrius distlib --check` has to call
-  both bundles `current`. `scripts/version-bump.sh X.Y.Z` does both and sets the version everywhere.
+  `distlib --all` ends with an error about `pavan-cfd.cyr` and `pavan-physics.cyr`, which cannot stand alone; `cyrius distlib
+  --check` has to call every bundle `current`. `scripts/version-bump.sh X.Y.Z` does both and sets the version everywhere.

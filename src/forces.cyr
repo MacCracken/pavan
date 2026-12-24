@@ -37,6 +37,37 @@ fn pavan_air_dynamic_viscosity(temperature_k: f64): f64 {
     return _PAVAN_SUTHERLAND_BETA * root / (1.0 + _PAVAN_SUTHERLAND_S / temperature_k);
 }
 
+# 245.4 · 10^(−12/T) (K), what US76 eq. 53 adds to T.
+#must_use
+fn _pavan_conductivity_shift(temperature_k: f64): f64 {
+    var part: f64 = _pavan_exp(-_PAVAN_CONDUCTIVITY_E / temperature_k);
+    return _PAVAN_CONDUCTIVITY_S * part;
+}
+
+# Thermal conductivity of air (W/(m·K)) at a temperature (K), by US76 eq. 53:
+# 2.64638e-3 T^(3/2)/(T + 245.4 · 10^(−12/T)). At 288.15 K that is the 2.5326e-2 of its table 10; its table III was made
+# with another factor, and is 0.14 % higher. A temperature that is not positive gives the value at 273.15 K, as the
+# viscosity's does.
+#must_use
+fn pavan_air_thermal_conductivity(temperature_k: f64): f64 {
+    if (temperature_k <= 0.0) { return _PAVAN_CONDUCTIVITY_REF; }
+    var root: f64 = f64_sqrt(temperature_k);
+    var shift: f64 = _pavan_conductivity_shift(temperature_k);
+    return _PAVAN_CONDUCTIVITY_C * root / (1.0 + shift / temperature_k);
+}
+
+# Prandtl number of air c_p μ/k at a temperature (K), with that viscosity and that conductivity and c_p = 7/2 R, the
+# specific heat of a perfect gas of γ = 1.4: 0.710 at 288.15 K. Hot air's c_p is more than that, and its Prandtl number
+# with it: by 0.8 % at 400 K, 5 % at 600 K and 14 % at 1000 K (NACA Report 1135, eq. 178). A temperature that is not
+# positive gives the value at 273.15 K.
+#must_use
+fn pavan_air_prandtl_number(temperature_k: f64): f64 {
+    if (temperature_k <= 0.0) { return _PAVAN_PRANDTL_REF; }
+    if (temperature_k == _pavan_inf()) { return _PAVAN_PRANDTL_C; }  # what it tends to
+    var shift: f64 = _pavan_conductivity_shift(temperature_k);
+    return _PAVAN_PRANDTL_C * ((temperature_k + shift) / (temperature_k + _PAVAN_SUTHERLAND_S));
+}
+
 # Puts at `out` the force on a body of reference area S (m²) and chord c (m) at a density (kg/m³) and a speed (m/s):
 # q S C_L, q S C_D and q S c C_m. Returns PAVAN_ERR_NONE.
 fn pavan_compute_aero_force(out: *PavanAeroForce, density: f64, velocity: f64, reference_area: f64, cl: f64, cd: f64,

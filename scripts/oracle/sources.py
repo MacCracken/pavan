@@ -22,6 +22,9 @@ CITED = {
     "earth_radius": ("6356766", f"{ICAO}, 2.3, and {US76}, pp. 4 and 8: r0"),
     "sutherland_beta": ("0.000001458", f"{US76}, eq. 51: β"),
     "sutherland_s": ("110.4", f"{US76}, eq. 51: S (its table 2 prints 110, which its errata sheet corrects)"),
+    "conductivity_c": ("0.00264638", f"{US76}, eq. 53: its factor, of T^(3/2)"),
+    "conductivity_s": ("245.4", f"{US76}, eq. 53: the constant (K) in its denominator"),
+    "conductivity_e": ("12", f"{US76}, eq. 53: what is over T in the exponent of 10 (K)"),
 }
 
 # What the sources derive from those: name → (its value, source). Table A's note calls R "Not a primary constant per
@@ -31,6 +34,9 @@ DERIVED = {
     "gas_constant_air": (
         lambda: const("sea_level_pressure") / (const("sea_level_density") * const("sea_level_temperature")),
         f"{ICAO}, eq. 3 at sea level: R = P0/(ρ0 T0), printed as 287.05287"),
+    "specific_heat_air": (
+        lambda: const("gamma") / (const("gamma") - 1) * const("gas_constant_air"),
+        "c_p = γR/(γ − 1), 7/2 R"),
 }
 
 # US76 table 4 (ICAO's table D to 80 km): geopotential height (m) and the gradient above it (K/m). The first gradient

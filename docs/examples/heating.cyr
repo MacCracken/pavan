@@ -1,0 +1,78 @@
+# heating.cyr — a flat plate at Mach 2 in the stratosphere: the temperature it would come to, what heats it at 300 K,
+# and a thin skin there a minute later. h and T_fluid are all that ushma needs of pavan for a wall of its own.
+#
+#   cyrius run docs/examples/heating.cyr
+
+include "dist/pavan.cyr"
+
+# "name: x unit", x to `digits` decimals.
+fn line(name, x: f64, digits, unit): i64 {
+    var text[64];
+    print(name, strlen(name));
+    print(": ", 2);
+    print(&text, fmt_float_fixed_buf(load64(&x), &text, digits));
+    println(unit);
+    return 0;
+}
+
+# (h (W/(m²·K)), T_fluid (K)) at x metres from the leading edge of a plate at `wall` K, in air of a temperature (K) and
+# a pressure (Pa) at a Mach number. The air's properties are those at Eckert's reference temperature
+# T* = T + 0.50 (T_w − T) + 0.22 (T_r − T) (NASA CR-420, eq. 1), at the same pressure and speed.
+#must_use
+fn heating(x: f64, wall: f64, mach: f64, temperature: f64, pressure: f64): (f64, f64) {
+    var speed: f64 = mach * pavan_speed_of_sound(temperature);
+    var density: f64 = pressure / (PAVAN_GAS_CONSTANT_AIR * temperature);
+    var re: f64 = pavan_reynolds_number(density, speed, x, pavan_air_dynamic_viscosity(temperature));
+    var turbulent = pavan_is_turbulent(re);
+    # T* gives the Prandtl number, and that the recovery temperature that is in T*: three rounds have both to 0.1 K,
+    # also at Mach 5.
+    var recovery: f64 = temperature;
+    var star: f64 = temperature;
+    var i = 0;
+    while (i < 3) {
+        recovery = pavan_recovery_temperature(temperature, mach, pavan_air_prandtl_number(star), turbulent);
+        star = temperature + 0.5 * (wall - temperature) + 0.22 * (recovery - temperature);
+        i = i + 1;
+    }
+    density = pressure / (PAVAN_GAS_CONSTANT_AIR * star);
+    re = pavan_reynolds_number(density, speed, x, pavan_air_dynamic_viscosity(star));
+    var h: f64 = pavan_plate_heat_transfer_coefficient(x, re, pavan_air_prandtl_number(star),
+      pavan_air_thermal_conductivity(star), turbulent);
+    return (h, recovery);
+}
+
+fn main(): i64 {
+    alloc_init();
+    var altitude: f64 = 15000.0;
+    var mach: f64 = 2.0;
+    var t: f64 = pavan_standard_temperature(altitude);
+    var p: f64 = pavan_standard_pressure(altitude);
+    var wall: f64 = 300.0;
+    line("air at 15 km", t, 2, " K");
+    line("stagnation temperature at Mach 2", pavan_mach_to_stagnation_temperature(mach, t), 1, " K");
+
+    var h, fluid = heating(0.05, wall, mach, t, p);
+    line("laminar, 5 cm from the leading edge: h", h, 1, " W/(m²·K)");
+    line("  T_fluid", fluid, 1, " K");
+    line("  heat into a wall of 300 K", pavan_stagnation_to_heat_flux(fluid, wall, h), 0, " W/m²");
+
+    h, fluid = heating(1.0, wall, mach, t, p);
+    line("turbulent, at 1 m: h", h, 1, " W/(m²·K)");
+    line("  T_fluid", fluid, 1, " K");
+    line("  heat into a wall of 300 K", pavan_stagnation_to_heat_flux(fluid, wall, h), 0, " W/m²");
+
+    # With ushma it is us_boundary_convective(&outside, h, fluid, k), k the wall's conductivity and not the air's. A
+    # skin so thin that it has one temperature needs no ushma: 2 mm of aluminium, ρ c δ = 2700 · 900 · 0.002
+    # J/(m²·K), its inside insulated.
+    var seconds = 0;
+    while (seconds < 60) {
+        h, fluid = heating(1.0, wall, mach, t, p);
+        wall = wall + pavan_stagnation_to_heat_flux(fluid, wall, h) / 4860.0;
+        seconds = seconds + 1;
+    }
+    line("2 mm of aluminium there after a minute", wall, 1, " K");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

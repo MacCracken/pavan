@@ -1187,6 +1187,59 @@ def skin_friction_to_heat_flux(cf, q, v, cp, dt):
     return cf / 2 * (2 * q / v) * cp * dt
 
 
+# ── the heat of a boundary layer ────────────────────────────────────────────────────────────────────────────────────
+
+kelvins = pick(flat(100.0, 2000.0), logs(0.01, 100.0), any_f64)
+ICE = [(273.15,), (288.15,), (216.65,), (5e-324,), (1.7976931348623157e308,), (0,), (-40,)]
+
+
+def at_ice(t):
+    """pavan's convention: a temperature that is not positive is the ice point's."""
+    return t if t > 0 else Real("273.15")
+
+
+def conductivity_sum(t):
+    """T + 245.4 · 10^(-12/T): US76 eq. 53's denominator."""
+    return t + times_exp(S.const("conductivity_s"), -S.const("conductivity_e") * R.log(Real(10)) / t)
+
+
+@spec(170, rows(500, kelvins, edges=ICE))
+def air_thermal_conductivity(t):
+    t = at_ice(t)
+    return S.const("conductivity_c") * t * R.sqrt(t) / conductivity_sum(t)
+
+
+@spec(171, rows(500, kelvins, edges=ICE))
+def air_prandtl_number(t):
+    t = at_ice(t)
+    return S.const("specific_heat_air") * air_dynamic_viscosity(t) / air_thermal_conductivity(t)
+
+
+prandtls = pick(flat(0.5, 2.0), logs(1e-3, 1e5))
+flags = pick(0.0, 1.0)
+
+
+@spec(172, reaching(rows(400, usual, machs, prandtls, flags,
+                         edges=[(1e-200, 1e160, 0.71, 0), (0, 1e160, 0.71, 1), (300, 2, 0, 0), (300, 1e200, -0.7, 1),
+                                (1e-200, 1e100, 1e300, 0), (1e-150, 1e160, 5e-324, 1)]),
+                    200, any_f64, either, any_f64, flags), whole=(3,))
+def recovery_temperature(t, m, pr, turbulent):
+    r = Real(0) if pr <= 0 else power(pr, Real(1) / 3) if turbulent != 0 else R.sqrt(pr)
+    return t * (1 + r * m * m / 5)
+
+
+@spec(173, reaching(rows(400, logs(1e-3, 1e2), logs(1e2, 1e9), prandtls, logs(1e-3, 1e3), flags,
+                         edges=[(0, 1e5, 0.7, 0.025, 0), (-1, 1e5, 0.7, 0.025, 1), (1, 0, 0.7, 0.025, 1), (1, -1e5, 0.7, 0.025, 0),
+                                (1, 1e5, 0, 0.025, 0), (1, 1e5, -0.7, 0.025, 1)]),
+                    300, any_f64, any_f64, any_f64, either, flags), whole=(4,))
+def plate_heat_transfer_coefficient(x, re, pr, k, turbulent):
+    """St Pr^(2/3) = C_f/2, and Nu = St Re Pr."""
+    if x <= 0 or re <= 0 or pr <= 0:
+        return 0.0
+    cf = Real("0.027") / power(re, Real(1) / 7) if turbulent != 0 else 2 * S.blasius()[0] / R.sqrt(re)
+    return cf / 2 / power(pr, Real(2) / 3) * re * pr * k / x
+
+
 # ── NACA four-digit sections ────────────────────────────────────────────────────────────────────────────────────────
 
 def section(m, p, t, x):
@@ -1993,6 +2046,105 @@ def trim_at_speed_coefficients(w, v, h, s, cm0, cma, cmd, cla):
     return [w / (density(h) * v * v / 2 * s), 0.0]
 
 
+# ── the loads of a wing ─────────────────────────────────────────────────────────────────────────────────────────────
+
+def load_at(gammas, span, rho, v, y):
+    """[∫ ρVΓ dy′, ∫ ρVΓ (y′ − |y|) dy′] outboard of the station y, by each strip's own ends in metres; `gammas` are the strips' from
+    the left tip on, the edges b k/(2N + 1) with k even (vlm.cyr). 0 is on the right half."""
+    if not (rho > 0 and v > 0 and span > 0 and 2 * abs(y) <= span):
+        raise Skip
+    n, here = len(gammas), abs(y)
+    shear, moment = Real(0), Real(0)
+    for i in range(n // 2):
+        k = 2 * i
+        g = gammas[n // 2 - 1 - i] if y < 0 else gammas[n // 2 + i]
+        start, end = span * k / (2 * n + 1), span * (k + 2) / (2 * n + 1)
+        if end <= here:
+            continue
+        a, c = max(start, here) - here, end - here
+        shear += rho * v * g * (c - a)
+        moment += rho * v * g * (c * c - a * a) / 2
+    held(shear, moment)
+    return [shear, moment]
+
+
+def strips_of(args, strips):
+    """The strips' circulations, each the sum of its panels'."""
+    deep = 6 // strips
+    return [sum(args[deep * i + 1:deep * (i + 1)], args[deep * i]) for i in range(strips)]
+
+
+def span_loads(strips):
+    """Rows of six circulations that are alike, of any size, at an end of the f64s or cancel, a span, a density, a speed, and a station anywhere on
+    the wing: on the edges of the strips and next to them, at the root and at a tip; and with loads next to an end of the f64s."""
+    def make(name):
+        r, out = random.Random("pavan " + name), []
+
+        def row():
+            kind, b = r.randrange(5), pick(flat(1.0, 80.0), wide)(r)
+            size = pick(flat(0.1, 100.0), wide)(r)
+            g = [size * r.uniform(-1, 1) for _ in range(6)]
+            if kind == 0:
+                g = [size * r.uniform(0.9, 1.1) for _ in range(6)]
+            elif kind == 1:                                  # each half's cancel, but for what rounding leaves
+                g[2], g[3] = -(g[0] + g[1]), -(g[4] + g[5])
+            elif kind == 2:
+                g = [either(r) for _ in range(6)]
+            air, speed = pick(1.225, wide)(r), pick(flat(1.0, 300.0), wide)(r)
+            if kind == 3:                                    # their sum may be past the f64s, or they are next to the least of them
+                size, air = r.choice(((1.7e308, logs(1e-300, 1e-250)(r)), (1e-322, logs(1e200, 1e300)(r)), (1e-307, 1e300)))
+                g = [size * r.uniform(-0.2, 1) for _ in range(6)]
+            edge = r.randrange(0, strips + 1, 2) * b / (2 * strips + 1)
+            for _ in range(r.randrange(3)):
+                edge = math.nextafter(edge, r.choice((0.0, b)))
+            if r.random() < 0.5:
+                edge *= 1 - logs(1e-15, 0.1)(r)
+            y = pick(flat(-0.5, 0.5), flat(-0.5, 0.5), 0.5, 0.0, signed(logs(1e-300, 0.5)))(r) * b
+            return (*g, b, air, speed, y if r.random() < 0.6 else r.choice((-edge, edge)))
+
+        while len(out) < 400:
+            out.append(row())
+        while len(out) < 800:                                # by the density, the speed or both
+            x = list(row())
+            try:
+                w = load_at(strips_of(list(map(Real, x[:6])), strips), *map(Real, x[6:]))[r.randrange(2)]
+            except Skip:
+                continue
+            i = r.choice((7, 8))
+            e = r.choice(ENDS) + r.uniform(-4, 4) - (size(w) - math.log2(x[i])) if w != 0 else 5000
+            new = sized(e) if -1080 < e < 1024 else None
+            if new:
+                x[i] = new
+                out.append(tuple(x))
+        return out
+    return make
+
+
+NO_LIFT = (0, 0, 0, 0, 0, 0, 10, 1.225, 60)
+LIFTS = (1.5, 3, 4, -5, 2, 1.25, 10, 1.225, 60)
+
+
+def edges(strips):
+    return [(*NO_LIFT, 1), *((*LIFTS, y) for y in (0, -0.0, 1e-300, -1e-300, 5, -5, 4.8, 10 * strips / (2 * strips + 1)))]
+
+
+def some_spans(strips):
+    make = span_loads(strips)
+    return answered(reaching(lambda name: [tuple(map(float, e)) for e in edges(strips)] + make(name), 200,
+                             *[either] * 6, any_f64, any_f64, any_f64, either), lambda *a: load_at(strips_of(a[:6], strips), *a[6:]))
+
+
+@spec(180, some_spans(6))
+def vlm_span_load(*args):
+    return load_at(strips_of(args[:6], 6), *args[6:])
+
+
+@spec(181, some_spans(2))
+def vlm_span_load_chordwise(*args):
+    """The same for strips of three panels."""
+    return load_at(strips_of(args[:6], 2), *args[6:])
+
+
 REFUSED = [(44, 0.5, 1.4, 1), (44, 2, 0.9, 1), (51, 0.5, 0.1, 1.4, 0), (51, 2, 1, 1.4, 0), (54, -0.1, 1.4), (54, 10, 1.4),
            (80, -50000, 1e-5, 0), (80, 50000, -1e-5, 0), (81, 119000, 1.1, 1.9, 60, 0), (81, 119000, 0.8, 0, 60, 0),
            (81, 0, 0.8, 1.9, 60, 0), (95, 0.5, 0.05, -1, 0, 5), (95, 0.5, 0.05, -1, -1.5, 0), (96, 10000, 0, 0, 16.2, 0.05, -1, -1.5, 5),
@@ -2003,6 +2155,266 @@ REFUSED = [(44, 0.5, 1.4, 1), (44, 2, 0.9, 1), (51, 0.5, 0.1, 1.4, 0), (51, 2, 1
 @spec(156, rows(0, edges=REFUSED), whole=range(11), send=lambda args: ([(int(args[0]), args[1:])], slice(None)))
 def refusals(*args):
     """Arguments that a function refuses, behind its number: the program gives a NaN and nothing else, on each target."""
+    return [NAN, 0.0, 0.0, 0.0]
+
+
+# ── the bridge to impetus: the force on a surface of a rigid body (ADR 004) ──────────────────────────────────────────
+# Rows of more numbers than the program takes at once: one row keeps the surface, one the body, and the last two give the
+# force and the torque.
+
+def turned(q, v):
+    """v turned by the quaternion (x, y, z, w) at a length of 1: by b = (x, y, z), ((w² − b²) v + 2 (b·v) b + 2 w b × v)/(w² + b²), with
+    the square of each component of b that v's own component meets twice taken out, so that a quarter turn is one to the last bit."""
+    *b, w = q
+    size = sum((x * x for x in q), Real(0))
+    out = []
+    for k in range(3):
+        i, j = (k + 1) % 3, (k + 2) % 3
+        own = (w - b[i]) * (w + b[i]) + (b[k] - b[j]) * (b[k] + b[j])
+        out.append((own * v[k] + 2 * ((b[k] * b[i] - w * b[j]) * v[i] + (b[k] * b[j] + w * b[i]) * v[j])) / size)
+    return out
+
+
+def cross3(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def dot3(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def digits_of(surface, body, wind):
+    """As many bits as the longest product here takes to be exact, r × (u × (n × u)) of a turned and spinning body, and 400 more."""
+    def span(v):
+        sizes = [math.frexp(float(x) or 5e-324)[1] for x in v if x != 0] or [0]
+        return max(sizes) - min(sizes) + 56
+    turn = 2 * span(body[:4]) + 4
+    stream = max(span((*wind, *body[4:7])) + turn, span(body[7:10]) + span(surface[7:10]) + turn) + 4
+    return 400 + 512 * ((3 * stream + span(surface[4:7]) + span(surface[7:10]) + 2 * turn) // 512 + 1)
+
+
+def on_a_surface(surface, body, wind, rho):
+    with R.at(digits_of(surface, body, wind)):
+        return force_and_torque(surface, body, wind, rho)
+
+
+def force_and_torque(surface, body, wind, rho):
+    """The force and the torque by the text of ADR 004: û, sin α = û · n, C_L = C_Lα sin α cos α and its induced
+    drag. The lift's direction n − (û · n) û is û × (n × û), which holds where cos α is under the last of the bits here."""
+    s, cd0, ar, e, *more = surface
+    n, arm = turned(body[:4], more[:3]), turned(body[:4], more[3:])
+    size = R.sqrt(dot3(n, n))
+    n = [x / size for x in n] if size > 0 else n
+    u = [a - b - c for a, b, c in zip(wind, body[4:7], cross3(body[7:10], arm))]
+    speed = R.sqrt(dot3(u, u))
+    if speed == 0:
+        return [Real(0)] * 3, [Real(0)] * 3
+    u = [x / speed for x in u]
+    sine = dot3(u, n)
+    up = cross3(u, cross3(n, u))                             # its length is cos α
+    slope = helmbold(R.tau(), ar) if ar > 0 else R.tau()
+    cl2 = slope * slope * sine * sine * dot3(up, up)
+    cd = cd0 + cl2 / (R.pi() * e * ar) if ar > 0 and e > 0 else cd0
+    q = rho * speed * speed / 2
+    force = [q * s * (cd * a + slope * sine * b) for a, b in zip(u, up)]
+    return force, cross3(arm, force)
+
+
+def answer_of(given):
+    """The answers of a row, whose surface, body, wind and density `given` makes: the force in the first row's slots, then the torque."""
+    def exact(*args):
+        force, torque = on_a_surface(*given(*args))
+        return force + [0.0] + torque
+    return exact
+
+
+def unit(r, n):
+    v = [r.gauss(0, 1) for _ in range(n)]
+    size = math.sqrt(sum(x * x for x in v))
+    return [x / size for x in v]
+
+
+def by_f64s(f, *args):
+    return [float(x) for x in f(*([Real(x) for x in v] for v in args))]
+
+
+def over_a_ground(ground, x, y, z, *down):
+    """The altitude of a place in a world of this gravity: y is up where there is none."""
+    size = R.sqrt(dot3(down, down))
+    return ground - dot3((x, y, z), down) / size if size > 0 else ground + y
+
+
+def physics_rows(n, air):
+    """n of each of six kinds; `air(r)` draws what is known of the air but for the wind."""
+    def make(name):
+        r = random.Random("pavan " + name)
+        half = math.sqrt(0.5)
+
+        def vec(size, zeros=0.3):
+            return [0.0 if r.random() < zeros else r.uniform(-size, size) for _ in range(3)]
+
+        def rotation():
+            return r.choice(([0.0, 0.0, 0.0, 1.0], [0.5, 0.5, 0.5, 0.5], [0.0, half, 0.0, half], [0.6, 0.0, 0.0, 0.8],
+                             [1.0, 0.0, 0.0, 0.0], unit(r, 4), unit(r, 4), unit(r, 4), unit(r, 4)))
+
+        def surface():
+            faces = r.choice(([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], unit(r, 3), unit(r, 3), unit(r, 3)))
+            return [10.0 ** r.uniform(-2, 2), r.choice((0.0, r.uniform(0.005, 0.1), 0.47)),
+                    r.choice((r.uniform(1, 40), r.uniform(1, 40), 0.0, 0.1)), r.uniform(0.5, 1), *faces, *vec(5.0)]
+        out = []
+        for _ in range(n):                                   # flight, at any attitude and spin
+            out.append((surface(), rotation(), vec(60.0), vec(5.0), vec(20.0)))
+        for _ in range(n):                                   # a stream nearly square to the surface, or nearly along it
+            s, q, w = surface(), rotation(), vec(5.0, 0.6)
+            s[4:7] = unit(r, 3)
+            faces, arm = by_f64s(turned, q, s[4:7]), by_f64s(turned, q, s[7:10])
+            speed, off = r.uniform(1, 80) * r.choice((-1, 1)), 10.0 ** r.uniform(-17, -1)
+            way = [a + off * b for a, b in zip(faces, unit(r, 3))]
+            if r.random() < 0.5:
+                way = [a + off * b for a, b in zip(by_f64s(cross3, faces, unit(r, 3)), faces)]
+            out.append((s, q, [-speed * a - b for a, b in zip(way, by_f64s(cross3, w, arm))], w, [0.0] * 3))
+        for _ in range(n):                                   # a surface that moves nearly as the air does
+            s, q, w, wind = surface(), rotation(), vec(5.0), vec(20.0)
+            arm, off = by_f64s(turned, q, s[7:10]), 10.0 ** r.uniform(-16, 0)
+            out.append((s, q, [a - b + off * c for a, b, c in zip(wind, by_f64s(cross3, w, arm), unit(r, 3))], w, wind))
+        for _ in range(n):                                   # numbers of any size, and directions of any length
+            s, q, w, wind = surface(), rotation(), vec(5.0), vec(20.0)
+            v, a, b, c, d, e = vec(60.0, 0.1), *(10.0 ** r.uniform(-k, k) for k in (100, 100, 60, 60, 60))
+            s[0] = 10.0 ** r.uniform(-100, 100)
+            s[4:7], q = [a * x for x in s[4:7]], [b * x for x in q]
+            s[7:10], w = [c * x for x in s[7:10]], [d / c * x for x in w]
+            out.append((s, q, [d * x for x in v], w, [r.choice((d, e)) * x for x in wind]))
+        out = [(*row, air(r)) for row in out]
+        while len(out) < 5 * n:                              # a force near an end of the f64s, by an area of any size
+            s, q, v, size, known = surface(), rotation(), vec(1.0, 0.1), 10.0 ** r.uniform(-140, 140), air(r)
+            rho = known[0] if len(known) == 1 else float(density(over_a_ground(*map(Real, known))))
+            area = r.choice((r.uniform(-323, -290), r.uniform(-323, 300), r.uniform(290, 305))) - 2 * math.log10(size)
+            if any(v) and rho > 1e-300 and -300 < area - math.log10(rho) < 300:
+                area -= math.log10(rho)
+                s[0] = 10.0 ** area
+                out.append((s, q, [size * x for x in v], [size * x for x in vec(0.1)], [0.0] * 3, known))
+
+        def apart(k):                                        # each number of a size of its own
+            return [r.choice((0.0, 1.0, -1.0, *(r.choice((-1, 1)) * 10.0 ** r.uniform(-k, k) for _ in range(5)))) for _ in range(3)]
+        while len(out) < 6 * n:
+            s = [10.0 ** r.uniform(-300, 300), r.choice((0.0, 10.0 ** r.uniform(-300, 300), 0.02)), r.choice((8.0, 10.0 ** r.uniform(-300, 300))),
+                 r.choice((0.9, 10.0 ** r.uniform(-300, 300))), *apart(300), *apart(100)]
+            q = r.choice((rotation(), [*apart(300), r.choice((0.0, 1.0, 10.0 ** r.uniform(-300, 300)))]))
+            row = (s, q, *r.choice(((apart(300), [0.0] * 3, [0.0] * 3), (apart(150), apart(100), apart(150)))), air(r))
+            if any(q) and any((*row[2], *row[4])):
+                known = [Real(x) for x in row[5]]
+                rho = known[0] if len(known) == 1 else density(over_a_ground(*known))
+                force, torque = on_a_surface(*([Real(x) for x in v] for v in (s, (*q, *row[2], *row[3]), row[4])), rho)
+                if all(abs(x) < Real(2) ** 1023 for x in (*force, *torque)):       # else refused, past the f64s
+                    out.append(row)
+        return [tuple(float(x) for x in (*s, *q, *v, *w, *wind, *known)) for s, q, v, w, wind, known in out]
+    return make
+
+
+@spec(190, rows(200, *[signed(pick(0.0, flat(0.0, 1.0), usual))] * 3,
+                edges=[(0, 0, 0), (0, 3, 4), (1e308, 1e308, -1e308), (5e-324, 0, 0), (1e-310, 2e-310, 1e-300), (0, -7, 0)]))
+def surface_new(x, y, z):
+    size = R.sqrt(x * x + y * y + z * z)
+    return [a / size if size > 0 else a for a in (x, y, z)]
+
+
+def send_physics(number):
+    return lambda args: ([(191, args[:10]), (192, args[10:20]), (number, args[20:] + (0.0,)), (number, args[20:] + (1.0,))],
+                         slice(8, 16))
+
+
+def in_the_air(*x):
+    return x[:10], x[10:20], x[20:23], x[23]
+
+
+def over_the_ground(*x):
+    return x[:10], x[10:20], x[20:23], density(over_a_ground(*x[23:]))
+
+
+def places(r):
+    down = r.choice(([0.0, -9.81, 0.0], [0.0, -9.81, 0.0], [0.0, 0.0, -9.80665], [0.0, 0.0, 0.0], [9.81 * x for x in unit(r, 3)]))
+    size = r.choice((100.0, 3000.0, 3000.0, 60000.0, 6e6))
+    return [r.choice((0.0, 0.0, r.uniform(-500, 3000), r.uniform(0, 80000))), *(r.uniform(-size, size) for _ in range(3)), *down]
+
+
+def one_density(r):
+    return [r.choice((1.225, 1.225, r.uniform(0.001, 1.5), 10.0 ** r.uniform(-60, 60)))]
+
+
+@spec(193, physics_rows(300, one_density), send=send_physics(193))
+def physics_force(*x):
+    return answer_of(in_the_air)(*x)
+
+
+@spec(194, physics_rows(150, places), send=send_physics(194))
+def physics_force_in_standard_air(*x):
+    return answer_of(over_the_ground)(*x)
+
+
+# ── the air as it is: a density in the place of an altitude ─────────────────────────────────────────────────────────
+
+BASES = [layer[4] for layer in S.layers()]                      # the densities (kg/m³) that the layers start with
+densities = pick(logs(1e-6, 2.0), flat(0.3, 1.5), *(near(float(rho), 1e-15 * float(rho), 0.1 * float(rho)) for rho in BASES))
+
+
+@spec(160, rows(900, pick(densities, densities, logs(1.0, 1000.0), logs(1e-60, 1e10), any_f64),
+                edges=[(float(rho),) for rho in BASES] + [(math.nextafter(float(rho), to),) for rho in BASES for to in (0, 9)]
+                + [(1.293,), (1.146,), (200,), (math.nextafter(200, 201),), (5e-324,), (2.2250738585072014e-308,), (1.7e308,)]))
+def density_altitude(rho):
+    """ρ/ρ_b = (T/T_b)^(−g/(R L) − 1) in a gradient layer and e^(−g (h − h_b)/(R T_b)) in an isothermal one, for h."""
+    layer = S.layers()[0]
+    for other in S.layers()[1:]:
+        if rho < other[4]:
+            layer = other
+    h0, t0, lapse, _, rho0 = layer
+    g, r = S.const("g"), S.const("gas_constant_air")
+    if lapse == 0:
+        return h0 + r * t0 / g * R.log(rho0 / rho)
+    return h0 + t0 / lapse * (power(rho0 / rho, 1 / (g / (r * lapse) + 1)) - 1)
+
+
+@spec(161, reaching(rows(400, usual, densities, angles, usual, flat(0.005, 0.1), flat(1.0, 40.0), flat(0.5, 1.0),
+                         edges=[(60, 1.146, 0.05, 16.2, 0.027, 7.5, 0.8), (60, 1.225, 0, 16.2, 0.027, 7.5, 0.8),
+                                (1e160, 1e-315, 0.05, 1, 0.027, 7.5, 0.8), (1e-100, 1e300, 0.1, 1, 0.027, 7.5, 0.8),
+                                (60, 0, 0.05, 16.2, 0.027, 7.5, 0.8), (1e200, 1, 0.05, 1e-200, 0.027, 7.5, 0.8),
+                                (60, 1.146, 0.05, 16.2, 0.027, 1e-320, 1e-10)]),
+                    400, any_f64, any_f64, either, any_f64, pick(0.0, any_f64), any_f64, any_f64))
+def aero_body_compute_forces_in_air(v, rho, a, s, cd0, ar, e):
+    q = rho * v * v / 2
+    cl = helmbold(R.tau(), ar) * R.sin(a)
+    return [q * s * cl, q * s * (cd0 + cl * cl / (R.pi() * e * ar))]
+
+
+@spec(162, answered(rows(400, logs(1e2, 1e7), logs(1.0, 1e3), densities, logs(1.0, 1e3), flat(-0.2, 0.2), flat(-3.0, 1.0),
+                         flat(-3.0, -0.1), flat(3.0, 7.0),
+                         edges=[(10000, 60, 1.146, 16.2, 0.05, -1.0, -1.5, 5.0), (1e200, 1e100, 1, 1e200, 0.05, -1.0, -1.5, 5.0),
+                                (1e-100, 1e50, 1, 1e250, 0, 1e200, -1e-150, 1e-10), (1e4, 1e160, 3e-308, 1, 0.05, -1.0, -1.5, 5.0),
+                                (1e4, 1.5, 2.3e-308, 1e300, 0.05, -1.0, -1.5, 5.0)]
+                         + [(w, math.sqrt(v), rho, s, 0, cma, cmd, cla) for w, v, rho, s, cma, cmd, cla in anywhere(300, 7)]),
+                    lambda *a: trim_at_speed_in_air(*a)),
+      after=lambda args, got: residual(args[3:], got))
+def trim_at_speed_in_air(w, v, rho, s, cm0, cma, cmd, cla):
+    q = rho * v * v / 2
+    if rho < Real(2) ** -1022 or q < Real(2) ** -1022:              # refused, as by trim_at_speed
+        raise Skip
+    held(q, w / (q * s))
+    return trim(w / (q * s), cm0, cma, cmd, cla)
+
+
+@spec(163, rows(200, logs(1e2, 1e7), logs(1.0, 1e3), densities, logs(1.0, 1e3), flat(-0.2, 0.2), flat(-3.0, 1.0), flat(-3.0, -0.1),
+                flat(3.0, 7.0)))
+def trim_in_air_coefficients(w, v, rho, s, cm0, cma, cmd, cla):
+    """[C_L, C_D]: the drag is not modelled."""
+    return [w / (rho * v * v / 2 * s), 0.0]
+
+
+@spec(164, rows(0, edges=[(10000, 0, 1.2, 16.2, 0.05, -1, -1.5, 5), (10000, 60, 1.2, 0, 0.05, -1, -1.5, 5),
+                          (10000, 60, 0, 16.2, 0.05, -1, -1.5, 5), (10000, 60, -1.2, 16.2, 0.05, -1, -1.5, 5),
+                          (10000, 60, 1e-310, 16.2, 0.05, -1, -1.5, 5), (10000, 1e200, 1.2, 16.2, 0.05, -1, -1.5, 5),
+                          (10000, 60, 1.2, 16.2, 0.05, -1, 0, 5), (10000, 60, 1.2, 16.2, 0.05, -1, -1.5, 0)]),
+      whole=range(8), send=lambda args: ([(162, args)], slice(None)))
+def refusals_in_air(*args):
+    """Trims in air that are refused: a NaN and nothing else."""
     return [NAN, 0.0, 0.0, 0.0]
 
 
@@ -2019,7 +2431,12 @@ ANSWERS = {
     "compute_thrust_propeller": "compute_thrust",
     "longitudinal_stability": "longitudinal_stability_new",
     "trim_at_speed_coefficients": "trim_at_speed",
+    "physics_force": "physics_force physics_air_uniform",
+    "physics_force_in_standard_air": "physics_force physics_air_standard",
+    "vlm_span_load_chordwise": "vlm_span_load",
     "refusals": "",                                          # no function's values: each has its own spec for those
+    "trim_in_air_coefficients": "trim_at_speed_in_air",
+    "refusals_in_air": "",
 }
 
 # The specs whose function refuses a result that is past the f64s, where the others give an infinity.
@@ -2028,7 +2445,7 @@ REFUSE_PAST = ("mach_from_area_ratio",)
 # The records with a pavan_*_to_json and a pavan_*_from_json.
 RECORDS = ("naca aero_force wind_field aero_body propulsion thrust_result longitudinal_stability control_surface trim_solution panel "
            "wing panel_solution vlm_solution panel_mesh airfoil_profile flow_field boundary_layer vortex_filament vortex_set "
-           "airfoil_cfd_config cfd_snapshot bl_mesh_params")
+           "airfoil_cfd_config cfd_snapshot bl_mesh_params span_load surface physics_air")
 
 # The public functions that have no spec, and why: {name: reason}. truth.py stops at one that is neither here nor answered.
 NO_SPEC = {f"pavan_{name}": why for why, names in (
@@ -2045,6 +2462,8 @@ NO_SPEC = {f"pavan_{name}": why for why, names in (
     ("the numbers of a typical aircraft, which nothing derives: tests/flow.tcyr", "aero_body_light_aircraft aero_body_glider"),
     ("compares with 0", "naca_is_symmetric"),
     ("an address, not a number", "point_at panel_at panel_solution_at vlm_panel_at vlm_solution_at vortex_filament_at"),
+    ("hands physics_force's answers to impetus, and moves its world: tests/physics.tcyr holds what it does to numbers",
+     "physics_apply physics_step"),
     ("memory",
      "buf_init buf_drop buf_add_f64 buf_add_point panel_solution_init panel_solution_drop panel_solutions_drop "
      "vlm_solution_init vlm_solution_drop "

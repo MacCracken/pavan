@@ -40,14 +40,10 @@ fn pavan_aero_body_lift_curve_slope(b: *PavanAeroBody): f64 {
     return pavan_finite_wing_lift_slope(_PAVAN_TAU, b.aspect_ratio);
 }
 
-# Puts at `out` the force on the body at a speed (m/s), a geopotential altitude (m) and an angle of attack (rad):
-# C_L = C_Lα sin α, C_D by the polar, and no moment. It does not stall: the lift goes on growing as sin α. The air is
-# the standard atmosphere's: in other air pass its density altitude, where the standard has that density, not its
-# pressure altitude, or give the density itself to pavan_compute_aero_force. `out` may lie in the body. Returns
-# PAVAN_ERR_NONE.
-fn pavan_aero_body_compute_forces(out: *PavanAeroForce, b: *PavanAeroBody, velocity: f64, altitude: f64,
+# The force on the body in air of the density rho (kg/m³). `standard` is 1 when that is the standard atmosphere's at
+# `altitude`, which then gives it with all its digits where no f64 has them, and 0 when it is the caller's own.
+fn _pavan_aero_body_forces(out: *PavanAeroForce, b: *PavanAeroBody, velocity: f64, rho: f64, altitude: f64, standard,
   angle_of_attack_rad: f64): i64 {
-    var rho: f64 = pavan_standard_density(altitude);
     var s: f64 = _pavan_sin(angle_of_attack_rad);
     var slope: f64 = pavan_aero_body_lift_curve_slope(b);
     var cl: f64 = slope * s;
@@ -59,7 +55,8 @@ fn pavan_aero_body_compute_forces(out: *PavanAeroForce, b: *PavanAeroBody, veloc
     if ((_pavan_is_normal(rho) & _pavan_is_normal(q) & _pavan_is_normal(qs) & _pavan_is_normal(cl)
         & _pavan_is_normal(cd)) == 0) {
         # The same by pairs: q S, C_L and C_D = C_D0 + C_L²/(π e A), whose second term a NaN stays in.
-        var m, e = _pavan_density_parts(altitude);
+        var m, e = _pavan_split(rho);
+        if (standard == 1) { m, e = _pavan_density_parts(altitude); }
         m, e = _pavan_times(m, e - 1, velocity);
         m, e = _pavan_times(m, e, velocity);
         m, e = _pavan_times(m, e, b.reference_area);
@@ -79,6 +76,24 @@ fn pavan_aero_body_compute_forces(out: *PavanAeroForce, b: *PavanAeroBody, veloc
     out.drag = drag;
     out.moment = 0.0;
     return PAVAN_ERR_NONE;
+}
+
+# Puts at `out` the force on the body at a speed (m/s), a geopotential altitude (m) and an angle of attack (rad):
+# C_L = C_Lα sin α, C_D by the polar, and no moment. It does not stall: the lift goes on growing as sin α. The air is
+# the standard atmosphere's; pavan_aero_body_compute_forces_in_air takes the density of any other. `out` may lie in the
+# body. Returns PAVAN_ERR_NONE.
+fn pavan_aero_body_compute_forces(out: *PavanAeroForce, b: *PavanAeroBody, velocity: f64, altitude: f64,
+  angle_of_attack_rad: f64): i64 {
+    var rho: f64 = pavan_standard_density(altitude);
+    return _pavan_aero_body_forces(out, b, velocity, rho, altitude, 1, angle_of_attack_rad);
+}
+
+# The same in air of a given density (kg/m³), such as badal_atmospheric_state_density has it. As for
+# pavan_compute_aero_force the density is taken as it is: 0 gives no force, and a NaN gives NaNs. `out` may lie in the
+# body. Returns PAVAN_ERR_NONE.
+fn pavan_aero_body_compute_forces_in_air(out: *PavanAeroForce, b: *PavanAeroBody, velocity: f64, density: f64,
+  angle_of_attack_rad: f64): i64 {
+    return _pavan_aero_body_forces(out, b, velocity, density, 0.0, 0, angle_of_attack_rad);
 }
 
 # Appends the body's JSON, as serde_json writes 1.1.1's AeroBody.

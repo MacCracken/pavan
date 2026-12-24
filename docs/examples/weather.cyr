@@ -1,0 +1,64 @@
+# weather.cyr — a light aircraft on a hot day at a high airfield: the density altitude, and its lift, trim and engine in
+# that air, beside its lift in the standard atmosphere's at the same height.
+#
+#   cyrius run docs/examples/weather.cyr
+#
+# A program that has the weather from badal takes the density from badal_atmospheric_state_density, and the wind at the
+# aircraft's height from badal_wind_at_height. Here the density is the gas law's, of a barometer and a thermometer.
+
+include "dist/pavan.cyr"
+
+# "name: x unit", x to `digits` decimals.
+fn line(name, x: f64, digits, unit): i64 {
+    var text[64];
+    print(name, strlen(name));
+    print(": ", 2);
+    print(&text, fmt_float_fixed_buf(load64(&x), &text, digits));
+    println(unit);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var field: f64 = 1655.0;                                       # the airfield's height (m)
+    var pressure: f64 = 82960.0;                                   # its barometer (Pa), not reduced to sea level
+    var temperature: f64 = 308.15;                                 # its thermometer (K): 35 °C
+    var density: f64 = pressure / (PAVAN_GAS_CONSTANT_AIR * temperature);
+    var high: f64 = pavan_density_altitude(density);
+    line("density", density, 3, " kg/m³");
+    line("pressure altitude", pavan_pressure_altitude(pressure), 0, " m");
+    line("density altitude", high, 0, " m");
+
+    var speed: f64 = pavan_wind_to_effective_airspeed(35.0, 5.0);  # 35 m/s along the runway, into a wind of 5
+    var alpha: f64 = 0.13962634015954636;                          # 8°
+    var body: PavanAeroBody;
+    var force: PavanAeroForce;
+    pavan_aero_body_light_aircraft(&body);
+    pavan_aero_body_compute_forces_in_air(&force, &body, speed, density, alpha);
+    line("lift at 40 m/s and 8°", force.lift, 0, " N");
+    line("drag", force.drag, 0, " N");
+    pavan_aero_body_compute_forces(&force, &body, speed, field, alpha);
+    line("lift in the standard atmosphere", force.lift, 0, " N");
+
+    var trim: PavanTrimSolution;
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    var slope: f64 = pavan_aero_body_lift_curve_slope(&body);
+    if (pavan_trim_at_speed_in_air(&trim, 10000.0, 50.0, density, body.reference_area, 0.05, -1.0, -1.5, slope,
+        &err) != PAVAN_ERR_NONE) {
+        println(pavan_error_name(err.code));
+        pavan_error_drop(&err);
+        return 1;
+    }
+    line("angle of attack that carries 10 kN at 50 m/s", trim.alpha_rad * 57.29577951308232, 2, "°");
+    line("elevator", trim.elevator_rad * 57.29577951308232, 2, "°");
+    pavan_error_drop(&err);
+
+    # An engine takes an altitude: the density altitude is the one whose air it breathes.
+    line("power of a 120 kW piston engine", pavan_piston_power_at_altitude(120000.0, high) / 1000.0, 1, " kW");
+    line("thrust of a 10 kN jet", pavan_jet_thrust_at_altitude(10000.0, high, 0.7), 0, " N");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

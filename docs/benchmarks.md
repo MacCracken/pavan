@@ -77,7 +77,7 @@ has for this section.
 | `propulsion/ideal_propeller_thrust` | 26 ns | 123 ns | 4.7 |
 | `propulsion/piston_power_at_altitude` | 17 ns | 139 ns | 8.2 |
 
-Four benches have no twin in Rust:
+These have no twin in Rust. Those of 2.1.0's functions, from `atmosphere/density_altitude` on, are from 2026-12-24, with a load of 4.6 on the same machine:
 
 | Bench | Cyrius | What it is |
 |---|---:|---|
@@ -85,6 +85,22 @@ Four benches have no twin in Rust:
 | `panel/naca0012_solve_198panels_0deg` | 24.8 ms | A solve at 0° |
 | `vlm/generate_panels_40x4_swept` | 57.8 µs | The panels of a swept wing |
 | `vlm/biot_savart_segment` | 356 ns | The velocity that one segment induces |
+| `atmosphere/density_altitude` | 115 ns | |
+| `atmosphere/density_altitude_stratosphere` | 69 ns | |
+| `forces/air_thermal_conductivity` | 45 ns | |
+| `forces/air_prandtl_number` | 44 ns | |
+| `boundary/recovery_temperature_laminar` | 5 ns | |
+| `boundary/recovery_temperature` | 79 ns | Of a turbulent layer |
+| `boundary/plate_heat_transfer_laminar` | 95 ns | |
+| `boundary/plate_heat_transfer_turbulent` | 237 ns | |
+| `vehicle/light_aircraft_forces_in_air` | 162 ns | |
+| `stability/trim_at_speed_in_air` | 187 ns | |
+| `loads/span_load_20x2_root` | 1.1 µs | The loads at the root of a wing of 20 × 2 panels a side |
+| `loads/span_load_20x2_tip` | 222 ns | Those in the strip at its tip |
+| `physics/force` | 8.3 µs | The force on one surface, for numbers of few digits |
+| `physics/apply_three_surfaces` | 20.9 µs | The same for three, handed to impetus |
+| `physics/step_one_aircraft` | 76.6 µs | A step of a world with an aircraft of three surfaces in flight: its numbers have all 53 bits, and the exact sums are longer |
+| `physics/impetus_step_alone` | 3.9 µs | impetus's own part of that step |
 
     cyrius bench                    # all of them, once
     bash scripts/bench-history.sh   # the least of five runs, appended to bench-history.csv

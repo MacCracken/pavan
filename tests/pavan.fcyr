@@ -21,7 +21,7 @@ include "tests/truth_code.cyr"
 const NUMBERS = 60000;
 const FILLS = 3000;                       # rounds of each kind of filling
 const FLIGHTS = 270;                      # simulations, each made and flown three times
-const DOCUMENTS = 60000;
+const DOCUMENTS = 67500;                   # 2500 for each reader
 const LEAST = 100;
 const ROOM = 3000;
 const RECORD = 512;                       # past the size of every record
@@ -178,8 +178,9 @@ var KINDS = "1h 2h 3h 4pv 5t 6vt 7q 8h 9h 10a 11pp 12cnpc 13np 14cpc 15cpc 16qpn
     + "50mg 51megf 52mcag 53mg 54cg 55sg 56sg 57sg 58sg 59sg 60sg 70bhc 71cb 72vcb 73bh 74vpp 75ccc 76bcv 77bvpp "
     + "78bvpp 79bvp 80bchv 81bcpvh 90pnc 91pnc 92pccppcc 93c 94pccc 95cnnnp 96bvhpnnnp 100nnnpppnnnq 101vppc "
     + "102vpbcp 103m 104ttb 105mt 106cqvbb 110ccc 111cccddf 129nnnnnnnnn 133pvhpm 140h 141vn 142cc 143p "
-    + "144b 145pppdd 146npp 147pppaaadddd 148nnnnnnfd 149dddd 150d 152pbdd 153ddnnpnndd 155bvhpnnnp 205dddd 206cccc "
-    + "208d";
+    + "144b 145pppdd 146npp 147pppaaadddd 148nnnnnnfd 149dddd 150d 152pbdd 153ddnnpnndd 155bvhpnnnp 160p "
+    + "161vpapcpc 162bvppnnnp 163bvppnnnp 170t 171t 172tmcf 173pbcpf 180nnnnnnpcvn 181nnnnnnpcvn "
+    + "190xxxxxxxx 191pcpcnnnnnn 192nnnnvnnnnn 193nnnpf 194nnnhnnnnnnf 205dddd 206cccc 208d 209nnnnnnnnncp";
 
 # One of them: how often it answered with a number; and for one that says why it refuses, how often there was no memory
 # for that.
@@ -236,6 +237,44 @@ fn usual(kind): f64 {
     return x;
 }
 
+# A body in impetus's world with this velocity, this spin and two surfaces, given their force and then stepped with it
+# in a wind: where it is and how it turns. No world is made where memory runs out.
+fn flown(x: *f64, r: *f64): i64 {
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    var body = world.add_body(ImBodyDesc_default());
+    var t, handle = world.add_collider(body, ImColliderDesc_new(ImColliderShape_ball(0.5)));
+    var state: ImBodyState;
+    var t2, e2 = world.get_body_state(body, &state);
+    if (is_ok(t) == 0 || is_ok(t2) == 0) {
+        world.free();
+        return PAVAN_ERR_OUT_OF_MEMORY;
+    }
+    state.linear_velocity = ImVec3_new(x[0], x[1], x[2]);
+    state.angular_velocity = ImVec3_new(x[3], x[4], x[5]);
+    var t3, e3 = world.set_body_state(body, state);
+    var both: i64[22];
+    var last = &both + sizeof(PavanSurface);
+    pavan_aero_body_new(&both, x[10], x[9], 6.0, 0.8, 1.0);
+    memcpy(&both + offsetof(PavanSurface, normal), x + 3, 24);
+    memcpy(&both + offsetof(PavanSurface, point), x, 24);
+    memcpy(last, &both, sizeof(PavanSurface));
+    var air: PavanPhysicsAir;
+    var craft: PavanCraft;
+    craft.body = body;
+    craft.surfaces = &both;
+    craft.count = 2;
+    var e = pavan_physics_air_standard(&air, x + 6, 100.0, 0);
+    if (e == PAVAN_ERR_NONE) { e = pavan_physics_apply(&world, body, &both, 1, &air, 0); }
+    if (e == PAVAN_ERR_NONE) { e = pavan_physics_step(&world, &craft, 1, &air, 0); }
+    var t4, e4 = world.get_body_state(body, &state);
+    r[0] = state.position.x;
+    r[1] = state.position.y;
+    r[2] = state.rotation.x;
+    r[3] = state.angular_velocity.z;
+    world.free();
+    return e;
+}
+
 # The functions of numbers that tests/truth_code.cyr has no number for: 4 values at `r`.
 fn other(id, x: *f64, r: *f64): i64 {
     if (id == 205) {
@@ -253,6 +292,7 @@ fn other(id, x: *f64, r: *f64): i64 {
         memcpy(r, &body, 24);
         r[3] = pavan_aero_body_lift_curve_slope(&body) + body.oswald_efficiency + body.chord;
     }
+    if (id == 209) { return flown(x, r); }
     return PAVAN_ERR_NONE;
 }
 
@@ -271,7 +311,8 @@ fn call_row(id, x: *f64, r: *f64): i64 {
 
 # 1 for a row whose function says why it refuses.
 fn says(id): i64 {
-    return id == 44 || id == 51 || id == 54 || id == 80 || id == 81 || id == 95 || id == 96 || id == 206;
+    return id == 44 || id == 51 || id == 54 || id == 80 || id == 81 || id == 95 || id == 96 || id == 162
+    || id == 180 || id == 190 || id == 193 || id == 194 || id == 206;
 }
 
 # Such a row, with ERR to say it in.
@@ -288,29 +329,78 @@ fn call_saying(id, x: *f64, r): i64 {
         pavan_propulsion_propeller(&engine, x[0], x[1], x[2]);
         return pavan_compute_thrust(r, &engine, x[3], x[4], &ERR);
     }
+    if (id == 180) { return truth_span(x, 3, 1, r, &ERR); }
     if (id == 95) { return pavan_trim(r, x[0], x[1], x[2], x[3], x[4], &ERR); }
     if (id == 96) { return pavan_trim_at_speed(r, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], &ERR); }
+    if (id == 190) { return pavan_surface_new(r, x + 3, x, x, &ERR); }
+    if (id == 193 || id == 194) {
+        var air: PavanPhysicsAir;
+        var torque: PavanVec3;
+        memset(&TRUTH_STATE + offsetof(ImBodyState, position), 0, 24);
+        if (id == 194) { memcpy(&TRUTH_STATE + offsetof(ImBodyState, position), x + 4, 24); }
+        var e = PAVAN_ERR_NONE;
+        if (id == 193) { e = pavan_physics_air_uniform(&air, x, x[3], &ERR); }
+        if (id == 194) { e = pavan_physics_air_standard(&air, x, x[3], &ERR); }
+        if (e != PAVAN_ERR_NONE) { return e; }
+        return pavan_physics_force(r, &torque, &TRUTH_SURFACE, &air, &TRUTH_STATE, x + 7, &ERR);
+    }
+    if (id == 162) { return pavan_trim_at_speed_in_air(r, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], &ERR); }
     return pavan_control_surface_new(r, x[0], x[1], x[2], x[3], &ERR);
 }
 
+# How many times such a function had none.
+var STARVED = 0;
+
+# 1 for a row whose function has its answer from memory too, and not only its reason.
+fn works_in_memory(id): i64 {
+    return id == 193 || id == 194;
+}
+
 # Such a row, whose code is e, with memory that runs out while it says why, and then with all it wants. The code is the
-# same, and the reason is whole or empty. Returns 1 when it was empty.
+# same, or that there is no memory where the answer needs it, which leaves the result; and the reason is whole or empty.
+# Returns 1 when it was empty.
 fn give_reason(id, x: *f64, e): i64 {
     var out[RECORD];
+    var before[RECORD];
     var m: *PavanBuf = _pavan_error_msg(&ERR);
     fl_fail_after(below(1 + below(3)));
-    expect(call_saying(id, x, &out) == e, "another code without memory", "number", id);
+    memset(&out, 85, RECORD);
+    memset(&before, 85, RECORD);
+    var starved = call_saying(id, x, &out);
     fl_fail_after(-1);
+    var other = works_in_memory(id) && starved == PAVAN_ERR_OUT_OF_MEMORY;
+    expect(starved == e || other, "another code without memory", "number", id);
+    expect(other == 0 || memeq(&out, &before, RECORD) == 1, "a result without memory", "number", id);
+    if (other) { STARVED = STARVED + 1; }
     var silent = e != PAVAN_ERR_NONE && m.len == 0;
     var h = held(0, m, "\"");
     expect(call_saying(id, x, &out) == e, "another code with a reason", "number", id);
     if (e != PAVAN_ERR_NONE) {
         expect(ERR.code == e && m.len > 0, "no reason", "number", id);
-        expect(silent || held(0, m, "\"") == h, "half a reason", "number", id);
+        expect(silent || other || held(0, m, "\"") == h, "half a reason", "number", id);
         seen = held(seen, m, "\"");
     }
     pavan_error_drop(&ERR);
     return silent;
+}
+
+# The row of a function.
+#must_use
+fn row_of(id): *Row {
+    var k = 0;
+    while (row_at(k).id != id) { k = k + 1; }
+    return row_at(k);
+}
+
+# Draws eleven arguments: any numbers, or ordinary ones for this row.
+fn draw(row: *Row, x: *f64, ordinary): i64 {
+    var i = 0;
+    while (i < 11) {
+        x[i] = number();
+        if (ordinary && i < row.many) { x[i] = usual(load8(row.kinds + i)); }
+        i = i + 1;
+    }
+    return 0;
 }
 
 # One call of a function, twice.
@@ -320,13 +410,13 @@ fn round_number(): i64 {
     var x: f64[11];
     var first: f64[4];
     var again: f64[4];
-    var ordinary = below(2);
-    var i = 0;
-    while (i < 11) {
-        x[i] = number();
-        if (ordinary && i < row.many) { x[i] = usual(load8(row.kinds + i)); }
-        i = i + 1;
+    if (id == 193 || id == 194) {                                  # a surface and a body first
+        draw(row_of(191), &x, below(8) > 0);
+        call_row(191, &x, &first);
+        draw(row_of(192), &x, below(8) > 0);
+        call_row(192, &x, &first);
     }
+    draw(row, &x, below(2));
     if (id == 110) {                                               # a surface's points, and which of them
         var n = 1 + below(40);
         x[3] = f64_from(n);
@@ -855,7 +945,7 @@ fn rounds(round, times, what: cstring): i64 {
 # and how often it and the writer were refused memory.
 struct Reader { from; to; size; at; lists; text; good; refused; unwritten; }
 
-var READERS: i64[216];
+var READERS: i64[270];
 var readers = 0;
 var read = 0;
 var short_of = 0;
@@ -909,6 +999,8 @@ fn add_all(): i64 {
     add(&pavan_vlm_solution_from_json, &pavan_vlm_solution_to_json, sizeof(PavanVlmSolution),
       offsetof(PavanVlmSolution, span_cl), 2,
       "{\"cl\":0.36,\"cdi\":0.007,\"cm\":-0.1,\"span_cl\":[0.3],\"circulation\":[0.1,0.2],\"oswald_efficiency\":1}");
+    add(&pavan_span_load_from_json, &pavan_span_load_to_json, sizeof(PavanSpanLoad), 0, 0,
+      "{\"shear\":7350.0,\"bending_moment\":-14700.5}");
     add(&pavan_panel_mesh_from_json, &pavan_panel_mesh_to_json, sizeof(PavanPanelMesh), 0, 2,
       "{\"points\":[[1.0,0.0],[0.0,0.0]],\"cp\":[0.5],\"cl\":0.6,\"cd\":0.01,\"cp_min\":-1.5,\"cp_max\":0.5}");
     add(&pavan_airfoil_profile_from_json, &pavan_airfoil_profile_to_json, sizeof(PavanAirfoilProfile), 0, 4,
@@ -928,6 +1020,12 @@ fn add_all(): i64 {
       + "\"surface_points\":80}");
     add(&pavan_cfd_snapshot_from_json, &pavan_cfd_snapshot_to_json, sizeof(PavanCfdSnapshot), 0, 0,
       "{\"step\":10,\"time\":0.01,\"cl\":0.5,\"cd\":0.03,\"cm\":-0.05,\"max_speed\":55.0,\"kinetic_energy\":1e3}");
+    add(&pavan_surface_from_json, &pavan_surface_to_json, sizeof(PavanSurface), 0, 0,
+      "{\"body\":[16.2,0.027,7.5,0.8,1.5],\"normal\":[0.0,1.0,0.0],\"point\":[0.25,-1,2e0]}");
+    add(&pavan_physics_air_from_json, &pavan_physics_air_to_json, sizeof(PavanPhysicsAir), 0, 0,
+      "{\"wind\":[3.0,0.0,-4.0],\"density\":{\"Uniform\":1.225}}");
+    add(&pavan_physics_air_from_json, &pavan_physics_air_to_json, sizeof(PavanPhysicsAir), 0, 0,
+      "{\"wind\":[3.0,0.0,-4.0],\"density\":{\"Standard\":-120.0}}");
     add(&pavan_bl_mesh_params_from_json, &pavan_bl_mesh_params_to_json, sizeof(PavanBlMeshParams), 0, 0,
       "{\"first_cell_height\":1e-5,\"bl_cells\":25,\"growth_ratio\":1.2,\"bl_thickness\":0.018}");
     return 0;
@@ -1132,6 +1230,7 @@ fn main(): i64 {
         k = k + 1;
     }
     enough();
+    expect(STARVED > 0, "no force was ever short of memory", "", 0);
     expect(poison_sweep() == 0 && fl_poison_violations() == 0, "written outside a block, or after its free", "", 0);
     print_num(NUMBERS);
     print(" calls, ", 8);

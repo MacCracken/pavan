@@ -30,6 +30,13 @@ tag = "2.0.1"
 modules = ["dist/pravash.cyr"]
 optional = true
 
+# What the physics bundle stands on (ADR 004), in the same way: `cyrius deps --features physics`. Neither partner needs the other.
+[deps.impetus]
+git = "https://github.com/MacCracken/impetus.git"
+tag = "2.0.0"
+modules = ["dist/impetus-3d.cyr"]
+optional = true
+
 # The core bundle, dist/pavan.cyr, in dependency order; no src/ file includes another. *_data.cyr are written by scripts/oracle/gen.py.
 [lib]
 modules = [
@@ -54,6 +61,7 @@ modules = [
     "src/linsolve.cyr",
     "src/panel.cyr",
     "src/vlm.cyr",
+    "src/loads.cyr",
     "src/soorat.cyr",
 ]
 
@@ -61,9 +69,14 @@ modules = [
 [lib.cfd]
 modules = ["src/cfd.cyr"]
 
+# The bridge to impetus's rigid bodies, as a bundle of its own on its 3D profile: dist/pavan-physics.cyr.
+[lib.physics]
+modules = ["src/physics.cyr"]
+
 [features]
 default = []
 cfd = ["pravash"]
+physics = ["impetus"]
 
 [test]
 stdlib = ["assert", "bench"]

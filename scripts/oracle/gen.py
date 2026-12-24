@@ -102,6 +102,8 @@ def emit():
     out.append(table("_PAVAN_ISA_ED", "The density's: one less in a gradient layer, the same in an isothermal one.",
                      [e if i else e - 1 for e, i in zip(ep, iso)]))
     out.append(table("_PAVAN_ISA_IEP", "1/EP: −R L/g, or −R T_b/g (m).", [1 / e for e in ep]))
+    ed = [e if i else e - 1 for e, i in zip(ep, iso)]
+    out.append(table("_PAVAN_ISA_IED", "1/ED, for the altitude of a density; in an isothermal layer −R T_b/g (m).", [1 / e for e in ed]))
     out.append(table("_PAVAN_ISA_LOW", "What the f64s EP[0], ED[0] and IEP[0] lack of their exact values.",
                      [e - Real(float(e)) for e in (ep[0], ep[0] - 1, 1 / ep[0])]))
     out.append(table("_PAVAN_ISA_IX", "T_b/L (m), 0 in an isothermal layer.", [Real(0) if i else row[1] / row[2] for row, i in zip(rows, iso)]))
@@ -112,6 +114,17 @@ def emit():
     one("_PAVAN_SUTHERLAND_S", f"Sutherland's constant (K). {S.source('sutherland_s')}.", s)
     ref = Real("273.15")
     one("_PAVAN_MU_REF", "The viscosity at 273.15 K (Pa·s), by that equation.", beta * ref * R.sqrt(ref) / (ref + s))
+
+    head("air's thermal conductivity")
+    factor, sk, ek = c("conductivity_c"), c("conductivity_s"), c("conductivity_e") * R.log(Real(10))
+    share = sk * R.exp(-ek / ref)
+    one("_PAVAN_CONDUCTIVITY_C", f"W/(m·K^(3/2)). {S.source('conductivity_c')}.", factor)
+    one("_PAVAN_CONDUCTIVITY_S", f"K. {S.source('conductivity_s')}.", sk)
+    one("_PAVAN_CONDUCTIVITY_E", "12 ln 10 (K): 10^(−12/T) is e to the minus this over T.", ek)
+    one("_PAVAN_CONDUCTIVITY_REF", "The conductivity at 273.15 K (W/(m·K)), by that equation.", factor * ref * R.sqrt(ref) / (ref + share))
+    prandtl = c("specific_heat_air") * beta / factor
+    one("_PAVAN_PRANDTL_C", f"c_p β/C, of the two equations' factors, {S.source('specific_heat_air')}.", prandtl)
+    one("_PAVAN_PRANDTL_REF", "The Prandtl number at 273.15 K.", prandtl * (ref + share) / (ref + s))
 
     head("the laminar boundary layer")
     f2, eta = S.blasius()

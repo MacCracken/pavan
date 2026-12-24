@@ -2,6 +2,66 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-24
+
+What pavan answers beside impetus, badal, ushma and dravya ([ADR 004](docs/adr/004-bridges.md), [the guide](docs/guides/bridges.md)). No public name, no
+argument and no JSON document of 2.0.1 changes, and no result: the 55,371 rows that the accuracy gate sends for 2.0.1's functions give the same 1,771,872 bytes.
+Move the tag; a program that uses no bridge vendors nothing new.
+
+### Added
+- **physics**, `dist/pavan-physics.cyr` — the air's forces on impetus 2.0.0's rigid bodies: a bundle of its own on its 3D profile, behind the feature
+  `physics`. The core needs neither.
+  - `PavanSurface`, `pavan_surface_new`: a wing, a tailplane, a fin or a ball. It is a `PavanAeroBody`, the way its upper side faces (or nowhere: drag only) and
+    the point where its force acts, in the body's axes.
+  - `PavanPhysicsAir`, `pavan_physics_air_uniform`, `pavan_physics_air_standard`: a wind, and one density or the standard atmosphere's at the body's height.
+  - `pavan_physics_force`: the force and the torque on a surface, from the wind less v + ω × r. The lift is C_Lα sin α cos α across the stream: that of
+    `pavan_aero_body_compute_forces` times cos α, 1.5 % less at 10° and none broadside. All sums and products in it are exact, so that nothing is lost to what
+    cancels in a turned or a spinning body.
+  - `pavan_physics_apply`: the forces on all of a body's surfaces, handed to impetus, or none of them where one is refused. In still air a body that is as good
+    as at rest is given none, or impetus would never let it sleep.
+  - `pavan_physics_step`, `PavanCraft`: the forces on every craft, then one step of the world.
+  - JSON for `PavanSurface` and `PavanPhysicsAir`.
+- **atmosphere** — `pavan_density_altitude`: the geopotential altitude where the standard atmosphere has a density, the inverse of `pavan_standard_density` in
+  every layer. 35 °C at sea level's pressure is 693.5 m. In other air than the standard's it is what an engine takes.
+- **vehicle**, **stability** — `pavan_aero_body_compute_forces_in_air` and `pavan_trim_at_speed_in_air`: an aircraft's lift, drag and trim in air of a density,
+  as `badal_atmospheric_state_density` has it. At the density of an altitude they give the bits of their namesakes there.
+- **forces** — `pavan_air_thermal_conductivity`, by eq. 53 of the U.S. Standard Atmosphere, 1976, and `pavan_air_prandtl_number`: 0.025326 W/(m·K) and 0.710 at
+  15 °C. The standard contradicts itself by 0.14 % there: its equation and its table 10 have 0.025326, and its table III 0.025362. pavan has the equation's.
+- **boundary** — `pavan_recovery_temperature` and `pavan_plate_heat_transfer_coefficient`, the T_fluid and the h of ushma's `us_boundary_convective`, for a
+  laminar and a turbulent layer.
+- **loads** — `pavan_vlm_span_load` and the record `PavanSpanLoad`, with its JSON: the shear force and the bending moment of the air at a station of a solved
+  wing, for `dravya_shear_stress_beam` and `dravya_bending_stress`. The shears at the root's two sides add up to q S C_L.
+- **fuzz** — the harness calls the new functions too. The force on a body is held to leaving its result when there is no memory for it.
+- **examples** — `physics.cyr`, a model glider let go in a crosswind; `weather.cyr`, a hot day at a high airfield; `heating.cyr`, a plate at Mach 2 in the
+  stratosphere; `loads.cyr`, a wing's loads and the stress in its spar.
+- **accuracy** — 113 functions (were 101) and 131,571 values (were 101,432), all within the limit of 16. The worst of the new ones: thermal conductivity 2.67,
+  density altitude 2.56, Prandtl number 2.06, the force on a surface 1.55, span load 1.55, forces in air 1.08, heat transfer coefficient 0.98, recovery
+  temperature 0.79, trim in air 0.69. `exact.py` takes as many bits for the force on a body as its products need: with 400 it was itself wrong for one of
+  them.
+
+### Changed
+- **LICENSE** holds the whole text of the GNU General Public License, version 3. It only named the license and pointed to it. The terms are the same:
+  GPL-3.0-only.
+- **vehicle**, **stability**, **propulsion**, **bridge** — the comments of the functions that take an altitude name `pavan_density_altitude` and the functions
+  in air of a density. They asked for a density altitude, which pavan could not give.
+- **gates**, **release** — `lock` resolves both partners (`cyrius deps --features cfd,physics`); `bundles` wants every bundle of `cyrius.cyml`; `version` and
+  `scripts/version-bump.sh` hold `docs/guides/bridges.md` to the tags too; the release's text names impetus beside pravash.
+
+### Fixed
+- **CLAUDE.md** named a `make check` that does not exist: it is `bash scripts/gates.sh`. It promised the same bits on every target without the exception that
+  [ADR 002](docs/adr/002-accuracy-and-the-error-limit.md) makes: the sign and payload of a NaN are the processor's.
+
+### Security
+- **The release workflow** has the right to write to the repository in its last job only. That job checks no source out and runs no toolchain: it takes the
+  files that the job before it built, checks their SHA-256 sums and publishes them. The whole workflow had that right.
+- **SECURITY.md** says how long a force on a rigid body may take for numbers from outside: some 15 ms, where a flight's take 25 µs.
+
+### Performance
+- The benches of 2.0.1's functions take as long as they did: 0.96 times at the median, 1.05 at the most.
+- New, least of five runs on a 16-core x86-64 machine with a load of 4.6 ([all of them](docs/benchmarks.md)): `atmosphere/density_altitude` 115 ns,
+  `vehicle/light_aircraft_forces_in_air` 162 ns, `stability/trim_at_speed_in_air` 187 ns, `boundary/plate_heat_transfer_turbulent` 237 ns,
+  `loads/span_load_20x2_root` 1.1 µs, and `physics/step_one_aircraft`, an aircraft of three surfaces in flight, 76.6 µs, of which impetus's own step is 3.9 µs.
+
 ## [2.0.1] - 2026-12-23
 
 Repairs and hardening, and no new features. Results that differed from the accurate ones have changed: [each, with both

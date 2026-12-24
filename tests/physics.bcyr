@@ -1,0 +1,103 @@
+# physics.bcyr — the bridge to impetus: the force on one surface; the forces of an aircraft of three, a wing, a
+# tailplane and a fin, handed to impetus; and a step of a world with one such aircraft, beside impetus's step alone.
+
+include "tests/lib.cyr"
+include "lib/impetus-3d.cyr"
+include "src/physics.cyr"
+include "tests/lib_bench.cyr"
+
+var SURFACES: i64[33];
+var AIR: i64[6];
+var STATE: i64[15];
+var FORCE: i64[3];
+var TORQUE: i64[3];
+var WORLD: i64[512];
+var CRAFT: i64[3];
+
+#must_use
+fn world(): *ImPhysicsWorld {
+    return &WORLD;
+}
+
+# Makes surface k.
+fn a_surface(k, area: f64, ar: f64, x: f64, y: f64, normal: *PavanVec3): i64 {
+    var body: PavanAeroBody;
+    var point: PavanVec3;
+    pavan_aero_body_new(&body, area, 0.012, ar, 0.85, 1.0);
+    point.x = x;
+    point.y = y;
+    point.z = 0.0;
+    return pavan_surface_new(&SURFACES + k * sizeof(PavanSurface), &body, normal, &point, 0);
+}
+
+fn steps_alone(): i64 {
+    world().step();
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var up: PavanVec3;
+    var side: PavanVec3;
+    var wind: PavanVec3;
+    memset(&up, 0, 24);
+    memset(&side, 0, 24);
+    memset(&wind, 0, 24);
+    up.y = 1.0;
+    side.z = 1.0;
+    wind.x = -4.0;
+    wind.z = 2.0;
+    var e = a_surface(0, 10.0, 15.0, 0.05, 0.3, &up) | a_surface(1, 1.2, 5.0, -4.0, 0.1, &up)
+    | a_surface(2, 0.9, 1.5, -4.2, 0.6, &side) | pavan_physics_air_standard(&AIR, &wind, 500.0, 0);
+    var config: ImWorldConfig = ImWorldConfig_default();
+    var made: ImPhysicsWorld = ImPhysicsWorld_new(config);
+    if (sizeof(ImPhysicsWorld) > 4096) { return 1; }
+    memcpy(&WORLD, &made, sizeof(ImPhysicsWorld));
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.linear_velocity = ImVec3_new(25.0, -1.0, 0.0);
+    var body = world().add_body(d);
+    var collider: ImColliderDesc = ImColliderDesc_new(ImColliderShape_box(3.0, 0.3, 6.0));
+    collider.has_mass = 1;
+    collider.mass = 400.0;
+    var t, c = world().add_collider(body, collider);
+    var t2, s = world().get_body_state(body, &STATE);
+    if (e != 0 || is_ok(t) == 0 || is_ok(t2) == 0) { return 1; }
+    var gravity: ImVec3 = config.gravity;
+    A[0] = &FORCE;
+    A[1] = &TORQUE;
+    A[2] = &SURFACES;
+    A[3] = &AIR;
+    A[4] = &STATE;
+    A[5] = &gravity;
+    A[6] = 0;
+    measure("physics/force", &pavan_physics_force, 4096);
+    A[0] = &WORLD;
+    A[1] = body;
+    A[2] = &SURFACES;
+    A[3] = 3;
+    A[4] = &AIR;
+    A[5] = 0;
+    measure("physics/apply_three_surfaces", &pavan_physics_apply, 1024);
+    world().step();                                                # the forces of the bench are gone with it
+    var t3, s3 = world().get_body_state(body, &STATE);
+    var state: ImBodyState;
+    memcpy(&state, &STATE, sizeof(ImBodyState));
+    state.linear_velocity = d.linear_velocity;
+    state.angular_velocity = ImVec3_zero();
+    state.rotation = ImQuat_identity();
+    var t4, s4 = world().set_body_state(body, state);
+    CRAFT[0] = body;
+    CRAFT[1] = &SURFACES;
+    CRAFT[2] = 3;
+    A[1] = &CRAFT;
+    A[2] = 1;
+    A[3] = &AIR;
+    A[4] = 0;
+    measure("physics/step_one_aircraft", &pavan_physics_step, 256);
+    measure("physics/impetus_step_alone", &steps_alone, 256);
+    world().free();
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

@@ -124,6 +124,11 @@ var _PAVAN_ISA_IEP: f64[8] = {
     0.19026310540355634, -6341.615659335458, -0.02927124698516251, -0.08195949155845503, -7922.262996534234,
     0.08195949155845503, 0.05854249397032502, -5472.142538888191
 };
+# 1/ED, for the altitude of a density; in an isothermal layer −R T_b/g (m).
+var _PAVAN_ISA_IED: f64[8] = {
+    0.234969045715003, -6341.615659335458, -0.028438807623258587, -0.0757509797713411, -7922.262996534234,
+    0.08927655240136247, 0.06218283204008971, -5472.142538888191
+};
 # What the f64s EP[0], ED[0] and IEP[0] lack of their exact values.
 var _PAVAN_ISA_LOW: f64[3] = {
     -0.000000000000000266164267898756, -0.000000000000000266164267898756, -0.000000000000000013593616314545678
@@ -143,6 +148,26 @@ const _PAVAN_SUTHERLAND_S = 110.4;
 
 # The viscosity at 273.15 K (Pa·s), by that equation.
 const _PAVAN_MU_REF = 0.000017160792662455267;
+
+# ── air's thermal conductivity ──────────────────────────────
+
+# W/(m·K^(3/2)). US76, eq. 53: its factor, of T^(3/2).
+const _PAVAN_CONDUCTIVITY_C = 0.00264638;
+
+# K. US76, eq. 53: the constant (K) in its denominator.
+const _PAVAN_CONDUCTIVITY_S = 245.4;
+
+# 12 ln 10 (K): 10^(−12/T) is e to the minus this over T.
+const _PAVAN_CONDUCTIVITY_E = 27.631021115928547;
+
+# The conductivity at 273.15 K (W/(m·K)), by that equation.
+const _PAVAN_CONDUCTIVITY_REF = 0.024137992551053093;
+
+# c_p β/C, of the two equations' factors, c_p = γR/(γ − 1), 7/2 R.
+const _PAVAN_PRANDTL_C = 0.5535224787379988;
+
+# The Prandtl number at 273.15 K.
+const _PAVAN_PRANDTL_REF = 0.714276134062838;
 
 # ── the laminar boundary layer ──────────────────────────────
 

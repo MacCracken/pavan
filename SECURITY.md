@@ -3,6 +3,7 @@
 ## Supported Versions
 | Version | Supported |
 |---------|-----------|
+| 2.1.x   | Yes       |
 | 2.0.x   | Yes       |
 | 1.1.x (the Rust crate) | No |
 | < 1.1   | No        |
@@ -30,6 +31,9 @@ a program can spare:
 - `pavan_vlm_generate_panels` takes 216 bytes for each panel, also for more than the solver accepts.
 - The solvers refuse more than `PAVAN_MAX_PANELS` and `PAVAN_MAX_VLM_PANELS` panels. Up to there their time
   grows with the third power of the number of panels, to some 10 s, and their memory with the second, to 680 and 101 MB.
+- A force on a rigid body, `dist/pavan-physics.cyr`, is worked out in whole numbers of as many digits as it takes. For the
+  numbers of a flight that is some 25 µs a surface. For numbers from both ends of the f64s side by side it is up to some
+  15 ms.
 - A JSON document is read into memory of up to 40 times its own length. For that the reader asks the system for up to
   100 times the length, and 4 KB at the least. A deeply nested one needs up to 130 KB of stack.
 

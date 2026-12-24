@@ -71,10 +71,20 @@ All criteria met:
 
 For later:
 
-- [ ] `pavan_density_altitude`, the altitude at which the standard atmosphere has a given density: what the functions that take an altitude need in other air
 - [ ] The fuzz harness on aarch64 and Windows in the gate too, and its number compared
-- [ ] The release job split: build with `contents: read`, publish in a second job that has the write token
-- [ ] The full text of the GPL in `LICENSE`, which now only points to it (the maintainer's to decide)
+
+## v2.1.0 — bridges
+
+- [x] impetus: the air's force and torque on a rigid body by its surfaces, and a step of the world, as a bundle of its own ([ADR 004](../adr/004-bridges.md))
+- [x] badal: `pavan_density_altitude`, and an aircraft's forces and trim in air of a given density
+- [x] ushma: air's conductivity and Prandtl number, the recovery temperature and a flat plate's heat transfer coefficient
+- [x] dravya: the shear force and the bending moment at a station of the span
+- [x] The license's whole text, and a release workflow whose right to write is in its last job only
+
+For later:
+
+- [ ] A faster force on a rigid body: 100 bits with a bound on their error, and the exact way only where that is not enough. Written and measured for 2.1.0:
+  some 35 µs a step for an aircraft of three surfaces, not 80, for 180 more lines
 
 ---
 
@@ -107,7 +117,9 @@ pavan computes these models as 1.1.1 did, exactly, but the models are simplified
 | Turbulent thickness 0.37 x/Re^(1/5) beside the friction 0.027/Re^(1/7): two different fits | The friction's own partner, 0.16 x/Re^(1/7) (White): 8.5 % less at Re = 5e5, 4.8 % less at 1e6, 8.6 % more at 1e7, 23.9 % more at 1e8 |
 | Above 84.852 km: isothermal, and still air of one composition | US76's upper atmosphere to 1000 km |
 | Aeroacoustic power: Lighthill's scaling, a level relative to 1e-12 W; shock noise by a ramp | A spectrum for the source |
-| Heating: a given coefficient, or Reynolds' analogy | Fay-Riddell at a stagnation point; Pr^(−2/3) in the analogy |
+| Heating: a smooth flat plate from a sharp edge, laminar or turbulent; `pavan_skin_friction_to_heat_flux` by Reynolds' analogy without the Prandtl number | Fay-Riddell at a stagnation point; Pr^(−2/3) in that analogy; a stretch of transition |
+| Hot air: c_p is 7/2 R at every temperature, 5 % low at 600 K and 14 % at 1000 K, and the Prandtl number with it | c_p(T) by NACA Report 1135, eq. 178 |
+| A rigid body's surfaces do not stall, and none knows of another's wake: a tailplane has the wind and not the wing's downwash | A greatest C_L with Viterna and Corrigan's relations after it, and a downwash from the wing's lift |
 
 ## Future (demand-gated)
 

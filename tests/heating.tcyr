@@ -1,0 +1,189 @@
+# heating.tcyr — the heat of a boundary layer, for ushma: air's conductivity and Prandtl number, the recovery
+# temperature and the heat transfer coefficient of a flat plate, on published values. scripts/oracle/truth.py holds each
+# to its exact value.
+
+include "tests/lib.cyr"
+
+# 2^k, −1022 ≤ k ≤ 1023.
+#must_use
+fn two(k): f64 {
+    var bits = (k + 1023) << 52;
+    return load64(&bits);
+}
+
+# U.S. Standard Atmosphere, 1976: table 10, whose 10^-3 for the conductivity is a misprint of 10^-2 (its figure 16),
+# and table III, whose column of κ/κ₀ does not have the other factor that its column of κ has. Both here are held to a
+# unit of the last digit printed.
+fn test_conductivity() {
+    test_group("air's thermal conductivity");
+    near(pavan_air_thermal_conductivity(288.15), 0.025326, 0.000001, "US76 table 10's 2.5326e-2 at sea level");
+    var least: f64 = pavan_air_thermal_conductivity(216.65);
+    var sea: f64 = pavan_air_thermal_conductivity(288.15);
+    near(least / sea, 0.77014, 0.00001, "0.77014 of that in the stratosphere, by its table III");
+    near(pavan_air_thermal_conductivity(294.65) / sea, 1.0201, 0.0001, "and 1.0201 of it at -1000 m");
+    near(pavan_air_thermal_conductivity(300.0), 0.026252000780938648, 0.00000000000000002, "eq. 53's value at 300 K");
+    test_group("where there is no temperature");
+    near(pavan_air_thermal_conductivity(273.15), 0.024137992551053093, 0.00000000000000002, "0 °C's");
+    same(pavan_air_thermal_conductivity(0.0), 0.024137992551053093, "is what 0 K gives");
+    same(pavan_air_thermal_conductivity(-40.0), pavan_air_thermal_conductivity(0.0), "and what is below");
+    is_nan(pavan_air_thermal_conductivity(NAN), "a NaN's is one");
+    # 10^(−12/T) is 0 there, and √T is not: C √T.
+    var cold: f64 = _pavan_scaled(1.0, -1074);
+    near(pavan_air_thermal_conductivity(cold) / _PAVAN_CONDUCTIVITY_C / two(-537), 1.0, 0.0000000000000004,
+      "C √T at the least f64");
+    same(pavan_air_thermal_conductivity(INFINITY), INFINITY, "no end to it above");
+    return 0;
+}
+
+# NACA TN 2077, p. 3: "indications that it varies from 0.705 to 0.750 over the range of temperatures from 100° F to
+# −200° F".
+fn test_prandtl() {
+    test_group("air's Prandtl number");
+    near(pavan_air_prandtl_number(288.15), 0.7098522653906852, 0.0000000000000003, "0.71 at 15 °C");
+    near(pavan_air_prandtl_number(310.93), 0.705, 0.002, "NACA TN 2077's 0.705 at 100 °F");
+    near(pavan_air_prandtl_number(144.26), 0.750, 0.02, "and 0.750 at −200 °F");
+    var t: f64 = 200.0;
+    while (t < 1000.0) {
+        var cp: f64 = 3.5 * PAVAN_GAS_CONSTANT_AIR;
+        var share: f64 = cp * pavan_air_dynamic_viscosity(t) / pavan_air_thermal_conductivity(t);
+        near(pavan_air_prandtl_number(t) / share, 1.0, 0.000000000000002, "c_p μ/k");
+        t = t + 100.0;
+    }
+    test_group("where there is no temperature");
+    near(pavan_air_prandtl_number(273.15), 0.714276134062838, 0.0000000000000003, "0 °C's");
+    same(pavan_air_prandtl_number(0.0), 0.714276134062838, "is what 0 K gives");
+    same(pavan_air_prandtl_number(-40.0), pavan_air_prandtl_number(0.0), "and what is below");
+    is_nan(pavan_air_prandtl_number(NAN), "a NaN's is one");
+    test_group("where there is no end to it");
+    near(pavan_air_prandtl_number(INFINITY), 0.5535224787379988, 0.0000000000000002, "7/2 R β/C, which it tends to");
+    near(pavan_air_prandtl_number(two(1000)), 0.5535224787379988, 0.0000000000000002, "and is at, long before");
+    return 0;
+}
+
+fn test_recovery() {
+    test_group("the recovery temperature");
+    # r = (T_r/T − 1) 5/M²
+    near(pavan_recovery_temperature(1.0, 1.0, 0.714, 0) * 5.0 - 5.0, 0.845, 0.0005, "r = 0.845 laminar");
+    near(pavan_recovery_temperature(1.0, 1.0, 0.71, 1) * 5.0 - 5.0, 0.892, 0.0005, "and 0.89 turbulent, for air");
+    near(pavan_recovery_temperature(216.65, 2.0, 0.71, 0), 362.6920278686926, 0.0000000000001, "T(1 + √Pr M²/5)");
+    near(pavan_recovery_temperature(216.65, 2.0, 0.71, 1), 371.2708761820374, 0.0000000000001, "and with ∛Pr");
+    near(pavan_recovery_temperature(300.0, 3.0, 1.0, 0), pavan_mach_to_stagnation_temperature(3.0, 300.0),
+      0.0000000000002, "the stagnation temperature for a Prandtl number of 1");
+    assert(pavan_recovery_temperature(216.65, 2.0, 0.71, 1) < pavan_mach_to_stagnation_temperature(2.0, 216.65),
+      "and less for one under it");
+    same(pavan_recovery_temperature(250.0, 0.0, 0.71, 1), 250.0, "the stream's own at rest");
+    same(pavan_recovery_temperature(250.0, -2.0, 0.71, 1), pavan_recovery_temperature(250.0, 2.0, 0.71, 1),
+      "M² for a negative Mach number");
+    same(pavan_recovery_temperature(250.0, 2.0, 0.71, 7), pavan_recovery_temperature(250.0, 2.0, 0.71, 1),
+      "any flag but 0 is turbulent");
+    same(pavan_recovery_temperature(250.0, 2.0, 0.0, 0), 250.0, "T itself for no Prandtl number");
+    same(pavan_recovery_temperature(250.0, two(600), -0.71, 1), 250.0, "or a negative one");
+    is_nan(pavan_recovery_temperature(250.0, 2.0, NAN, 1), "a NaN for a NaN");
+    test_group("past the f64s and back");
+    near(pavan_recovery_temperature(two(-1000), two(600), 0.25, 0) / two(200), 0.1, 0.00000000000000003, "T √Pr M²/5");
+    near(pavan_recovery_temperature(two(-1000), two(600), 0.125, 1) / two(200), 0.1, 0.00000000000000003, "T ∛Pr M²/5");
+    near(pavan_recovery_temperature(two(-400), two(500), two(200), 0) / two(700), 0.2, 0.00000000000000006,
+      "a √Pr M² past them where M² is not");
+    return 0;
+}
+
+# Nu_x/√Re_x of an isothermal plate: 1/∫(f''(η)/f''(0))^Pr dη over the Blasius profile (Pohlhausen 1921), integrated
+# for these tests.
+var PRANDTLS: f64[5] = { 0.6, 0.7, 0.8, 1.0, 10.0 };
+var POHLHAUSEN: f64[5] = { 0.27696, 0.29268, 0.30692, 0.33206, 0.72814 };
+
+fn test_plate() {
+    test_group("the heat transfer coefficient of a laminar plate");
+    near(pavan_plate_heat_transfer_coefficient(1.0, 1000000.0, 1.0, 1.0, 0), 332.0573362151963, 0.0000000000002,
+      "f''(0) √Re k/x");
+    var i = 0;
+    while (i < 5) {
+        var nu: f64 = pavan_plate_heat_transfer_coefficient(1.0, 10000.0, PRANDTLS[i], 1.0, 0) / 100.0;
+        near(nu / POHLHAUSEN[i], 1.0, 0.02, "within 2 % of Pohlhausen's");
+        i = i + 1;
+    }
+    # By hand, 0.5 m of a plate at Re_L = 9597 with Pr = 0.687 and k = 0.0364: the mean over the length is twice the
+    # value at its end, 0.664 · 97.96 · 0.8824 · 0.0364/0.5 = 4.178 W/(m²·K).
+    near(2.0 * pavan_plate_heat_transfer_coefficient(0.5, 9597.0, 0.687, 0.0364, 0), 4.178, 0.002, "4.18 W/(m²·K)");
+    near(pavan_plate_heat_transfer_coefficient(4.0, 40000.0, 0.7, 0.025, 0)
+      / pavan_plate_heat_transfer_coefficient(1.0, 10000.0, 0.7, 0.025, 0), 0.5, 0.0000000000000002, "falls as 1/√x");
+    same(pavan_plate_heat_transfer_coefficient(1.0, INFINITY, 0.7, 0.025, 0), INFINITY, "no end to it");
+    test_group("a turbulent one");
+    same(pavan_plate_heat_transfer_coefficient(1.0, INFINITY, 0.7, 0.025, 1), INFINITY, "nor to this");
+    near(pavan_plate_heat_transfer_coefficient(1.0, 10000000.0, 1.0, 1.0, 1), 13500.0, 0.000000000008,
+      "0.0135 Re^(6/7)");
+    near(pavan_plate_heat_transfer_coefficient(2.0, 10000000.0, 0.343, 4.0, 1), 18900.0, 0.00000000002, "∛Pr k/x");
+    assert(pavan_plate_heat_transfer_coefficient(1.0, 1000000.0, 0.71, 0.025, 1)
+      > 4.0 * pavan_plate_heat_transfer_coefficient(1.0, 1000000.0, 0.71, 0.025, 0), "takes far more heat at 1e6");
+    # The other law for it, 0.0296 Re^(4/5) ∛Pr, which goes with a C_f of 0.0592/Re^(1/5).
+    near(pavan_plate_heat_transfer_coefficient(1.0, 500000.0, 1.0, 1.0, 1) / 1072.7, 1.0, 0.05, "near it at 5e5");
+    near(pavan_plate_heat_transfer_coefficient(1.0, 10000000.0, 1.0, 1.0, 1) / 11784.0, 1.0, 0.15, "and at 1e7");
+    # St Pr^(2/3) = C_f/2, and Nu = St Re Pr. A Prandtl number of 0.512 is 0.8³.
+    var re: f64 = 200000.0;
+    while (re < 100000000.0) {
+        var laminar: f64 = pavan_skin_friction_laminar(re) / 2.0 * re * 0.8 * 0.03 / 0.7;
+        var turbulent: f64 = pavan_skin_friction_turbulent(re) / 2.0 * re * 0.8 * 0.03 / 0.7;
+        near(pavan_plate_heat_transfer_coefficient(0.7, re, 0.512, 0.03, 0) / laminar, 1.0, 0.000000000000001,
+          "the laminar friction's");
+        near(pavan_plate_heat_transfer_coefficient(0.7, re, 0.512, 0.03, 1) / turbulent, 1.0, 0.000000000000001,
+          "the turbulent friction's");
+        re = re * 3.0;
+    }
+    # With k = μ c_p the Prandtl number is 1, and that is Reynolds' analogy itself: V = 50 m/s, ρ = 1 kg/m³,
+    # μ = 2e-5 Pa·s and x = 0.5 m.
+    var h: f64 = pavan_plate_heat_transfer_coefficient(0.5, 1250000.0, 1.0, 0.0201, 1);
+    var cf: f64 = pavan_skin_friction_turbulent(1250000.0);
+    var flux: f64 = pavan_skin_friction_to_heat_flux(cf, 1250.0, 50.0, 1005.0, 40.0);
+    near(h * 40.0 / flux, 1.0, 0.000000000000001, "and pavan_skin_friction_to_heat_flux's");
+    return 0;
+}
+
+fn test_no_plate() {
+    test_group("no boundary layer");
+    var turbulent = 0;
+    while (turbulent < 2) {
+        var x: f64 = 0.0;
+        while (x >= -1.0) {
+            same(pavan_plate_heat_transfer_coefficient(x, 100000.0, 0.7, 0.025, turbulent), 0.0, "0 without a length");
+            same(pavan_plate_heat_transfer_coefficient(1.0, x, 0.7, 0.025, turbulent), 0.0, "a Reynolds number");
+            same(pavan_plate_heat_transfer_coefficient(1.0, 100000.0, x, 0.025, turbulent), 0.0, "or a Prandtl number");
+            x = x - 1.0;
+        }
+        is_nan(pavan_plate_heat_transfer_coefficient(1.0, NAN, 0.7, 0.025, turbulent), "a NaN for a NaN");
+        same(pavan_plate_heat_transfer_coefficient(1.0, 100000.0, 0.7, 0.0, turbulent), 0.0, "none without conduction");
+        turbulent = turbulent + 1;
+    }
+    test_group("past the f64s and back");
+    var h: f64 = pavan_plate_heat_transfer_coefficient(two(1000), two(1000), 1.0, two(600), 0);
+    near(h / two(100), 0.3320573362151963, 0.0000000000000002, "a √Re k past them");
+    h = pavan_plate_heat_transfer_coefficient(two(-1000), two(-1000), 1.0, two(-600), 0);
+    near(h / two(-100), 0.3320573362151963, 0.0000000000000002, "and under them");
+    h = pavan_plate_heat_transfer_coefficient(two(1000), two(700), 1.0, two(900), 1);
+    near(h / two(500), 0.0135, 0.00000000000000001, "Re^(6/7) k past them");
+    return 0;
+}
+
+# The two numbers that ushma asks for, put to pavan's own heating rate.
+fn test_a_wall() {
+    test_group("heat into a wall");
+    var recovery: f64 = pavan_recovery_temperature(216.65, 2.0, pavan_air_prandtl_number(216.65), 1);
+    var h: f64 = pavan_plate_heat_transfer_coefficient(0.3, 4000000.0, 0.7, 0.025, 1);
+    near(pavan_stagnation_to_heat_flux(recovery, 300.0, h), h * (recovery - 300.0), 0.000000001, "h (T_r − T_w)");
+    same(pavan_stagnation_to_heat_flux(recovery, recovery, h), 0.0, "none into a wall at the recovery temperature");
+    assert(pavan_stagnation_to_heat_flux(recovery, 600.0, h) < 0.0, "and a hotter one is cooled");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_conductivity();
+    test_prandtl();
+    test_recovery();
+    test_plate();
+    test_no_plate();
+    test_a_wall();
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);
