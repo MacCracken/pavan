@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (pinned, as ci.yml's)
+        with:
+          persist-credentials: false   # the release's own token is the last step's input
 
       - name: Verify version consistency
         # VERSION is the single source of truth; cyrius.cyml derives it
@@ -38,13 +40,14 @@ jobs:
           echo "Version verified: $TAG (cyml: $CYML_RAW)"
 
       - name: Install Cyrius toolchain
-        # Canonical installer — see ci.yml for rationale.
+        # The installer of the pinned version's tag, as in ci.yml.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies

@@ -18,7 +18,7 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 ### P(-1): Scaffold Hardening (before any new features)
 0. Read roadmap, CHANGELOG, and open issues — know what was intended before auditing what was built
 1. Test + benchmark sweep
-2. Cleanliness check: `bash scripts/gates.sh lock constants format lint bundles`
+2. Cleanliness check: `bash scripts/gates.sh lock modules version results constants format lint bundles`
 3. Baseline benchmarks (`./scripts/bench-history.sh`)
 4. Internal deep review — gaps, optimizations, security, logging/errors, docs
 5. External research — domain completeness, missing capabilities, best practices, world-class accuracy
@@ -31,7 +31,7 @@ kiran/joshua (flight sim, projectiles, wind effects), impetus (aero forces on bo
 ### Work Loop / Working Loop (continuous)
 
 1. Work phase — new features, roadmap items, bug fixes
-2. Cleanliness check: `bash scripts/gates.sh` — the lock, fmt, lint, bundles, the accuracy gate, the suites on three targets, fuzz, coverage, benches
+2. Cleanliness check: `bash scripts/gates.sh` — the lock, modules, versions, `#must_use`, constants, fmt, lint, bundles, the accuracy gate, the suites on three targets, fuzz, coverage, benches
 3. Test + benchmark additions for new code
 4. Run benchmarks (`./scripts/bench-history.sh`)
 5. Internal review — performance, memory, security, throughput, correctness
@@ -93,6 +93,8 @@ docs/ (required):
 docs/ (when earned — not scaffolded empty):
   adr/
     NNN-title.md     — architectural decision records (when non-obvious choices are made)
+  audit/
+    YYYY-MM-DD-audit.md — what a P(-1) pass audited, found, repaired and left open
   development/
     conflicts.md     — where results differ from the Rust crate 1.1.1, with both values
     threat-model.md  — attack surface, mitigations (when security-relevant)

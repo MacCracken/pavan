@@ -21,6 +21,18 @@ fn section(d1, d2, d3, d4, n): i64 {
     return pavan_naca_surface_coordinates(&p, n, &UPPER, &LOWER) | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
 }
 
+# The same with `above` points on the upper surface and `below` on the lower one.
+fn uneven(d1, d2, d3, d4, above, below): i64 {
+    var p: PavanNacaProfile;
+    pavan_naca_from_digits(&p, d1, d2, d3, d4);
+    var other: PavanBuf;
+    pavan_buf_init(&other, 0);
+    var e = pavan_naca_surface_coordinates(&p, above, &UPPER, &other);
+    e = e | pavan_naca_surface_coordinates(&p, below, &other, &LOWER);
+    pavan_buf_drop(&other);
+    return e | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+}
+
 # That section's flow at an angle in degrees: its lift coefficient, with the rest in FLOW.
 fn lift_at(degrees: f64): f64 {
     if (pavan_panel_solve(&FLOW, &PANELS, rad(degrees), 0) != 0) { return NAN; }
@@ -43,6 +55,15 @@ fn thickest(): (f64, f64) {
         i = i + 1;
     }
     return (most, at);
+}
+
+# Point i of the two surfaces is (x, y) and (x, −y), by the thickness formula with 400 bits.
+fn station(i, x: f64, y: f64, name): i64 {
+    var u: *PavanPoint = pavan_point_at(&UPPER, i);
+    var l: *PavanPoint = pavan_point_at(&LOWER, i);
+    same(l.x, u.x, name);
+    same(l.y, -u.y, name);
+    return near(u.x, x, 0.0000000000000004 * x, name) & near(u.y, y, 0.0000000000000004 * y, name);
 }
 
 # rust src/airfoil.rs
@@ -111,10 +132,72 @@ fn test_sections() {
     assert_eq(UPPER.len, 10, "and camber at the leading edge has its points");
     section(0, 0, 1, 2, 2);
     assert_eq(UPPER.len + LOWER.len, 4, "two points a side are the fewest that mean anything");
+    station(0, 0.0, 0.0, "the edges alone: the leading one");
+    station(1, 1.0, 0.00126, "and the trailing one");
+    section(0, 0, 1, 2, 1);
+    assert_eq(UPPER.len + LOWER.len, 2, "one point a side");
+    station(0, 0.0, 0.0, "is the leading edge");
+    pavan_naca_new(&p, 0.02, -0.5, 0.12);
+    assert_eq(pavan_naca_surface_coordinates(&p, 1, &UPPER, &LOWER), 0, "a camber's place ahead of it");
+    u0 = pavan_point_at(&UPPER, 0);
+    near(u0.y, 0.017777777777777778, 0.000000000000000004, "leaves the rear parabola, m (1 − 2p)/(1 − p)² there");
+    section(0, 0, 1, 2, 3);
+    station(1, 0.5, 0.05294025200057157, "three have the middle, sin² 45°");
+    station(2, 1.0, 0.00126, "and the trailing edge");
+    section(0, 0, 1, 2, 101);
+    station(1, 0.0002467198171342215, 0.0027794366490377764, "of 101, sin² 0.9°");
+    station(25, 0.14644660940672624, 0.05308322966879784, "sin² 22.5°");
+    station(50, 0.5, 0.05294025200057157, "sin² 45°");
+    station(99, 0.9997532801828658, 0.0012946119695710786, "and sin² 89.1°");
     assert_eq(pavan_naca_surface_coordinates(&p, TOO_MANY, &UPPER, &LOWER), PAVAN_ERR_OUT_OF_MEMORY, "too many");
     assert_eq(UPPER.len + LOWER.len, 0, "leave none");
     assert_eq(pavan_naca_surface_coordinates(&p, 0, &UPPER, &LOWER), 0, "no points");
     assert_eq(UPPER.len + LOWER.len, 0, "are none");
+
+    # The two parabolas bend by m/p² and m/(1 − p)²: which of them a station is on that lies within its last place
+    # of p turns the normal there. x is then sin² of the station's angle, more or less next to nothing. NACA Report
+    # 460's equations with 400 bits.
+    test_group("a camber's place beside a station");
+    pavan_naca_new(&p, 0.8666917763585276, 0.004104993088376945, 0.1946685909480319);
+    done(pavan_naca_surface_coordinates(&p, 50, &UPPER, &LOWER));
+    u0 = pavan_point_at(&UPPER, 2);
+    near(u0.x, 0.004104993088376945537, 0.000000000000000002, "at station 2 of 50, above");
+    u0 = pavan_point_at(&LOWER, 2);
+    near(u0.x, 0.004104993088376945505, 0.000000000000000002, "and below");
+    pavan_naca_new(&p, -0.04171698589588328, 0.006670332222754001, 0.3229673303572481);
+    done(pavan_naca_surface_coordinates(&p, 1000, &UPPER, &LOWER));
+    u0 = pavan_point_at(&UPPER, 52);
+    near(u0.x, 0.00667033222275400246, 0.000000000000000004, "at station 52 of 1000, above");
+    u0 = pavan_point_at(&LOWER, 52);
+    near(u0.x, 0.006670332222754002468, 0.000000000000000004, "and below");
+    pavan_naca_new(&p, 0.04151991806436523, 0.000009889340658374403, 0.33043397377092226);
+    done(pavan_naca_surface_coordinates(&p, 1000, &UPPER, &LOWER));
+    u0 = pavan_point_at(&UPPER, 2);
+    near(u0.x, 0.000009889340658374404284, 0.00000000000000000001, "at station 2 of 1000");
+
+    # 1 − x is known to all its places there, x only to those of 1, and what x is short of the camber's position is
+    # about half of 1 − x.
+    test_group("a camber's place twice as far from the edge as a station");
+    pavan_naca_new(&p, 0.0000003580603500253561, 0.9999992094326755, 0.15);
+    done(pavan_naca_surface_coordinates(&p, 5000, &UPPER, &LOWER));
+    u0 = pavan_point_at(&UPPER, 4997);
+    near(u0.y, 0.001434827135929146513, 0.000000000000000002, "at station 4997 of 5000, above");
+    u0 = pavan_point_at(&LOWER, 4997);
+    near(u0.y, -0.0014342903549490898, 0.000000000000000002, "and below");
+
+    # A thickness of 2^1020: half of it at mid-chord is 2^1020 × 0.4411710…, and the numbers on the way to it are
+    # past the f64s. And a camber of 2^1023: the camber line comes down so steeply that the cosine is 2^-1024.7.
+    test_group("a section of any size");
+    pavan_naca_new(&p, 0.0, 0.4, two_to(1020));
+    done(pavan_naca_surface_coordinates(&p, 3, &UPPER, &LOWER));
+    u0 = pavan_point_at(&UPPER, 1);
+    near(u0.y / two_to(1020), 0.44116876667142978, 0.0000000000000002, "as thick as can be: half its 0.8823…");
+    near(u0.x, 0.5, 0.0000000000000002, "at the middle still");
+    pavan_naca_new(&p, two_to(1023), 0.4, 0.12);
+    done(pavan_naca_surface_coordinates(&p, 2, &UPPER, &LOWER));
+    u0 = pavan_point_at(&UPPER, 1);
+    near(u0.y * two_to(1023), 0.000378, 0.0000000000000001, "as cambered as can be: 0.00126 · 0.6²/(2 · 0.6)");
+    near(u0.x, 1.00126, 0.0000000000000004, "with the trailing edge's thickness along the chord");
     return 0;
 }
 
@@ -143,14 +226,131 @@ fn test_panels() {
     assert_eq(PANELS.len, 0, "has no panels");
     var origin = PavanPoint { 0.0, 0.0 };
     assert_eq(_pavan_buf_append(&none, &origin, 1, 16), 0, "a point");
-    pavan_panels_from_surface(&PANELS, &none, &none);
+    done(pavan_panels_from_surface(&PANELS, &none, &none));
     assert_eq(PANELS.len, 0, "has none either");
+    var held: PavanBuf;
+    pavan_buf_init(&held, 0);
+    section(0, 0, 1, 2, 10);
+    assert_eq(pavan_panels_from_surface(&held, &UPPER, &LOWER), 0, "panels held");
+    section(0, 0, 1, 2, 100);
+    fl_fail_after(0);
+    var e = pavan_panels_from_surface(&held, &UPPER, &LOWER);
+    fl_fail_after(-1);
+    assert_eq(e, PAVAN_ERR_OUT_OF_MEMORY, "without memory for more");
+    assert_eq(held.len, 18, "stand as they were");
+    pavan_buf_drop(&held);
+    pavan_buf_drop(&UPPER);
+    pavan_buf_drop(&LOWER);
+    pavan_buf_drop(&PANELS);
+    fl_poison_enable();
+    section(2, 4, 1, 2, 5);
+    done(pavan_panels_from_surface(&held, &UPPER, &LOWER));
+    var blocks = fl_live_count();
+    assert_eq(pavan_panels_from_surface(&UPPER, &UPPER, &LOWER), 0, "panels in the place of the upper surface");
+    assert_eq(UPPER.len, 8, "are all there");
+    assert_eq(memeq(UPPER.ptr, held.ptr, 8 * sizeof(PavanPanel)), 1, "and what they are elsewhere");
+    section(2, 4, 1, 2, 5);
+    assert_eq(pavan_panels_from_surface(&LOWER, &UPPER, &LOWER), 0, "or of the lower one");
+    assert_eq(LOWER.len, 8, "as well");
+    assert_eq(memeq(LOWER.ptr, held.ptr, 8 * sizeof(PavanPanel)), 1, "and the same");
+    assert_eq(fl_live_count(), blocks, "with nothing left behind");
+    assert_eq(fl_poison_violations(), 0, "nor written outside a block");
+    fl_poison_disable();
+    pavan_buf_drop(&held);
     pavan_buf_drop(&none);
+
+    # Of 3 by 1 of the least f64: along (3, 1)/√10, though the length is 3 of them. And from −2^1023 to 2^1023,
+    # longer than any f64: along (−4, −1)/√17.
+    test_group("sides of any size");
+    UPPER.len = 0;
+    LOWER.len = 0;
+    e = outline(&UPPER, 0.0, 0.0) | outline(&UPPER, 3.0 * two_to(-1022) * two_to(-52), two_to(-1022) * two_to(-52))
+    | outline(&LOWER, 0.0, 0.0) | outline(&LOWER, 3.0 * two_to(-1022) * two_to(-52), 0.0)
+    | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+    assert_eq(e, 0, "the least");
+    one = pavan_panel_at(&PANELS, 0);
+    near(one.tangent.x, -0.9486832980505138, 0.0000000000000002, "goes its way");
+    near(one.tangent.y, -0.31622776601683794, 0.0000000000000001, "back to the nose");
+    UPPER.len = 0;
+    LOWER.len = 0;
+    e = outline(&UPPER, -two_to(1023), 0.0) | outline(&UPPER, two_to(1023), two_to(1022))
+    | outline(&LOWER, -two_to(1023), 0.0) | outline(&LOWER, 1.5 * two_to(1023), 1.5 * two_to(1023))
+    | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+    assert_eq(e, 0, "the greatest");
+    one = pavan_panel_at(&PANELS, 0);
+    near(one.normal.x, -0.24253562503633297, 0.0000000000000001, "has its normal");
+    near(one.normal.y, 0.9701425001453319, 0.0000000000000002, "across it");
+    same(one.length, INFINITY, "and no length");
+    one = pavan_panel_at(&PANELS, 1);
+    same(one.center.y, 0.75 * two_to(1023), "and its middle");
     return 0;
 }
 
-# rust src/panel.rs: the flow. Theory gives a lift slope of 2π(1 + 0.77 t/c), 6.86 for NACA 0012, and NACA 2412 has
-# C_l 0.25 and C_m −0.05 at 0° (Abbott and von Doenhoff, Theory of Wing Sections, 1959, pages 456 to 463 and 478).
+# The f64 of these bits.
+#must_use
+fn f64_of(bits): f64 {
+    var x: f64 = 0.0;
+    store64(&x, bits);
+    return x;
+}
+
+# NACA 0012 with 9 points a side whose upper surface has one more at the trailing edge, `ulps` of its y above the last,
+# as where two lists of points are joined: its lift coefficient at 5°.
+fn joined(ulps): f64 {
+    var p: PavanNacaProfile;
+    pavan_naca0012(&p);
+    done(pavan_naca_surface_coordinates(&p, 9, &UPPER, &LOWER));
+    var tail: *PavanPoint = pavan_point_at(&UPPER, 8);
+    var y: f64 = tail.y;
+    var raised = load64(&y) + ulps;
+    var more = PavanPoint { 1.0, 0.0 };
+    more.y = f64_of(raised);
+    assert_eq(_pavan_buf_append(&UPPER, &more, 1, 16), 0, "one more point");
+    done(pavan_panels_from_surface(&PANELS, &UPPER, &LOWER));
+    return lift_at(5.0);
+}
+
+# Sides that are only rounding.
+fn test_joined_surfaces() {
+    test_group("points that are all but one");
+    section(0, 0, 1, 2, 9);
+    var plain: f64 = lift_at(5.0);
+    same(joined(0), plain, "a point given twice changes nothing");
+    assert_eq(PANELS.len, 16, "and makes no panel");
+    near(joined(-1), plain, 0.0000000000001, "nor does one a rounding below");
+    assert_eq(PANELS.len, 16, "nor make one");
+    var ulps = 1;
+    while (ulps <= 1000) {
+        near(joined(ulps), plain, 0.0000000000001, "nor one above");
+        assert_eq(PANELS.len, 16, "by 1, 10, 100 or 1000 of them");
+        ulps = 10 * ulps;
+    }
+    var p: PavanNacaProfile;
+    pavan_naca0012(&p);
+    done(pavan_naca_surface_coordinates(&p, 9, &UPPER, &LOWER));
+    var split: PavanBuf;
+    pavan_buf_init(&split, 0);
+    var e = _pavan_buf_append(&split, UPPER.ptr, 5, 16);
+    var middle = PavanPoint { 0.5000000000000001, 0.0 };
+    var at: *PavanPoint = pavan_point_at(&UPPER, 4);
+    middle.y = at.y;
+    e = e | _pavan_buf_append(&split, &middle, 1, 16) | _pavan_buf_append(&split, pavan_point_at(&UPPER, 5), 4, 16);
+    assert_eq(e, 0, "another at mid-chord");
+    done(pavan_panels_from_surface(&PANELS, &split, &LOWER));
+    assert_eq(PANELS.len, 16, "is left out too");
+    near(lift_at(5.0), plain, 0.0000000000001, "where the lift stays");
+    var one: *PavanPanel = pavan_panel_at(&PANELS, 3);
+    var two: *PavanPanel = pavan_panel_at(&PANELS, 4);
+    same(one.end.x, two.start.x, "and the loop is joined");
+    pavan_buf_drop(&split);
+    return 0;
+}
+
+# rust src/panel.rs: the flow. The limits that more panels tend to were computed with another method: a vorticity that
+# is linear along each side, the stream function being the same at every corner, on the same sections with the base
+# closed. Its C_l at 5° for NACA 0012 is 0.603645, 0.603734, 0.603759, 0.603767 and 0.603770 with 100 to 1600 sides,
+# and its C_l and C_m at 0° for NACA 2412 are 0.26072 and −0.05582. C_l of a symmetric section in a flow without
+# viscosity is A sin α, so that A = 0.60377/sin 5° gives the rest for NACA 0012.
 fn test_section_flow() {
     test_group("the flow past NACA 0012");
     section(0, 0, 1, 2, 100);
@@ -166,31 +366,33 @@ fn test_section_flow() {
         i = i + 1;
     }
     near(gap, 0.0, 0.0000000000001, "the same above and below");
-    near(lift_at(5.0), 0.599, 0.005, "0.599 at 5°");
+    near(lift_at(5.0), 0.6038, 0.003, "0.604 at 5°");
     near(FLOW.cm, 0.0, 0.01, "about the quarter chord");
     near(FLOW.cd, 0.0, 0.005, "with next to no drag");
-    near((lift_at(4.0) - lift_at(0.0)) / rad(4.0), 6.86, 0.05, "a lift slope of 2π(1 + 0.77 t/c)");
-    near(lift_at(3.0) / pavan_lift_coefficient_thin_airfoil(rad(3.0)), 1.093, 0.005, "9 % over a thin section's");
+    near((lift_at(4.0) - lift_at(0.0)) / rad(4.0), 6.922, 0.03, "a lift slope of 6.92, A sin 4° over 4°");
+    near(lift_at(3.0) / pavan_lift_coefficient_thin_airfoil(rad(3.0)), 1.102, 0.006, "10 % over a thin section's");
+    near(lift_at(10.0), 1.203, 0.006, "1.203 at 10°");
     near(lift_at(-5.0), -lift_at(5.0), 0.0000000000001, "odd in the angle");
     var rho: f64 = pavan_standard_density(0.0);
     var f: PavanAeroForce;
     lift_at(5.0);
     pavan_compute_aero_force(&f, rho, 60.0, 16.2, FLOW.cl, FLOW.cd, FLOW.cm, 1.5);
-    near(f.lift, 21400.0, 200.0, "21.4 kN on 16.2 m² at 60 m/s");
+    near(f.lift, 21570.0, 100.0, "21.6 kN on 16.2 m² at 60 m/s");
 
     test_group("the flow past NACA 2412");
     section(2, 4, 1, 2, 100);
-    near(lift_at(0.0), 0.255, 0.005, "lift at 0°");
-    near(FLOW.cm, -0.055, 0.005, "and a nose-down moment");
+    near(lift_at(0.0), 0.2607, 0.004, "lift at 0°");
+    near(FLOW.cm, -0.0558, 0.001, "and a nose-down moment");
 
     test_group("more panels, less change");
-    section(0, 0, 1, 2, 30);
+    section(0, 0, 1, 2, 51);
     var few: f64 = lift_at(5.0);
-    section(0, 0, 1, 2, 60);
+    section(0, 0, 1, 2, 101);
     var some: f64 = lift_at(5.0);
-    section(0, 0, 1, 2, 120);
+    section(0, 0, 1, 2, 201);
     var many: f64 = lift_at(5.0);
-    assert(f64_abs(some - many) < f64_abs(few - some), "it converges");
+    assert(f64_abs(some - many) < 0.7 * f64_abs(few - some), "each doubling changes less");
+    near(2.0 * many - some, 0.6038, 0.0005, "and they tend to the limit, half as far off each time");
 
     test_group("many angles at once");
     section(0, 0, 1, 2, 60);
@@ -215,6 +417,12 @@ fn test_section_flow() {
         last = s.cl;
         i = i + 1;
     }
+    alphas[15] = NAN;
+    assert_eq(pavan_panel_solve_multi(&all, &PANELS, &alphas, 15, 0), 0, "what follows the last angle is not read");
+    var steady: f64 = lift_at(5.0);
+    side(NAN, NAN, NAN, NAN);
+    PANELS.len = PANELS.len - 1;
+    same(lift_at(5.0), steady, "nor what follows the last panel");
     pavan_panel_solutions_drop(&all);
     assert_eq(pavan_panel_solve_multi(&all, &PANELS, &alphas, 0, 0), 0, "no angles");
     assert_eq(all.len, 0, "no solutions");
@@ -230,9 +438,20 @@ fn test_refused_sections() {
     section(0, 0, 1, 2, 50);
     lift_at(5.0);
     var kept: f64 = FLOW.cl;
-    pavan_panels_from_surface(&PANELS, &LOWER, &UPPER);
+    done(pavan_panels_from_surface(&PANELS, &LOWER, &UPPER));
     assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, &err), PAVAN_ERR_INVALID_GEOMETRY, "the surfaces swapped");
-    assert(err.msg.len > 0, "with a reason");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY,
+      "panels run clockwise, normals inward; build them with pavan_panels_from_surface(&panels, &upper, &lower)",
+      "with a reason and the way out");
+    var word = 0;
+    while (word < sizeof(PavanPanel) / 8) {
+        section(0, 0, 1, 2, 50);
+        store64(PANELS.ptr + 3 * sizeof(PavanPanel) + 8 * word, 0x7FF8000000000000 - ((word & 1) << 51));
+        pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+        assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, &err), PAVAN_ERR_INVALID_GEOMETRY, "a NaN or an infinity");
+        refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "panel 3 has a number that is not finite", "in any place of a panel");
+        word = word + 1;
+    }
     section(0, 0, 0, 0, 50);
     assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, 0), PAVAN_ERR_INVALID_GEOMETRY, "no thickness");
     section(0, 0, 1, 2, 50);
@@ -247,13 +466,804 @@ fn test_refused_sections() {
     assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "three panels");
     PANELS.len = 0;
     assert_eq(pavan_panel_solve_multi(&all, &PANELS, &angles, 1, 0), PAVAN_ERR_INVALID_GEOMETRY, "none");
+    section(0, 0, 1, 2, 1025);
+    assert_eq(PANELS.len, PAVAN_MAX_PANELS, "as many as there may be");
+    assert_eq(_pavan_panels_check(&PANELS, 0), 0, "are not refused");
     section(0, 0, 1, 2, 1026);
     assert_eq(PANELS.len, PAVAN_MAX_PANELS + 2, "too many");
     assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, 0), PAVAN_ERR_INVALID_GEOMETRY, "are not begun on");
     assert_eq(all.len, 0, "nothing was put out");
     same(FLOW.cl, kept, "and the last solution stands");
+    var e = 0;
+    var sizes: i64[5];
+    sizes[0] = 0x1FF0000000000000;
+    sizes[1] = 0x1E30000000000000;
+    sizes[2] = 0x6000000000000000;
+    sizes[3] = 0x6020000000000000;
+    sizes[4] = 0x7FE0000000000000;
+    var i = 0;
+    while (i < 5) {
+        scaled(sizes[i]);
+        pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+        assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.05, &err), PAVAN_ERR_INVALID_GEOMETRY,
+          "2^-512, 2^-540, 2^513, 2^515 or 2^1023, whose area or perimeter is past the f64s,");
+        assert_eq(memeq(err.msg.ptr, "a body of perimeter ", 20), 1, "is no size for a chord");
+        i = i + 1;
+    }
+    UPPER.len = 0;
+    LOWER.len = 0;
+    e = outline(&UPPER, 0.0, 0.0) | outline(&UPPER, 0.0, 1.0) | outline(&UPPER, 1.0, 0.0) | outline(&UPPER, 2.0, 1.0)
+    | outline(&UPPER, 2.0, 0.0) | outline(&LOWER, 0.0, 0.0) | outline(&LOWER, 2.0, 0.0)
+    | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+    assert_eq(e, 0, "two corners up and one between them");
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "is refused");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "the middle of panel 4 is on an end of panel 1", "a body on itself");
+    PANELS.len = 0;
+    side(1.0, 0.0, 0.0, 1.0);
+    side(0.0, 1.0, 0.0, 0.0);
+    side(0.0, 0.0, 2.0, 0.0);
+    side(2.0, 0.0, 2.0, 3.0);
+    side(2.0, 3.0, 2.0, 4.5);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "or on its first point");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "the middle of panel 2 is on an end of panel 0", "is refused too");
+    UPPER.len = 0;
+    LOWER.len = 0;
+    e = outline(&UPPER, 0.0, 0.0) | outline(&UPPER, 0.25, 0.125) | outline(&UPPER, 1.0, 0.0)
+    | outline(&LOWER, 0.0, 0.0) | outline(&LOWER, 0.25, -0.1875) | outline(&LOWER, 1.0, 0.0)
+    | outline(&LOWER, 1.0, 0.0000002384185791015625) | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+    assert_eq(e, 0, "one point too many, 2^-22 over the trailing edge");
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "is refused");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "the gap at the trailing edge, closed, runs into panel 4", "its side is");
+    var edge: *PavanPoint = pavan_point_at(&LOWER, 2);
+    edge.y = -0.000000000014551915228366852;
+    done(pavan_panels_from_surface(&PANELS, &UPPER, &LOWER));
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY,
+      "with the edge 2^-36 lower too");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "the gap at the trailing edge, closed, runs into panel 4",
+      "for its side");
+    PANELS.len = 0;
+    side(1.0, 0.125, 0.875, 0.125);
+    side(0.875, 0.125, 0.0, 0.5);
+    side(0.0, 0.5, 1.0, 0.0);
+    side(1.0, 0.0, 0.0, -0.5);
+    side(0.0, -0.5, 0.875, -0.125);
+    side(0.875, -0.125, 1.0, -0.125);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "a corner in the gap's middle");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "the gap at the trailing edge, closed, runs into panel 2", "is as bad");
+    LOWER.len = 1;
+    e = outline(&LOWER, 0.62500095367431640625, -0.15624904632568359375) | outline(&LOWER, 0.625, -0.15625)
+    | outline(&LOWER, 0.62500095367431640625, -0.15624904632568359375) | outline(&LOWER, 1.0, 0.0)
+    | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+    assert_eq(e, 0, "a side that runs back over the last");
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "is refused");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "panel 4 runs back over panel 3", "for both");
+    # Two points too many, 2^-14 of the chord from a trailing edge 2^-49 thick: the gap runs back over the first side,
+    # but for 4e-11 rad.
+    UPPER.len = 0;
+    LOWER.len = 0;
+    e = outline(&UPPER, 0.0, 0.0) | outline(&UPPER, 0.25, 0.0703125) | outline(&UPPER, 0.75, 0.0146484375)
+    | outline(&UPPER, 1.0, -0.00000000000000088817841970012523)
+    | outline(&UPPER, 1.0 - 49.0 / 1048576.0, -7.25 / 1048576.0)
+    | outline(&LOWER, 0.0, 0.0) | outline(&LOWER, 0.25, -0.0703125) | outline(&LOWER, 0.75, -0.0146484375)
+    | outline(&LOWER, 1.0 - 57.0 / 1048576.0, -6.25 / 1048576.0)
+    | outline(&LOWER, 1.0, 0.00000000000000088817841970012523) | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+    assert_eq(e, 0, "a tangle at the trailing edge");
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "is refused");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "the gap at the trailing edge, closed, runs into panel 0",
+      "for that side");
+    slotted(0.00000000000000088817841970012523);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_COMPUTATION, "a slit 2^-50 wide is refused");
+    refused(&err, PAVAN_ERR_COMPUTATION, "the influence system of the panels is singular or too near it", "for a flow");
+    slotted(0.0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, 0), PAVAN_ERR_COMPUTATION, "and one whose two sides are one");
+    PANELS.len = 0;
+    side(1.0, 0.0, 0.875, -0.03125);
+    side(0.875, -0.03125, 0.75, -0.0625);
+    side(0.75, -0.0625, 0.25, 0.125);
+    side(0.25, 0.125, 0.0, 0.0);
+    side(0.0, 0.0, 0.25, -0.125);
+    side(0.25, -0.125, 0.75, 0.0625);
+    side(0.75, 0.0625, 1.0, 0.0);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "surfaces that change sides");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "panels 2 and 5 cross", "are no body's");
+    PANELS.len = 0;
+    side(1.0, 0.0, 0.5, -0.125);
+    side(0.5, -0.125, 0.25, 0.125);
+    side(0.25, 0.125, 0.0, 0.0);
+    side(0.0, 0.0, 0.5, -0.25);
+    side(0.5, -0.25, 0.75, 0.0625);
+    side(0.75, 0.0625, 1.0, 0.0);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "nor with the first panel");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "panels 0 and 4 cross", "one of the two");
+    # One surface's last corner but one is behind the way from the other's to the middle of the gap.
+    PANELS.len = 0;
+    side(1.0, 0.0625, 0.95, -0.055);
+    side(0.95, -0.055, 0.75, 0.0625);
+    side(0.75, 0.0625, 0.25, 0.125);
+    side(0.25, 0.125, 0.0, 0.0);
+    side(0.0, 0.0, 0.25, -0.125);
+    side(0.25, -0.125, 0.9375, -0.0625);
+    side(0.9375, -0.0625, 1.0, -0.0625);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "a tail that hooks round");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "panels 1 and 6 cross when the trailing edge is closed",
+      "is closed through");
+    PANELS.len = 0;
+    side(1.0, 0.0, 0.75, 0.0);
+    side(0.75, 0.0, 0.25, 0.1);
+    side(0.25, 0.1, 0.0, 0.0);
+    side(0.0, 0.0, 0.3, -0.1);
+    side(0.3, -0.1, 0.7, 0.0);
+    side(0.7, 0.0, 1.0, 0.0);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "a last side over the first");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "panel 5 runs back over panel 0", "is refused too");
+    flat_below(1.125);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY,
+      "and a gap back over half of the last side");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "the gap at the trailing edge, closed, runs into panel 6", "for it");
+    PANELS.len = 0;
+    side(1.0, 0.0, 0.5, 0.125);
+    side(0.5, 0.125, 0.0, 0.0);
+    side(0.0, 0.0, 0.0, 0.0);
+    side(0.0, 0.0, 0.5, -0.125);
+    side(0.5, -0.125, 1.0, 0.0);
+    pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, &err), PAVAN_ERR_INVALID_GEOMETRY, "is refused");
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, "panel 2 has no length", "a panel that is a point");
+    same(FLOW.cl, kept, "and the last solution stands");
     pavan_error_drop(&err);
     pavan_buf_drop(&all);
+    return 0;
+}
+
+# NACA 0012 with 9 points a side, all of it times the f64 of these bits.
+fn scaled(bits): i64 {
+    var by: f64 = f64_of(bits);
+    section(0, 0, 1, 2, 9);
+    var i = 0;
+    while (i < 9) {
+        var u: *PavanPoint = pavan_point_at(&UPPER, i);
+        var l: *PavanPoint = pavan_point_at(&LOWER, i);
+        u.x = by * u.x;
+        u.y = by * u.y;
+        l.x = by * l.x;
+        l.y = by * l.y;
+        i = i + 1;
+    }
+    return pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+}
+
+# Adds the point (x, y) to a surface.
+fn outline(surface: *PavanBuf, x: f64, y: f64): i64 {
+    var p: PavanPoint;
+    p.x = x;
+    p.y = y;
+    return _pavan_buf_append(surface, &p, 1, 16);
+}
+
+# Adds the panel from (x, y) to (u, v) to PANELS.
+fn side(x: f64, y: f64, u: f64, v: f64): i64 {
+    var p: PavanPanel;
+    memset(&p, 0, sizeof(PavanPanel));
+    p.start.x = x;
+    p.start.y = y;
+    p.end.x = u;
+    p.end.y = v;
+    p.center.x = 0.5 * (x + u);
+    p.center.y = 0.5 * (y + v);
+    p.length = _pavan_hypot(u - x, v - y);
+    if (p.length > 0.0) {
+        p.tangent.x = (u - x) / p.length;
+        p.tangent.y = (v - y) / p.length;
+    }
+    p.normal.x = p.tangent.y;
+    p.normal.y = -p.tangent.x;
+    return _pavan_buf_append(&PANELS, &p, 1, sizeof(PavanPanel));
+}
+
+# The panels of a body symmetric about the chord whose upper surface from the trailing edge to the leading one is the
+# `half` + 1 points at `points`, x and y by turns.
+fn mirrored(points: *f64, half): i64 {
+    PANELS.len = 0;
+    var i = 0;
+    while (i < half) {
+        side(points[2 * i], points[2 * i + 1], points[2 * i + 2], points[2 * i + 3]);
+        i = i + 1;
+    }
+    while (i > 0) {
+        side(points[2 * i], -points[2 * i + 1], points[2 * i - 2], -points[2 * i - 1]);
+        i = i - 1;
+    }
+    return 0;
+}
+
+# A block with a hole in it, 1/4 wide, and a slit this wide from there to its upper side.
+fn slotted(width: f64): i64 {
+    PANELS.len = 0;
+    side(1.0, 0.0, 1.0, 0.5);
+    side(1.0, 0.5, 0.375 + width, 0.5);
+    side(0.375 + width, 0.5, 0.375 + width, 0.125);
+    side(0.375 + width, 0.125, 0.5, 0.125);
+    side(0.5, 0.125, 0.5, -0.125);
+    side(0.5, -0.125, 0.25, -0.125);
+    side(0.25, -0.125, 0.25, 0.125);
+    side(0.25, 0.125, 0.375, 0.125);
+    side(0.375, 0.125, 0.375, 0.5);
+    side(0.375, 0.5, 0.0, 0.5);
+    side(0.0, 0.5, 0.0, -0.5);
+    side(0.0, -0.5, 1.0, -0.5);
+    return side(1.0, -0.5, 1.0, 0.0);
+}
+
+# A section flat below, whose upper surface ends at (1, 0) and its lower one at (`last`, 0).
+fn flat_below(last: f64): i64 {
+    UPPER.len = 0;
+    LOWER.len = 0;
+    return outline(&UPPER, 0.0, 0.0) | outline(&UPPER, 0.25, 0.12) | outline(&UPPER, 0.625, 0.07)
+    | outline(&UPPER, 0.875, 0.025) | outline(&UPPER, 1.0, 0.0) | outline(&LOWER, 0.0, 0.0) | outline(&LOWER, 0.4, 0.0)
+    | outline(&LOWER, 0.875, 0.0) | outline(&LOWER, last, 0.0) | pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+}
+
+# A body with a trailing edge an eighth of its chord high, twice its last sides, and twice `half` high at their other
+# ends.
+fn necked(half: f64): i64 {
+    var points: f64[10];
+    points[0] = 1.0;
+    points[1] = 0.0625;
+    points[2] = 0.9375;
+    points[3] = half;
+    points[4] = 0.75;
+    points[5] = 0.0625;
+    points[6] = 0.25;
+    points[7] = 0.125;
+    points[8] = 0.0;
+    points[9] = 0.0;
+    return mirrored(&points, 4);
+}
+
+# A circle of diameter 1 of 21 equal sides with one left open round the angle `turn`: its lift coefficient in a stream
+# 0.1 rad from there.
+fn opened(turn: f64): f64 {
+    var before = PavanPoint { 0.0, 0.0 };
+    PANELS.len = 0;
+    var i = 0;
+    while (i < 21) {
+        var s, c = _pavan_sin_cos(turn + PI * f64_from(2 * i + 1) / 21.0);
+        var next = PavanPoint { 0.0, 0.0 };
+        next.x = 0.5 + 0.5 * c;
+        next.y = 0.5 * s;
+        if (i > 0) { side(before.x, before.y, next.x, next.y); }
+        memcpy(&before, &next, 16);
+        i = i + 1;
+    }
+    if (pavan_panel_solve(&FLOW, &PANELS, 0.1 + turn, 0) != 0) { return NAN; }
+    return FLOW.cl;
+}
+
+# The number of panels that close the base of NACA 00`percent` with n points a side.
+fn base_of(percent, n): i64 {
+    section(0, 0, percent / 10, percent % 10, n);
+    return _pavan_panels_base(&PANELS);
+}
+
+# A body with a base of an eighth of its chord, whose last sides are `over` and `under` long: the number of panels that
+# close it.
+fn base_between(over: f64, under: f64): i64 {
+    PANELS.len = 0;
+    side(1.0, 0.0625, 1.0 - over, 0.0625);
+    side(1.0 - over, 0.0625, 0.25, 0.125);
+    side(0.25, 0.125, 0.0, 0.0);
+    side(0.0, 0.0, 0.25, -0.125);
+    side(0.25, -0.125, 1.0 - under, -0.0625);
+    side(1.0 - under, -0.0625, 1.0, -0.0625);
+    return _pavan_panels_base(&PANELS);
+}
+
+# A body with a base of an eighth of its chord, whose last side on each surface is `last` long, at 5°.
+fn blunt(last: f64): f64 {
+    var points: f64[10];
+    points[0] = 1.0;
+    points[1] = 0.0625;
+    points[2] = 1.0 - last;
+    points[3] = 0.0625;
+    points[4] = 0.625;
+    points[5] = 0.09375;
+    points[6] = 0.25;
+    points[7] = 0.125;
+    points[8] = 0.0;
+    points[9] = 0.0;
+    mirrored(&points, 4);
+    return lift_at(5.0);
+}
+
+# The panels that close an open trailing edge.
+fn test_trailing_edges() {
+    test_group("open trailing edges");
+    # π/2 √(gap/side) rounded up, the last side from sin² (π/(2n − 2)) and the thickness formula; none for a gap
+    # shorter than 2.25 sides, which with 96 panels is 2.33 of them, and with 94 2.24.
+    assert_eq(base_of(12, 101), 5, "NACA 0012 with 200 panels has a base of 5, from 4.996");
+    assert_eq(base_of(12, 49), 3, "with 96 of 3, the fewest");
+    assert_eq(base_of(12, 48), 0, "and with 94 of none: its points close the gap");
+    assert_eq(base_of(24, 35) + base_of(4, 83), 6, "NACA 0024 has one from 68 panels, 0004 from 164");
+    assert_eq(base_of(24, 34) + base_of(4, 82), 0, "and with two fewer none");
+    # Panels across it only between sides about as long as each other: at most 1.11 times.
+    assert_eq(base_between(0.0277, 0.025), 4, "a base for sides 1.108 to 1");
+    assert_eq(base_between(0.025, 0.0277), 4, "whichever is longer");
+    assert_eq(base_between(0.0278, 0.025), 0, "and none for 1.112 to 1");
+    assert_eq(base_between(0.025, 0.0278), 0, "either way");
+    # NACA 0012 has no lift at 0°, however its points are spread, and the limits are test_section_flow's.
+    done(uneven(0, 0, 1, 2, 80, 40));
+    near(lift_at(0.0), 0.0, 0.0075, "80 points above and 40 below do not make a lift");
+    var over: f64 = FLOW.cl;
+    done(uneven(0, 0, 1, 2, 40, 80));
+    near(lift_at(0.0), -over, 0.0000000000001, "nor 80 below");
+    done(uneven(0, 0, 1, 2, 200, 100));
+    near(lift_at(0.0), 0.0, 0.0028, "and 200 and 100 less");
+    near(lift_at(5.0), 0.6038, 0.004, "with 0.604 at 5°");
+    near(FLOW.cm, -0.0071, 0.0005, "and its moment");
+    done(uneven(2, 4, 1, 2, 100, 50));
+    near(lift_at(0.0), 0.2607, 0.005, "nor do they change NACA 2412's");
+    near(FLOW.cm, -0.0558, 0.0012, "or its moment");
+    # The exact solution of the equations, by scripts/oracle/exact.py with 400 bits; the points are exact.
+    near(blunt(0.015625), 0.8411764327709841, 0.0000000000000005, "a blunt body's lift");
+    assert_eq(_pavan_panels_base(&PANELS), 5, "with ⌈π/2 √8⌉ panels at its base");
+    near(FLOW.cd, -0.0334600876293915, 0.00000000000000003, "whose pressures count in the drag");
+    near(FLOW.cm, -0.07361287701157156, 0.0000000000000001, "and the moment");
+    near(FLOW.gamma, -0.19210828064683907, 0.0000000000000002, "and which carry the vortex");
+    assert_eq(FLOW.cp.len, 8, "but are not given back");
+    var cp: *f64 = _pavan_buf_cells(_pavan_solution_cp(&FLOW));
+    near(cp[0], -1.4417504997144304, 0.0000000000000007, "beside the caller's");
+    near(cp[4], 0.5512238605853392, 0.0000000000000003, "own");
+    near(blunt(0.0009765625), 1.0266631717688557, 0.0000000000000007, "with shorter sides");
+    assert_eq(_pavan_panels_base(&PANELS), 8, "the base has as many panels as the body, not 18");
+    near(FLOW.cd, -0.03405453606381809, 0.00000000000000003, "and its drag");
+    necked(0.03125);
+    near(lift_at(5.0), 0.6373193665602779, 0.0000000000000005, "a neck half as high as the edge is no hindrance");
+    necked(0.0078125);
+    near(lift_at(5.0), 0.6125273981445574, 0.0000000000000005, "nor one of an eighth: the gap closes nearer the edge");
+    near(FLOW.cm, 0.004629317673519806, 0.0000000000000001, "with its moment");
+    necked(0.0009765625);
+    near(lift_at(5.0), 0.5533163833775416, 0.0000000000000005, "or of a sixty-fourth, nearer still");
+    # NACA 0012 with the last station but one, 0.0016 of the chord from the edge, at 0.85 of the edge's height: a tail
+    # thinner than its edge just before it, as NASA's SC(2)-0110 has. The limit is that other method's, on this outline.
+    section(0, 0, 1, 2, 40);
+    var i = 38;
+    while (i < 40) {
+        var u: *PavanPoint = pavan_point_at(&UPPER, i);
+        var l: *PavanPoint = pavan_point_at(&LOWER, i);
+        var edge: *PavanPoint = pavan_point_at(&UPPER, 39);
+        if (i == 38) { u.y = 0.85 * edge.y; }
+        l.y = -u.y;
+        i = i + 1;
+    }
+    done(pavan_panels_from_surface(&PANELS, &UPPER, &LOWER));
+    near(lift_at(5.0), 0.6034, 0.002, "a tail thinner than its edge has its lift");
+    # A lower side that ends a rounding behind the upper one's end, or 0.03 of the chord.
+    done(flat_below(1.0));
+    near(lift_at(5.0), 0.9781459734083316, 0.0000000000000006, "a section flat below");
+    var plain: f64 = FLOW.cl;
+    done(flat_below(1.0000000000000002));
+    near(lift_at(5.0), plain, 0.0000000000000006, "has the same lift with a gap that is only rounding");
+    done(flat_below(1.03));
+    near(lift_at(5.0), 0.9583183899125005, 0.0000000000000006, "and with a longer one its own");
+    near(FLOW.cm, -0.07141054261531866, 0.0000000000000001, "and moment");
+    var y: f64 = -0.0625 + 0.000000715255737304687500;
+    PANELS.len = 0;
+    side(1.0, 0.0625, 0.75, 0.0625);
+    side(0.75, 0.0625, 0.25, 0.125);
+    side(0.25, 0.125, 0.0, 0.0);
+    side(0.0, 0.0, 0.25, -0.125);
+    side(0.25, -0.125, 0.75, -0.0625);
+    side(0.75, -0.0625, 1.0, -0.0625);
+    side(1.0, -0.0625, 1.0 - 0.00000095367431640625, y);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, 0), 0, "nor is a last side 2^-20 long before a base of 1/8");
+    near(FLOW.cl, 0.37296337373474175, 0.0000000000000004, "with its lift");
+    slotted(0.00000095367431640625);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.1, 0), 0, "nor is a slit 2^-20 wide");
+    near(FLOW.cl, 1.2587217651287352, 0.000000000000002, "which keeps its digits");
+    near(opened(0.0), 1.2553440203536517, 0.00000000000002,
+      "20 sides of 21 have a circle's lift, 4π sin 0.1, to 0.1 %");
+    near(opened(0.37), 1.2553440203536514, 0.00000000000002, "turned with the stream");
+    near(opened(1.11), 1.255344020353652, 0.00000000000002, "as well");
+    return 0;
+}
+
+# C_l at 5° of a Kármán–Trefftz section with `half` sides on each surface, over the exact one. The circle about
+# −0.1 through 1 becomes, with w = ((ζ − 1)/(ζ + 1))^k, the section k(1 + w)/(1 − w), whose edges meet at
+# (2 − k) 180°: at 9° here. The mapping keeps the flow far away as it is, and the circulation, which is
+# 4π 1.1 sin α for the stream to leave the circle at 1, so that C_l is 8π 1.1 sin α over the chord.
+fn mapped(half): f64 {
+    var points: f64[402];
+    var k: f64 = 1.95;
+    var nose: f64 = _pavan_pow(11.0, k);
+    nose = k * (1.0 + nose) / (1.0 - nose);
+    var i = 1;
+    points[0] = 1.0;
+    points[1] = 0.0;
+    while (i <= half) {
+        var s, c = _pavan_sin_cos(PI * f64_from(i) / f64_from(half));
+        var x: f64 = 1.1 * c - 0.1;
+        var y: f64 = 1.1 * s;
+        var size: f64 = _pavan_pow(_pavan_hypot(x - 1.0, y) / _pavan_hypot(x + 1.0, y), k);
+        s, c = _pavan_sin_cos(k * _pavan_atan2(2.0 * y, x * x + y * y - 1.0));
+        # k (1 + w)/(1 − w) with w = size (c + i s)
+        var under: f64 = 1.0 - 2.0 * size * c + size * size;
+        points[2 * i] = (k * (1.0 - size * size) / under - nose) / (k - nose);
+        points[2 * i + 1] = 2.0 * k * size * s / under / (k - nose);
+        i = i + 1;
+    }
+    points[2 * half] = 0.0;
+    points[2 * half + 1] = 0.0;
+    mirrored(&points, half);
+    return lift_at(5.0) / (8.0 * PI * 1.1 * _pavan_sin(rad(5.0)) / (k - nose));
+}
+
+# C_l at 5° of the Kármán–Trefftz section that the circle about −0.004 + 0.06i through 1 becomes, thin and
+# cambered, with `half` sides on each surface; and C_m in FLOW. The mapping is the one above with k = 1.99, but the
+# section stands as it comes from it: over 2k and k/(2k) farther along, so that 0.25 is −k/2. It is 1.2 % thick.
+fn bent(half): f64 {
+    var k: f64 = 1.99;
+    var radius: f64 = _pavan_hypot(1.004, 0.06);
+    var edge: f64 = _pavan_atan2(-0.06, 1.004);
+    var before = PavanPoint { 1.0, 0.0 };
+    PANELS.len = 0;
+    var i = 1;
+    while (i <= 2 * half) {
+        var next = PavanPoint { 1.0, 0.0 };
+        if (i < 2 * half) {
+            var s, c = _pavan_sin_cos(edge + PI * f64_from(i) / f64_from(half));
+            var x: f64 = radius * c - 0.004;
+            var y: f64 = radius * s + 0.06;
+            var size: f64 = _pavan_pow(_pavan_hypot(x - 1.0, y) / _pavan_hypot(x + 1.0, y), k);
+            s, c = _pavan_sin_cos(k * _pavan_atan2(2.0 * y, x * x + y * y - 1.0));
+            var under: f64 = 1.0 - 2.0 * size * c + size * size;
+            next.x = 0.5 + 0.5 * (1.0 - size * size) / under;
+            next.y = size * s / under;
+        }
+        side(before.x, before.y, next.x, next.y);
+        memcpy(&before, &next, 16);
+        i = i + 1;
+    }
+    return lift_at(5.0);
+}
+
+# Thin sections, whose lift the gap at the trailing edge would let through, and on which the pressures at the panels'
+# middles say little: the lift is the circulation's.
+fn test_thin_sections() {
+    test_group("thin sections");
+    # The limits at 5° are test_section_flow's other method's, from 320 and 640 sides.
+    section(0, 0, 0, 1, 40);
+    near(lift_at(5.0), 0.5523, 0.007, "NACA 0001 with 78 panels");
+    near(FLOW.cm, -0.0004, 0.002, "and its moment");
+    near(FLOW.cl, -2.0 * FLOW.gamma * 2.0004, 0.0001, "the circulation's, γ on a way round of 2.0004");
+    section(2, 4, 0, 2, 40);
+    near(lift_at(5.0), 0.7892, 0.008, "NACA 2402");
+    near(FLOW.cm, -0.0548, 0.003, "and its moment");
+    section(4, 4, 0, 1, 40);
+    near(lift_at(5.0), 1.0110, 0.009, "NACA 4401");
+    near(FLOW.cm, -0.1079, 0.004, "and its moment");
+    section(4, 4, 0, 1, 100);
+    near(lift_at(5.0), 1.0110, 0.002, "closer with 198");
+    near(FLOW.cm, -0.1079, 0.001, "in both");
+    # Γ = 4π R sin(α + β) for a circle of radius R whose rear point is β below its middle; the moment is Blasius's
+    # from the mapping's first terms, z = ζ + (k² − 1)/(3ζ) + …
+    var few: f64 = bent(40);
+    near(few, 0.9300127622, 0.005, "a mapped section's lift, 8π R sin(α + β) over 2k");
+    near(FLOW.cm, -0.0959843478, 0.003, "and moment");
+    near(bent(80), 0.9300127622, 0.002, "and half as far off with 160");
+    near(FLOW.cm, -0.0959843478, 0.0014, "in both");
+    return 0;
+}
+
+# The lift of the pressures in FLOW, at this angle in degrees, on a body that is closed as it stands.
+fn pressed(degrees: f64): f64 {
+    var s, c = _pavan_sin_cos(rad(degrees));
+    var cp: *f64 = _pavan_buf_cells(_pavan_solution_cp(&FLOW));
+    var lift: f64 = 0.0;
+    var i = 0;
+    while (i < PANELS.len) {
+        var p: *PavanPanel = pavan_panel_at(&PANELS, i);
+        lift = lift + cp[i] * (c * (p.end.x - p.start.x) + s * (p.end.y - p.start.y));
+        i = i + 1;
+    }
+    return lift;
+}
+
+# Bodies whose flow is known exactly, and one flow for all sizes.
+fn test_known_bodies() {
+    test_group("bodies with a known flow");
+    # A circle of diameter 1 whose stream leaves at (1, 0) has the circulation 2π sin α, and C_l 4π sin α.
+    var points: f64[402];
+    var half = 50;
+    while (half <= 200) {
+        var i = 1;
+        points[0] = 1.0;
+        points[1] = 0.0;
+        while (i <= half) {
+            var s, c = _pavan_sin_cos(PI * f64_from(i) / f64_from(half));
+            points[2 * i] = 0.5 + 0.5 * c;
+            points[2 * i + 1] = 0.5 * s;
+            i = i + 1;
+        }
+        points[2 * half + 1] = 0.0;
+        mirrored(&points, half);
+        near(lift_at(5.0), 1.0952313645368192, 0.38 / f64_from(half), "a circle's lift, 4π sin α");
+        near(pressed(5.0), 1.0952313645368192, 4.0 / f64_from(half * half), "which its pressures have too");
+        near(FLOW.cd, 0.0, 0.000000000001, "without drag");
+        half = 2 * half;
+    }
+    var few: f64 = 1.0 - mapped(50);
+    var some: f64 = 1.0 - mapped(100);
+    var many: f64 = 1.0 - mapped(200);
+    near(some / few, 0.45, 0.05, "a mapped section's lift, less than half as far off for twice the panels");
+    near(many / some, 0.4, 0.05, "and again");
+    near(many, 0.0, 0.001, "0.1 % then");
+
+    # The exact solution of the equations, by scripts/oracle/exact.py with 400 bits; the points are exact.
+    PANELS.len = 0;
+    side(1.0, 0.0, 0.5, 0.125);
+    side(0.5, 0.125, 0.0, 0.0);
+    side(0.0, 0.0, 0.5, -0.125);
+    side(0.5, -0.125, 1.0, 0.0);
+    near(lift_at(5.0), 0.6051604698582149, 0.0000000000000003, "four panels are enough");
+    near(FLOW.cd, 0.03647279892496629, 0.0000000000000001, "for a drag");
+    near(FLOW.cm, 0.00874142247983339, 0.0000000000000001, "and a moment");
+    near(FLOW.gamma, -0.1467729728043431, 0.0000000000000001, "with their circulation");
+    var i = 0;
+    while (i <= 16) {
+        var x: f64 = 1.0 - 0.0625 * f64_from(i);
+        points[2 * i] = x;
+        points[2 * i + 1] = 0.00390625 * x * (1.0 - x);
+        i = i + 1;
+    }
+    mirrored(&points, 16);
+    near(lift_at(5.0), 0.5790422576778326, 0.0000000000000004, "a lens 1/512 thick keeps its last digits");
+    near(FLOW.cd, 0.08534431333671409, 0.0000000000000001, "of drag");
+    near(FLOW.cm, 0.01365334602524749, 0.0000000000000001, "and moment");
+    var cp: *f64 = _pavan_buf_cells(_pavan_solution_cp(&FLOW));
+    near(cp[0], 0.010860921853812343, 0.0000000000000001, "and pressure at the trailing edge");
+    points[0] = 1.0;
+    points[1] = 0.0;
+    points[2] = 0.8;
+    points[3] = 0.0000002;
+    points[4] = 0.45;
+    points[5] = 0.0000004;
+    points[6] = 0.1;
+    points[7] = 0.0000003;
+    points[8] = 0.0;
+    points[9] = 0.0;
+    mirrored(&points, 4);
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 0.00000001, 0), 0, "a section 8e-7 thick at 1e-8 rad");
+    cp = _pavan_buf_cells(_pavan_solution_cp(&FLOW));
+    near(FLOW.cl, 0.0000000707897009173253, 0.00000000000000000000005, "has its lift");
+    near(FLOW.cm, 0.000000003568729594285886, 0.000000000000000000000005, "and moment");
+    near(cp[0], 0.00000021755386740904307, 0.000000000000000001, "and pressures, for which the cosine of the angle");
+    near(cp[2], -0.0000015158485254279, 0.000000000000000001, "is not 1, as its f64 is,");
+    near(cp[3], -0.0000002452755404336819, 0.000000000000000001, "but 1 − 5e-17");
+    i = 0;
+    while (i < 8) {
+        var p: *PavanPanel = pavan_panel_at(&PANELS, i);
+        side(-p.start.y, p.start.x, -p.end.y, p.end.x);
+        i = i + 1;
+    }
+    memcpy(PANELS.ptr, PANELS.ptr + 8 * sizeof(PavanPanel), 8 * sizeof(PavanPanel));
+    PANELS.len = 8;
+    assert_eq(pavan_panel_solve(&FLOW, &PANELS, 1.5707963367948966, 0), 0, "turned a quarter, and the stream with it,");
+    cp = _pavan_buf_cells(_pavan_solution_cp(&FLOW));
+    near(cp[2], -0.0000015158485248486402, 0.000000000000000001, "it keeps them, where the sine");
+    near(cp[3], -0.00000024527553745265774, 0.000000000000000001, "is not 1");
+
+    section(0, 0, 1, 2, 9);
+    var plain: f64 = lift_at(5.0);
+    var turning: f64 = FLOW.gamma;
+    scaled(0x5290000000000000);
+    near(lift_at(5.0) * f64_of(0x2D50000000000000), plain, 0.0000000000000003, "2^298 times the chord and lift");
+    same(FLOW.gamma, turning, "with the same speeds");
+    scaled(0x2D50000000000000);
+    near(lift_at(5.0) * f64_of(0x5290000000000000), plain, 0.0000000000000003, "or as little of both");
+    same(FLOW.gamma, turning, "and they again");
+    return 0;
+}
+
+# Memory that is refused at every place in turn, and what is left of it.
+fn test_panel_memory() {
+    test_group("the panel method without memory");
+    section(2, 4, 1, 2, 10);
+    var alphas: f64[4];
+    alphas[0] = 0.0;
+    alphas[1] = 0.05;
+    alphas[2] = 0.1;
+    alphas[3] = -0.1;
+    var all: PavanBuf;
+    pavan_buf_init(&all, 0);
+    fl_poison_enable();
+    var none = fl_live_count();
+    assert_eq(pavan_panel_solve_multi(&all, &PANELS, &alphas, 2, 0), 0, "two angles");
+    var held = fl_live_count();
+    var s: *PavanPanelSolution = pavan_panel_solution_at(&all, 1);
+    var kept: f64 = s.cl;
+    var allowed = 0;
+    var e = PAVAN_ERR_OUT_OF_MEMORY;
+    while (e != 0 && allowed < 20) {
+        fl_fail_after(allowed);
+        e = pavan_panel_solve_multi(&all, &PANELS, &alphas, 4, 0);
+        fl_fail_after(-1);
+        if (e != 0) {
+            assert_eq(e, PAVAN_ERR_OUT_OF_MEMORY, "a refusal says so");
+            assert_eq(all.len, 2, "the last solutions stand");
+            same(s.cl, kept, "as they were");
+            assert_eq(fl_live_count(), held, "and nothing is left behind");
+        }
+        allowed = allowed + 1;
+    }
+    assert_eq(all.len, 4, "until there is enough");
+    assert(allowed > 4, "after a refusal at each place");
+    held = fl_live_count();
+    assert_eq(pavan_panel_solve_multi(&all, &PANELS, &alphas, 4, 0), 0, "again");
+    assert_eq(fl_live_count(), held, "frees the ones before");
+    pavan_panel_solutions_drop(&all);
+    assert_eq(fl_live_count(), none, "and dropped, all are");
+    assert_eq(fl_poison_violations(), 0, "with nothing written outside a block");
+    fl_poison_disable();
+    return 0;
+}
+
+# The next of a sequence of f64s in [−1, 1).
+#must_use
+fn drawn(seed: *i64): f64 {
+    var x = seed[0];
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    seed[0] = x;
+    return f64_from(x >> 11) * 0.00000000000000022204460492503131 - 1.0;
+}
+
+# The linear systems by themselves.
+# The largest relative error of a solution of n equations with the whole numbers l/(i + j + s) for coefficients and
+# 2^(e(i − n + 1)) for the unknown i, for which b is exact.
+fn whole_system(n, l, s, e): f64 {
+    var h: PavanSystem;
+    assert_eq(_pavan_system_init(&h, n, 24 * n), 0, "whole numbers");
+    var b: *f64 = h.extra;
+    var x: *f64 = b + n;
+    var want: *f64 = x + n;
+    var i = 0;
+    while (i < n) {
+        want[i] = f64_from(1 << (e * i)) / f64_from(1 << (e * (n - 1)));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        b[i] = 0.0;
+        var j = 0;
+        while (j < n) {
+            h.cells[n * i + j] = f64_from(l / (i + j + s));
+            b[i] = b[i] + h.cells[n * i + j] * want[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(_pavan_system_factor(&h), 1, "near a singular matrix have factors");
+    assert_eq(_pavan_system_solve(&h, b, x), 1, "and a solution");
+    var off: f64 = 0.0;
+    i = 0;
+    while (i < n) {
+        off = _pavan_max(off, f64_abs(x[i] / want[i] - 1.0));
+        i = i + 1;
+    }
+    _pavan_system_drop(&h);
+    return off;
+}
+
+fn test_systems() {
+    test_group("linear systems");
+    # The factors are ganita_mat_lu's, to the bit. An even number of unknowns has whole entries, −2 to 1, among which
+    # pivots tie. Every 7th entry is 0, which with 7, 14, 21, 28 and 35 unknowns is a whole column, and with 5, 13, 21,
+    # 29 and 37 the first row is the last one too: at least nine singular matrices.
+    var seed: i64[1];
+    seed[0] = 88172645463325252;
+    var agree = 1;
+    var singular = 0;
+    var n = 1;
+    while (n <= 40) {
+        var s: PavanSystem;
+        assert_eq(_pavan_system_init(&s, n, 16 + 8 * n * n + 8 * n), 0, "a system");
+        var lu = s.extra;
+        var order = lu + 16 + 8 * n * n;
+        var i = 0;
+        while (i < n * n) {
+            s.cells[i] = drawn(&seed);
+            if (n % 2 == 0) { s.cells[i] = f64_floor(2.0 * s.cells[i]); }
+            if (i % 7 == 3) { s.cells[i] = 0.0; }
+            i = i + 1;
+        }
+        if (n % 8 == 5) { memcpy(s.cells, s.cells + n * (n - 1), 8 * n); }
+        store64(lu, n);
+        store64(lu + 8, n);
+        var fails = ganita_mat_lu(s.a, lu, order) == 0;
+        singular = singular + fails;
+        agree = agree & (_pavan_system_factor(&s) != fails);
+        if (!fails) { agree = agree & memeq(s.lu, lu, 16 + 8 * n * n) & memeq(s.piv, order, 8 * n); }
+        _pavan_system_drop(&s);
+        n = n + 1;
+    }
+    assert_eq(agree, 1, "have ganita's factors");
+    assert(singular >= 9, "and refuse what it refuses");
+
+    # Hilbert's matrix of 8 rows times 360360, whole numbers, of condition 1.5e10. With b its rows' sums, x is ones.
+    var h: PavanSystem;
+    assert_eq(_pavan_system_init(&h, 8, 5 * 64 + 512), 0, "Hilbert's");
+    var b: *f64 = h.extra;
+    var x: *f64 = b + 8;
+    var bl: *f64 = x + 8;
+    var xl: *f64 = bl + 8;
+    var low: *f64 = xl + 16;
+    var i = 0;
+    while (i < 8) {
+        b[i] = 0.0;
+        var j = 0;
+        while (j < 8) {
+            h.cells[8 * i + j] = 360360.0 / f64_from(i + j + 1);
+            b[i] = b[i] + h.cells[8 * i + j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(_pavan_system_factor(&h), 1, "has factors");
+    assert_eq(_pavan_system_solve(&h, b, x), 1, "and a solution");
+    var off: f64 = 0.0;
+    i = 0;
+    while (i < 8) {
+        off = _pavan_max(off, f64_abs(x[i] - 1.0));
+        i = i + 1;
+    }
+    near(off, 0.0, 0.0000000000000003, "to the last bit, once refined");
+    # So is 5354228880/(i + j + 9), of condition 1e14, whose steps shrink so slowly that one of 2^-30 of x is not the
+    # last that counts. Where x runs from 2^-30 to 1, the smallest has as many digits right as the largest.
+    near(whole_system(8, 5354228880, 9, 0), 0.0, 0.0000000000000003, "to the last bit too, after some steps more");
+    near(whole_system(6, 720720, 6, 6), 0.0, 0.0000000000000003, "however small beside the others");
+    # Not times 360360, Hilbert's entries are not f64s, and pairs hold them to 2^-106.
+    i = 0;
+    while (i < 8) {
+        var hi: f64 = 0.0;
+        var lo: f64 = 0.0;
+        var j = 0;
+        while (j < 8) {
+            var d: f64 = f64_from(i + j + 1);
+            var part: f64 = 1.0 / d;
+            var rest: f64 = f64_fma(-part, d, 1.0) / d;
+            h.cells[8 * i + j] = part;
+            low[8 * i + j] = rest;
+            hi, lo = _pavan_dd_add(hi, lo, part, rest);
+            j = j + 1;
+        }
+        b[i] = hi;
+        bl[i] = lo;
+        i = i + 1;
+    }
+    assert_eq(_pavan_system_factor(&h), 1, "itself has factors");
+    assert_eq(_pavan_system_solve_pairs(&h, low, b, bl, x, xl), 1, "and a solution");
+    off = 0.0;
+    i = 0;
+    while (i < 8) {
+        off = _pavan_max(off, f64_abs((x[i] - 1.0) + xl[i]));
+        i = i + 1;
+    }
+    near(off, 0.0, 0.00000000000000000001, "of twice as many digits less the condition's");
+    _pavan_system_drop(&h);
     return 0;
 }
 
@@ -295,6 +1305,18 @@ fn test_wings() {
         i = i + 1;
     }
     assert_eq(good, 1, "flat, facing up, with their control points on the wing");
+
+    # Products on the way that are no f64s: b² and the area, C_L², and π A C_Di.
+    test_group("wings of any size");
+    pavan_wing_rectangular(&WING, two_to(-800), two_to(-803), 1, 1);
+    same(pavan_wing_aspect_ratio(&WING), 8.0, "b/c, though the area is 0");
+    same(pavan_wing_reference_area(&WING), 0.0, "to an f64");
+    pavan_wing_rectangular(&WING, two_to(-10), 1.5 * two_to(1023), 1, 1);
+    same(pavan_wing_reference_area(&WING), 1.5 * two_to(1013), "though the chords' sum is past them");
+    near(pavan_vlm_oswald_efficiency(two_to(600), two_to(1000), 8.0) / two_to(195), 1.2732395447351628,
+      0.0000000000000004, "2^200/(8π)");
+    near(pavan_vlm_oswald_efficiency(two_to(-600), two_to(-1000), 8.0) * two_to(205), 1.2732395447351628,
+      0.0000000000000004, "2^-200/(8π)");
     return 0;
 }
 
@@ -303,6 +1325,91 @@ fn point(v: *PavanVec3, x: f64, y: f64, z: f64): i64 {
     v.x = x;
     v.y = y;
     v.z = z;
+    return 0;
+}
+
+# Asserts that `v` is at (x, y, z).
+fn at(v: *PavanVec3, x: f64, y: f64, z: f64, name: cstring): i64 {
+    return near(f64_abs(v.x - x) + f64_abs(v.y - y) + f64_abs(v.z - z), 0.0, 0.000000000000003, name);
+}
+
+# Panel `i` of the lattice, for `at`.
+#must_use
+fn corner(i, field): *PavanVec3 {
+    return LATTICE.ptr + i * sizeof(PavanVlmPanel) + field;
+}
+
+# Where a lattice's panels are. The points are worked out from the wing: with n_span = 2 the cuts are at y = b k/9, and
+# the leading edge, the chord and the twist there are |y| tan Λ, |y| tan Γ, c_r + (c_t − c_r) 2|k|/9 and that share
+# of the tip's twist, whose tangent times the way back is what a corner has dropped.
+fn test_panels_of_wings() {
+    test_group("a rectangle's panel");
+    pavan_wing_rectangular(&WING, 4.5, 1.0, 2, 2);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    at(corner(1, offsetof(PavanVlmPanel, le_left)), 0.5, -2.0, 0.0, "front left");
+    at(corner(1, offsetof(PavanVlmPanel, le_right)), 0.5, -1.0, 0.0, "front right");
+    at(corner(1, offsetof(PavanVlmPanel, te_right)), 1.0, -1.0, 0.0, "back right");
+    at(corner(1, offsetof(PavanVlmPanel, te_left)), 1.0, -2.0, 0.0, "back left");
+    at(corner(1, offsetof(PavanVlmPanel, bound_left)), 0.625, -2.0, 0.0, "a quarter of it back");
+    at(corner(1, offsetof(PavanVlmPanel, bound_right)), 0.625, -1.0, 0.0, "on both sides");
+    at(corner(1, offsetof(PavanVlmPanel, control_point)), 0.875, -1.5, 0.0, "and three quarters");
+    var p: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, 1);
+    near(p.area, 0.5, 0.0000000000000002, "half a square metre");
+    near(p.chord, 0.5, 0.0000000000000002, "half a metre deep");
+    near(p.dy, 1.0, 0.0000000000000003, "and one wide");
+
+    test_group("a panel of a tapered, swept, raised and twisted wing");
+    pavan_wing_tapered(&WING, 9.0, 2.0, 1.0, 2, 2);
+    WING.sweep_le_rad = 0.4636476090008061;                        # tan Λ = 1/2
+    WING.dihedral_rad = 0.24497866312686414;                       # tan Γ = 1/4
+    WING.twist_tip_rad = -0.09;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    at(corner(1, offsetof(PavanVlmPanel, le_left)), 23.0 / 9.0, -4.0, 1.044539502615596, "front left, on the twist");
+    at(corner(1, offsetof(PavanVlmPanel, le_right)), 16.0 / 9.0, -2.0, 0.5311277143298446, "front right");
+    at(corner(1, offsetof(PavanVlmPanel, te_right)), 23.0 / 9.0, -2.0, 0.5622554286596892, "back right");
+    at(corner(1, offsetof(PavanVlmPanel, te_left)), 28.0 / 9.0, -4.0, 1.0890790052311916, "back left");
+    at(corner(1, offsetof(PavanVlmPanel, bound_left)), 97.0 / 36.0, -4.0, 1.0, "the vortex, on the untwisted sheet");
+    at(corner(1, offsetof(PavanVlmPanel, bound_right)), 71.0 / 36.0, -2.0, 0.5, "to its end");
+    at(corner(1, offsetof(PavanVlmPanel, control_point)), 8.0 / 3.0, -3.0, 0.75, "and the control point too");
+    at(corner(1, offsetof(PavanVlmPanel, normal)), -0.055085285103743935, 0.23406663006175285, 0.9706587577808041,
+      "the product of the diagonals");
+    p = pavan_vlm_panel_at(&LATTICE, 1);
+    near(p.area, 1.3736375658750601, 0.0000000000000007, "and half its length");
+    at(corner(6, offsetof(PavanVlmPanel, te_right)), 23.0 / 9.0, 4.0, 1.044539502615596, "on the right wing as well");
+    at(corner(6, offsetof(PavanVlmPanel, normal)), -0.05524442165739609, -0.22207661974030707, 0.9734629057341933,
+      "leaning the other way");
+
+    test_group("a section's twist");
+    pavan_wing_rectangular(&WING, 8.0, 1.0, 10, 2);
+    WING.twist_tip_rad = rad(-10.0);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    var good = 1;
+    var i = 0;
+    while (i < LATTICE.len) {
+        p = pavan_vlm_panel_at(&LATTICE, i);
+        var a: f64 = _pavan_atan2(p.le_left.z - p.te_left.z, p.te_left.x - p.le_left.x);
+        var b: f64 = _pavan_atan2(p.le_right.z - p.te_right.z, p.te_right.x - p.le_right.x);
+        good = good & (f64_abs(a - rad(-10.0) * f64_abs(p.le_left.y) / 4.0) < 0.000000000000001)
+        & (f64_abs(b - rad(-10.0) * f64_abs(p.le_right.y) / 4.0) < 0.000000000000001)
+        & (f64_abs(p.normal.x / p.normal.z - 0.5 * (_pavan_tan(a) + _pavan_tan(b))) < 0.000000000000001);
+        i = i + 1;
+    }
+    assert_eq(good, 1, "is its share of the tip's angle, and the normals' too");
+    # The normal leans by the twist at the strip's middle, 2/3 of the tip's, whatever the chord is: the chord times the
+    # twist is 2^-1066.
+    pavan_wing_rectangular(&WING, 8.0, two_to(-66), 2, 1);
+    WING.twist_tip_rad = two_to(-1000);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    p = pavan_vlm_panel_at(&LATTICE, 3);
+    near(_pavan_scaled(p.normal.x, 1000), 0.66666666666666666667, 0.0000000000000002, "a twist of next to nothing");
+    WING.span = 10.0;
+    WING.sweep_le_rad = 0.25;
+    WING.dihedral_rad = 0.125;
+    WING.n_span = 6;
+    WING.n_chord = 2;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    p = pavan_vlm_panel_at(&LATTICE, 1);
+    near(_pavan_scaled(p.normal.x, 1000), 0.8731339471618096, 0.0000000000000002, "with sweep and dihedral");
     return 0;
 }
 
@@ -319,7 +1426,8 @@ fn test_segments() {
     pavan_biot_savart_segment(&v, &p, &a, &b);
     same(v.x, 0.0, "turns about itself");
     same(v.y, 0.0, "only");
-    near(v.z, 0.07117625434171771, 0.00000000000000003, "at (1/4πh)(cos θ₁ + cos θ₂): 1/(4π) · 2 · 0.5/√1.25");
+    near(v.z, 0.07117625434171771, 0.00000000000000003,
+      "at (1/4πh)(cos θ₁ + cos θ₂): 1/(4π) · 2 · 0.5/√1.25");
     point(&p, 0.5, 0.0, 0.0);
     pavan_biot_savart_segment(&v, &p, &a, &b);
     same(f64_abs(v.x) + f64_abs(v.y) + f64_abs(v.z), 0.0, "nothing on it");
@@ -329,18 +1437,111 @@ fn test_segments() {
     point(&p, 1.0, 1.0, 0.0);
     pavan_biot_savart_segment(&v, &p, &a, &a);
     same(f64_abs(v.x) + f64_abs(v.y) + f64_abs(v.z), 0.0, "or of no length");
+    point(&b, 1000.0, 0.0, 0.0);
+    point(&p, 1.0, 0.000099, 0.0);
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    same(v.z, 0.0, "nor in its core, 1e-4 of the distance to the nearer end");
+    point(&p, 1.0, 0.000101, 0.0);
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    near(v.z, 1575.7915117426737, 0.000000000001, "and all there is outside it");
     test_group("a trailing leg");
     point(&b, 10000000.0, 0.0, 0.0);
     var x: f64 = -0.3;
     while (x < 0.5) {
         point(&p, x, 0.7, 0.2);
         pavan_biot_savart_segment(&v, &p, &a, &b);
-        var g: f64 = _pavan_leg(&p, &a) / (4.0 * PI);
+        var h: f64 = 0.7 * 0.7 + 0.2 * 0.2;
+        var g, low = _pavan_leg(x, 0.0, h, 0.0, f64_sqrt(x * x + h), 0.0);
+        g = g / (4.0 * PI);
         near(-0.2 * g, v.y, 0.0000000000001, "is a segment of 10,000 km");
         near(0.7 * g, v.z, 0.0000000000001, "in both directions");
         x = x + 0.6;
     }
+    test_group("a segment of any size");
+    var k = -500;
+    while (k <= 500) {
+        var size: f64 = two_to(k);
+        point(&a, 0.0, 0.0, 0.0);
+        point(&b, size, 0.0, 0.0);
+        point(&p, 0.5 * size, 0.1 * size, 0.0);
+        pavan_biot_savart_segment(&v, &p, &a, &b);
+        near(v.z * size, 1.5606426163660068, 0.000000000000001, "1/(4πh)(cos θ₁ + cos θ₂), h a tenth of it");
+        point(&a, 0.0, -size, 0.0);
+        point(&b, size, size, 0.0);
+        point(&p, 0.5 * size, size, 0.2 * size);
+        pavan_biot_savart_segment(&v, &p, &a, &b);
+        near(v.x * size, 0.08225915711031269, 0.0000000000000001, "at an angle too");
+        near(v.y * size, -0.041129578555156344, 0.0000000000000001, "at an angle too");
+        near(v.z * size, 0.20564789277578172, 0.0000000000000002, "at an angle too");
+        # Towards (∞, 1, 0) it is a trailing leg, at (0.5, 2, 0.2) from its end.
+        if (k > 60) {
+            point(&a, 0.0, -1.0, 0.0);
+            point(&b, size, 1.0, 0.0);
+            point(&p, 0.5, 1.0, 0.2);
+            pavan_biot_savart_segment(&v, &p, &a, &b);
+            near(v.y, -0.00489047793066265, 0.00000000000000001, "with one end far away");
+            near(v.z, 0.0489047793066265, 0.0000000000000001, "with one end far away");
+        }
+        k = k + 100;
+    }
+
+    # From (0, 0, 0) to (∞, 0, 0) it is (0, −0.2, 0.7) (1 − 0.5/r)/(4π 0.53) at (−0.5, 0.7, 0.2), r = √0.78.
+    test_group("a far end at 1e155 m and more");
+    point(&a, 0.0, 0.0, 0.0);
+    point(&p, -0.5, 0.7, 0.2);
+    k = 512;
+    while (k <= 1023) {
+        point(&b, two_to(k), 0.0, 0.0);
+        pavan_biot_savart_segment(&v, &p, &a, &b);
+        same(v.x, 0.0, "leaves no flow along it");
+        near(v.y, -0.013028528231155425, 0.000000000000000003, "and the leg's across it");
+        near(v.z, 0.04559984880904399, 0.00000000000000001, "in both directions");
+        k = k + 73;
+    }
+    # From −h to h, h = 1.5 · 2^1023, seen from h beside its middle: a triangle whose longest side is no f64.
+    # √2/(4πh).
+    point(&a, -1.5 * two_to(1023), 0.0, 0.0);
+    point(&b, 1.5 * two_to(1023), 0.0, 0.0);
+    point(&p, 0.0, 1.5 * two_to(1023), 0.0);
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    near(v.z * two_to(1023), 0.07502635967975885, 0.0000000000000004, "nor is a side past the f64s in the way");
+    # With s = 2^−300, r₁ × r₂ is (−2s², s², 2s 2^900): in z (1 + 1/√5)/(8π s), and in x 2^−1200 of it.
+    point(&a, 0.0, 0.0, 0.0);
+    point(&p, two_to(-300), two_to(-299), 0.0);
+    point(&b, two_to(900), 0.0, two_to(-300));
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    near(v.z * two_to(-300), 0.0575827993584032604, 0.00000000000000002, "beside its near end");
+    near(v.x * two_to(900), -0.0575827993584032604, 0.00000000000000002, "with a part 361 orders of ten smaller");
+    near(v.y * two_to(901), 0.0575827993584032604, 0.00000000000000002, "and another");
+
+    # The law at 900 bits. From the two shortest sides y is the difference of products alike to 1 part in 700, which
+    # sides rounded to f64s put off by 1.2e-13 of it.
+    test_group("parts that cancel");
+    point(&p, 0.015537008135228595, 54.89295777803408, 0.012499883289005309);
+    point(&a, 0.020271646037540645, -3.3361630253106167, -0.011048793310564875);
+    point(&b, -13.301621088198198, 0.340518396757982, 13.499172745905861);
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    near(v.x, -0.0003301558338862782, 0.0000000000000000001, "x");
+    near(v.y, 0.00000010482484826305934, 0.0000000000000000000001, "y, 1/3000 of that");
+    near(v.z, -0.0003255820786816238, 0.0000000000000000001, "and z");
+    # Seen along x, p and b lie together and a is far away: x of r₁ × r₂ is 2^60 (−2 + 3), and only the side
+    # between p and b, the longest here, has it. The two others are the same to an f64, and leave 0.
+    point(&p, two_to(64), 1.0, 2.0);
+    point(&b, 0.0, 0.0, 0.0);
+    point(&a, two_to(63) - two_to(60), two_to(60), 3.0 * two_to(60));
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    near(v.x * two_to(128), 0.011491705996031337, 0.00000000000000001, "the longest side counts, with a nearer to b");
+    point(&a, two_to(63) + two_to(60), two_to(60), 3.0 * two_to(60));
+    pavan_biot_savart_segment(&v, &p, &a, &b);
+    near(v.x * two_to(128), 0.01671117128772845, 0.00000000000000001, "and nearer to p");
     return 0;
+}
+
+# 2^k.
+#must_use
+fn two_to(k): f64 {
+    var bits = (1023 + k) << 52;
+    return load64(&bits);
 }
 
 # rust src/vlm.rs: the lift and drag of wings
@@ -361,7 +1562,8 @@ fn test_wing_flow() {
     assert(pavan_lift(q, 6.0, LIFT.cl) > pavan_drag(q, 6.0, LIFT.cdi), "and more lift than drag");
     rectangle(10, 1);
     wing_at(5.0);
-    near(LIFT.cm / LIFT.cl, -0.25, 0.000000000000001, "one panel deep, it lifts at the quarter chord");
+    near(LIFT.cm / LIFT.cl, -0.24904867452293641, 0.0000000000000002,
+      "one panel deep, it lifts at the quarter chord, −¼ cos 5° about the root's leading edge");
 
     test_group("more strips, less change");
     var last: f64 = 0.0;
@@ -375,11 +1577,11 @@ fn test_wing_flow() {
         n = 2 * n;
     }
     pavan_wing_tapered(&WING, 8.0, 1.43, 0.57, 20, 1);
-    pavan_vlm_generate_panels(&LATTICE, &WING);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
     wing_at(4.0);
     assert(LIFT.oswald_efficiency > 0.985 && LIFT.oswald_efficiency < 1.0, "a taper of 0.4 is nearly elliptic");
     pavan_wing_tapered(&WING, 7.5, 1.43, 0.57, 20, 4);
-    pavan_vlm_generate_panels(&LATTICE, &WING);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
     var slope: f64 = pavan_finite_wing_lift_slope(2.0 * PI, pavan_wing_aspect_ratio(&WING));
     var ratio: f64 = slope / (wing_at(2.0) / rad(2.0));
     assert(ratio > 1.02 && ratio < 1.06, "Helmbold's slope is 2 to 6 % above the lattice's");
@@ -393,11 +1595,50 @@ fn test_wing_flow() {
     var scale: f64 = 0.001;
     while (scale < 1000.0) {
         pavan_wing_rectangular(&WING, 6.0 * scale, scale, 10, 4);
-        pavan_vlm_generate_panels(&LATTICE, &WING);
+        done(pavan_vlm_generate_panels(&LATTICE, &WING));
         assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, rad(5.0), 30.0, 0), 0, "a scaled wing");
         near(LIFT.cl, base, 0.00000000000001, "has the same lift");
         near(LIFT.cdi, drag, 0.000000000000001, "and drag");
         scale = scale * 100.0;
+    }
+
+    var k = -500;
+    while (k <= 500) {
+        pavan_wing_rectangular(&WING, 6.0 * two_to(k), two_to(k), 5, 2);
+        done(pavan_vlm_generate_panels(&LATTICE, &WING));
+        assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.1, 1.0, 0), 0, "one of any size");
+        near(LIFT.cl, 0.41750392928185313, 0.0000000000000002, "has the same lift");
+        near(LIFT.cdi, 0.00939993684391684, 0.000000000000000005, "drag");
+        near(LIFT.cm, -0.10069645607083698, 0.00000000000000004, "and moment");
+        near(circulation(&LIFT)[0] / two_to(k), 0.1274917447563078, 0.0000000000000001, "circulations of its size");
+        k = k + 100;
+    }
+    # The greatest there is, a span of 1.5 · 2^1023 m, and one of 3 · 2^-1049.
+    pavan_wing_rectangular(&WING, 6.0 * two_to(1021), two_to(1021), 5, 2);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.1, 0.125, 0), 0, "the greatest");
+    near(LIFT.cl, 0.41750392928185313, 0.0000000000000002, "has the same lift too");
+    near(circulation(&LIFT)[0] / two_to(1018), 0.1274917447563078, 0.0000000000000001, "and circulations");
+    pavan_wing_rectangular(&WING, 6.0 * two_to(-1022) * two_to(-28), two_to(-1022) * two_to(-28), 5, 2);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.1, two_to(1000), 0), 0, "and one next to nothing");
+    near(LIFT.cl, 0.41750392928185313, 0.0000000000000002, "the same");
+    near(circulation(&LIFT)[0] * two_to(50), 0.1274917447563078, 0.0000000000000001, "and the same");
+    # A panel's normal is the wing's, however small it is; its area is no f64 where a span of 2^-600 has it.
+    pavan_wing_rectangular(&WING, 6.0, 1.0, 1, 1);
+    WING.dihedral_rad = 0.5;
+    WING.twist_tip_rad = 0.3;
+    k = 0;
+    while (k < 2) {
+        done(pavan_vlm_generate_panels(&LATTICE, &WING));
+        var tipped: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, 0);
+        near(tipped.normal.x, 0.10899193293525712, 0.0000000000000001, "a turned and raised panel faces forward");
+        near(tipped.normal.y, 0.4412111356472792, 0.0000000000000002, "inward");
+        near(tipped.normal.z, 0.890760064403358, 0.0000000000000002, "and up");
+        WING.span = 6.0 * two_to(-600);
+        WING.root_chord = two_to(-600);
+        WING.tip_chord = two_to(-600);
+        k = k + 1;
     }
 
     test_group("many angles at once");
@@ -412,12 +1653,18 @@ fn test_wing_flow() {
     var i = 0;
     while (i < all.len) {
         var s: *PavanVlmSolution = pavan_vlm_solution_at(&all, i);
-        pavan_vlm_solve(&LIFT, &LATTICE, &WING, alphas[i], 1.0, 0);
+        done(pavan_vlm_solve(&LIFT, &LATTICE, &WING, alphas[i], 1.0, 0));
         same(s.cl, LIFT.cl, "each the one by itself");
         same(s.cdi, LIFT.cdi, "in drag");
         same(s.cm, LIFT.cm, "and moment");
         i = i + 1;
     }
+    assert_eq(pavan_vlm_solve_multi(&all, &LATTICE, &WING, &alphas, 2, 1.0, 0), 0, "two in their place");
+    assert_eq(all.len, 2, "which are freed");
+    pavan_vlm_solutions_drop(&all);
+    done(pavan_vlm_generate_panels(&all, &WING));
+    pavan_buf_drop(&all);
+    assert_eq(pavan_vlm_solve_multi(&all, &LATTICE, &WING, &alphas, 1, 1.0, 0), 0, "and one where panels were dropped");
     pavan_vlm_solutions_drop(&all);
     assert_eq(pavan_vlm_solve_multi(&all, &LATTICE, &WING, &alphas, 0, 1.0, 0), 0, "no angles");
     assert_eq(all.len, 0, "no solutions");
@@ -432,6 +1679,19 @@ fn raised(degrees: f64): i64 {
     return pavan_vlm_generate_panels(&LATTICE, &WING);
 }
 
+# Adds to `v` the velocity at `p` of a vortex of `gamma` m²/s from `a` along +x to infinity:
+# û × r/|û × r|² (1 + x/|r|) over 4π.
+fn trail(v: *PavanVec3, p: *PavanVec3, a: *PavanVec3, gamma: f64): i64 {
+    var x: f64 = p.x - a.x;
+    var y: f64 = p.y - a.y;
+    var z: f64 = p.z - a.z;
+    var h: f64 = y * y + z * z;
+    var g: f64 = gamma * (1.0 + x / f64_sqrt(x * x + h)) / (4.0 * PI * h);
+    v.y = v.y - z * g;
+    v.z = v.z + y * g;
+    return 0;
+}
+
 # The induced drag coefficient by Kutta and Joukowski's law on each bound vortex, from the velocity there. By Munk's
 # theorem it is the far wake's.
 #must_use
@@ -441,16 +1701,19 @@ fn near_drag(): f64 {
     var i = 0;
     while (i < LATTICE.len) {
         var p: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, i);
-        var probe: PavanVlmPanel;                                  # where, and which part of the velocity
-        probe.control_point.x = 0.5 * (p.bound_left.x + p.bound_right.x);
-        probe.control_point.y = 0.5 * (p.bound_left.y + p.bound_right.y);
-        probe.control_point.z = 0.5 * (p.bound_left.z + p.bound_right.z);
-        probe.normal.x = 0.0;
-        probe.normal.y = p.bound_right.z - p.bound_left.z;
-        probe.normal.z = p.bound_left.y - p.bound_right.y;
+        var middle: PavanVec3;
+        point(&middle, 0.5 * (p.bound_left.x + p.bound_right.x), 0.5 * (p.bound_left.y + p.bound_right.y),
+          0.5 * (p.bound_left.z + p.bound_right.z));
         var j = 0;
         while (j < LATTICE.len) {
-            sum = sum + gamma[i] * gamma[j] * _pavan_horseshoe(&probe, pavan_vlm_panel_at(&LATTICE, j));
+            var left = corner(j, offsetof(PavanVlmPanel, bound_left));
+            var right = corner(j, offsetof(PavanVlmPanel, bound_right));
+            var v: PavanVec3;
+            pavan_biot_savart_segment(&v, &middle, left, right);
+            trail(&v, &middle, right, 1.0);
+            trail(&v, &middle, left, -1.0);
+            sum = sum + gamma[i] * gamma[j]
+            * (v.y * (p.bound_right.z - p.bound_left.z) - v.z * (p.bound_right.y - p.bound_left.y));
             j = j + 1;
         }
         i = i + 1;
@@ -458,10 +1721,15 @@ fn near_drag(): f64 {
     return 2.0 * sum / pavan_wing_reference_area(&WING);
 }
 
-# A solution's circulations.
+# A solution's circulations, and its strips' lift coefficients.
 #must_use
 fn circulation(s: *PavanVlmSolution): *f64 {
     return s.circulation.ptr;
+}
+
+#must_use
+fn strip_lift(s: *PavanVlmSolution): *f64 {
+    return s.span_cl.ptr;
 }
 
 # rust src/vlm.rs: dihedral
@@ -479,6 +1747,7 @@ fn test_dihedral() {
     near(LIFT.cl, 0.367039, 0.0000005, "30° of it: C_L");
     near(LIFT.cdi, 0.0052406, 0.00000005, "C_Di");
     near(LIFT.oswald_efficiency, 1.0228, 0.00005, "and an efficiency over 1, the wing not being flat");
+    near(LIFT.cm, -0.12425195396196920, 0.0000000000000003, "C_m: the lift acts above the root, and the stream is up");
     var i = 0;
     var angle = 1;
     while (i < LATTICE.len) {
@@ -492,6 +1761,214 @@ fn test_dihedral() {
     var five: f64 = wing_at(5.0);
     raised(0.0);
     near(five / wing_at(5.0), 1.0, 0.005, "5° of it change little");
+
+    # A slender V-wing: with k = 2Γ/π its span efficiency on the projected span is ((1 − k)/(1 + k))^k/cos² Γ, by
+    # J. DeYoung, NASA CR-3357 (1980), eq. A15, and its lift slope πA/2 times that.
+    test_group("a slender wing with dihedral");
+    slender_v(45.0, 40);
+    near(LIFT.oswald_efficiency / 1.1547005383792515, 1.0, 0.001, "45° of it: (1/3)^(1/2) · 2");
+    near(LIFT.cl / (0.5 * PI * WING.span * rad(1.0) * 1.1547005383792515), 1.0, 0.001, "and the lift slope");
+    slender_v(60.0, 40);
+    near(LIFT.oswald_efficiency / 1.3679807573413576, 1.0, 0.001, "60°: (1/5)^(2/3) · 4");
+    near(LIFT.cl / (0.5 * PI * WING.span * rad(1.0) * 1.3679807573413576), 1.0, 0.001, "and the lift slope");
+    # The steeper, the more strips.
+    var e: f64[4];
+    i = 0;
+    while (i < 4) {
+        pavan_wing_rectangular(&WING, 6.0, 1.0, 10 << i, 1);
+        WING.dihedral_rad = rad(80.0);
+        done(pavan_vlm_generate_panels(&LATTICE, &WING));
+        wing_at(5.0);
+        e[i] = LIFT.oswald_efficiency;
+        i = i + 1;
+    }
+    assert(e[0] > 1.4 * e[3], "at 80° ten strips a half are far off");
+    assert(e[1] - e[2] > 2.0 * (e[2] - e[3]) && e[2] > e[3], "and more of them settle");
+    return 0;
+}
+
+# A wing of chord 1 and span 0.05 on the slant with this dihedral, in degrees, and `n` strips a half: its flow at 1°.
+fn slender_v(degrees: f64, n): f64 {
+    pavan_wing_rectangular(&WING, 0.05 * f64_cos(rad(degrees)), 1.0, n, 1);
+    WING.dihedral_rad = rad(degrees);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    return wing_at(1.0);
+}
+
+# The wing of span 8 and chord 1 with this much twist at the tips, in degrees, as its lattice.
+fn twisted(degrees: f64, n_span, n_chord): i64 {
+    pavan_wing_rectangular(&WING, 8.0, 1.0, n_span, n_chord);
+    WING.twist_tip_rad = rad(degrees);
+    return pavan_vlm_generate_panels(&LATTICE, &WING);
+}
+
+# Washout. The values are the lattice's equations solved at 113 bits, by another program.
+fn test_twist() {
+    test_group("5° of washout");
+    twisted(-5.0, 20, 1);
+    wing_at(1.0);
+    near(LIFT.cdi, 0.0011845493176664852, 0.0000000000000000008, "C_Di with 20 strips a side");
+    var twenty: f64 = LIFT.cdi;
+    twisted(-5.0, 40, 1);
+    wing_at(1.0);
+    near(LIFT.cdi / twenty, 1.0, 0.005, "changes little with 40");
+    twisted(-5.0, 20, 4);
+    near(wing_at(1.0), -0.0994331780722389, 0.0000000000000001, "four panels deep: C_L");
+    near(LIFT.cdi, 0.0012187924355861484, 0.0000000000000000008, "C_Di");
+    near(LIFT.cm, 0.02343102511061852, 0.00000000000000004, "and C_m");
+    near(LIFT.cdi / near_drag(), 1.0, 0.000000000001, "the far wake's drag is the bound vortices'");
+    test_group("10° of washout");
+    twisted(-10.0, 10, 2);
+    near(wing_at(5.0), 0.041261260369923377, 0.00000000000000004, "C_L");
+    near(LIFT.cdi, 0.0025077006221983277, 0.000000000000000002, "C_Di");
+    # By scripts/oracle/exact.py. All of the lift is the twist's, and in proportion to it.
+    test_group("a twist of 2^-1000");
+    pavan_wing_rectangular(&WING, 8.0, 1.0, 2, 1);
+    WING.twist_tip_rad = two_to(-1000);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    near(_pavan_scaled(wing_at(0.0), 1000), 1.8903141555233496, 0.000000000000002, "C_L, over 2^-1000");
+    near(_pavan_scaled(LIFT.cm, 1000), -0.4725785388808374, 0.0000000000000005, "C_m");
+    near(LIFT.oswald_efficiency, 0.649562831593559, 0.000000000000002, "and the span efficiency");
+    pavan_wing_rectangular(&WING, 1.0, two_to(-300), 2, 1);
+    WING.sweep_le_rad = 0.25;
+    WING.dihedral_rad = 0.125;
+    WING.twist_tip_rad = two_to(-960);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    near(_pavan_scaled(wing_at(0.0), 960), 2.3874498005755416, 0.000000000000003,
+      "with a chord of 2^-300, over 2^-960");
+    near(LIFT.oswald_efficiency, 0.45123058358185464, 0.000000000000002, "and the efficiency there");
+    return 0;
+}
+
+# What the wing here has with its ten strips a half over what it has with 60, at an angle in degrees: C_L and the span
+# efficiency.
+fn ten_strips(degrees: f64): (f64, f64) {
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    var cl: f64 = wing_at(degrees);
+    var e: f64 = LIFT.oswald_efficiency;
+    WING.n_span = 60;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    return (cl / wing_at(degrees), e / LIFT.oswald_efficiency);
+}
+
+# rust src/vlm.rs: what the method gives on wings it was made for, and on others it takes
+fn test_lattices() {
+    test_group("a rectangle of aspect ratio 2, by G. R. Hough, NASA SP-405 (1976), p. 328");
+    pavan_wing_rectangular(&WING, 2.0, 1.0, 20, 16);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    near(wing_at(0.01) / rad(0.01), 2.4744, 0.001, "its lift slope");
+    near(LIFT.cm / LIFT.cl, -0.20939, 0.0005, "its centre of pressure");
+    near(1.0 / LIFT.oswald_efficiency, 1.001, 0.0005, "and its drag over the least there is");
+
+    test_group("how many strips it takes");
+    pavan_wing_tapered(&WING, 8.0, 1.0, 0.6, 10, 1);
+    var cl, e = ten_strips(5.0);
+    near(cl, 1.0, 0.003, "ten a side have C_L to 0.3 % at an aspect ratio of 10");
+    near(e, 1.0, 0.002, "and the efficiency to 0.2 %");
+    pavan_wing_rectangular(&WING, 10.0, 1.0, 10, 2);
+    WING.sweep_le_rad = rad(45.0);
+    cl, e = ten_strips(5.0);
+    near(cl, 1.0, 0.005, "swept by 45° C_L still to 0.5 %");
+    near(e, 1.015, 0.002, "and the efficiency 1.5 % high");
+    pavan_wing_tapered(&WING, 1.5, 1.0, 0.0, 10, 2);
+    cl, e = ten_strips(5.0);
+    near(cl, 1.006, 0.002, "with pointed tips, at 3, C_L to 0.8 %");
+    near(e, 1.01, 0.002, "and the efficiency 1 % high");
+    pavan_wing_tapered(&WING, 7.8, 1.0, 0.3, 10, 2);
+    WING.twist_tip_rad = rad(-5.0);
+    cl, e = ten_strips(3.0);
+    near(cl, 1.017, 0.003, "with little lift left by the washout C_L is 1.7 % high");
+    near(e, 1.046, 0.004, "and the efficiency 4.6 %");
+
+    # From the lattice's equations at 113 bits. Coordinates rounded to f64s cost these 1e-14 to 1e-13.
+    test_group("fine lattices");
+    pavan_wing_tapered(&WING, 30.0, 3.0, 0.0, 4, 4);
+    WING.sweep_le_rad = 0.6;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    done(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.0872, 50.0, 0));
+    near(circulation(&LIFT)[2], 0.974247481168545, 0.000000000000001, "a pointed, swept wing");
+    WING.n_span = 8;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    done(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.0872, 50.0, 0));
+    near(circulation(&LIFT)[0], 1.9769165514946383, 0.000000000000002, "in twice the strips");
+    pavan_wing_rectangular(&WING, 3.0, 1.0, 3, 20);
+    WING.sweep_le_rad = 0.6;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    done(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.1, 30.0, 0));
+    near(circulation(&LIFT)[6], 0.1757658367596072, 0.0000000000000003, "and twenty panels deep");
+
+    test_group("a slender wing");
+    pavan_wing_rectangular(&WING, 0.001, 1.0, 32, 4);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.001, 1.0, 0), 0, "of aspect ratio 1/1000");
+    near(LIFT.cl / (0.5 * PI * 0.001 * 0.001), 1.0, 0.0001, "has the lift slope πA/2 of slender wings");
+    near(LIFT.oswald_efficiency, 1.0, 0.0001, "and loads itself elliptically");
+    # Behind its leading edge the load is A² of what is there, and below 2^−40 of it cannot be had to the last bits.
+    pavan_wing_tapered(&WING, 0.00001, 1.0, 0.5, 1, 2);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.1, 1.0, 0), 0, "or 1/75000");
+    near(circulation(&LIFT)[1] / circulation(&LIFT)[0], 0.00000000006784265007502744,
+      0.0000000000000000000000001, "carries next to nothing behind its leading edge");
+    pavan_wing_tapered(&WING, 0.0000000001, 1.0, 0.5, 1, 2);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.1, 1.0, 0), PAVAN_ERR_COMPUTATION, "or too little to be told");
+
+    # One circulation of the first is 4e-13 of the greatest at this angle, one of the second 2e-18 at this span, and one
+    # of the third 2e-24 at this angle: they pass through zero there, which is no reason to refuse the wing. The
+    # equations at 400 bits.
+    test_group("a circulation that passes through zero");
+    twisted(-5.0, 10, 2);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.06875078479301919, 1.0, 0), 0, "with the angle");
+    near(LIFT.cl, 0.13577598901866955, 0.00000000000000006, "leaves the lift");
+    near(LIFT.cdi, 0.0011736286410983195, 0.0000000000000000005, "the drag");
+    near(circulation(&LIFT)[1], 0.001976488472113292, 0.000000000000000002, "and the others");
+    near(circulation(&LIFT)[0], 0.0, 0.0000000000001, "as they are");
+    pavan_wing_tapered(&WING, 0.13861506483933836, 0.5776373687720614, 0.18751777741273648, 2, 3);
+    WING.sweep_le_rad = 0.17220264667794571;
+    WING.dihedral_rad = -0.20717107336804613;
+    WING.twist_tip_rad = 0.11179366742606994;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.0, 1.0, 0), 0, "with the wing's shape");
+    near(LIFT.cl, 0.021870076663660407, 0.00000000000000001, "as well");
+    near(circulation(&LIFT)[4], 0.00022367021291196053, 0.0000000000000000002, "leaves the others");
+    near(circulation(&LIFT)[5], 0.0, 0.0000000000000000001, "as they are too");
+    # Behind the leading edge a slender wing's load turns with the angle, and the span hardly moves where it is zero.
+    pavan_wing_tapered(&WING, 0.0000466115225224509, 1.0, 0.7609704171379323, 2, 2);
+    WING.twist_tip_rad = 0.037925612728053226;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, -0.015122045834699206, 1.0, 0), 0, "on a slender wing");
+    near(LIFT.cl, 0.0000000150795650811631, 0.000000000000000000001, "whose lift");
+    near(LIFT.cdi, 0.0000000009521562717017966, 0.0000000000000000000001, "and drag");
+    near(circulation(&LIFT)[0], 0.00000011865038515384315, 0.000000000000000000001, "are its leading edge's");
+    near(circulation(&LIFT)[3], 0.0000000000000000005313692749308848, 0.00000000000000000000000000001, "mostly");
+
+    test_group("a wing's two halves");
+    pavan_wing_tapered(&WING, 10.0, 1.5, 0.75, 6, 3);
+    WING.sweep_le_rad = 0.3;
+    WING.dihedral_rad = 0.1;
+    WING.twist_tip_rad = -0.05;
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    done(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.087, 1.0, 0));
+    var gamma: *f64 = circulation(&LIFT);
+    var strip: *f64 = strip_lift(&LIFT);
+    var same_bits = 1;
+    var i = 0;
+    while (i < 36) {
+        same_bits = same_bits & (gamma[i] == gamma[3 * (11 - i / 3) + i % 3]) & (strip[i / 3] == strip[11 - i / 3]);
+        i = i + 1;
+    }
+    assert_eq(same_bits, 1, "have the same circulations and lift, to the bit");
+
+    test_group("the greatest speeds and the smallest angles");
+    rectangle(4, 2);
+    var most = 0x7FEFFFFFFFFFFFFF;                                 # the greatest f64
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 1.0, load64(&most), 0), 0, "a speed as great as any");
+    assert(LIFT.cl > 1.0 && LIFT.cl < 4.0, "has a finite C_L");
+    same(circulation(&LIFT)[6], INFINITY, "and circulations past the f64s");
+    wing_at(1.0);
+    e = LIFT.oswald_efficiency;
+    done(pavan_vlm_solve(&LIFT, &LATTICE, &WING, two_to(-900), 1.0, 0));
+    near(LIFT.oswald_efficiency, e, 0.000000000000001, "an angle whose square is no f64 has the same efficiency");
     return 0;
 }
 
@@ -517,16 +1994,93 @@ fn test_refused_wings() {
     assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "are not begun on");
     pavan_wing_rectangular(&WING, 8.0, 1.0, 4, 1);
     WING.sweep_le_rad = 0.5 * PI;
-    pavan_vlm_generate_panels(&LATTICE, &WING);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
     assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "a sweep of 90°");
     WING.sweep_le_rad = 0.0;
     WING.dihedral_rad = -0.5 * PI;
-    pavan_vlm_generate_panels(&LATTICE, &WING);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
     assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "or dihedral");
     WING.dihedral_rad = 2.0;
-    pavan_vlm_generate_panels(&LATTICE, &WING);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
     assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "or past it");
+    twisted(90.0, 4, 1);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "a twist of 90°");
+    twisted(-120.0, 4, 1);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "or past it");
+    var k = 0;
+    while (k < 6) {
+        pavan_wing_tapered(&WING, 6.0, 1.0, 0.5, 2, 2);
+        if (k == 0) { WING.span = INFINITY; }
+        if (k == 1) { WING.tip_chord = INFINITY; }
+        if (k == 2) { WING.sweep_le_rad = NAN; }
+        if (k == 3) { WING.twist_tip_rad = NAN; }
+        if (k == 4) { WING.tip_chord = -0.5; }
+        if (k == 5) { WING.root_chord = 0.0; }
+        done(pavan_vlm_generate_panels(&LATTICE, &WING));
+        assert_eq(LATTICE.len, 8, "as many panels as it has");
+        assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "one bad number");
+        k = k + 1;
+    }
     same(LIFT.cl, kept, "and the last solution stands");
+    var why: PavanError;
+    pavan_error_init(&why, 0);
+    rectangle(10, 2);
+    WING.n_span = -1;
+    assert(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, &why) != 0, "fewer strips than none");
+    refused(&why, PAVAN_ERR_INVALID_GEOMETRY,
+      "panel count 40 does not match wing lattice 2 × -1 × 2; generate panels from this wing", "are not multiplied");
+    pavan_wing_rectangular(&WING, 1.0, two_to(-502), 2, 1);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, &why) != 0, "a chord of 2^-502 spans");
+    refused(&why, PAVAN_ERR_COMPUTATION, "the wing's span and its chord are too far apart", "is said to be one");
+    pavan_wing_rectangular(&WING, 0.0000000001, 1.0, 1, 2);
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, &why) != 0, "a load that is lost");
+    refused(&why, PAVAN_ERR_COMPUTATION, "the wing's system is singular, or a circulation lost in its rounding", "too");
+    pavan_error_drop(&why);
+
+    test_group("angles that are refused");
+    rectangle(2, 2);
+    var all: PavanBuf;
+    pavan_buf_init(&all, 0);
+    var alphas: f64[2];
+    alphas[0] = 0.05;
+    alphas[1] = 0.06;
+    assert_eq(pavan_vlm_solve_multi(&all, &LATTICE, &WING, &alphas, 1, 1.0, 0), 0, "one of two");
+    alphas[1] = NAN;
+    assert_eq(pavan_vlm_solve_multi(&all, &LATTICE, &WING, &alphas, 2, 1.0, 0), PAVAN_ERR_INVALID_ANGLE, "the other");
+    assert_eq(all.len, 1, "leaves the first call's");
+    pavan_vlm_solutions_drop(&all);
+
+    test_group("panels that are not the wing's");
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    rectangle(10, 2);
+    pavan_wing_rectangular(&other, 60.0, 3.0, 2, 10);
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &other, 0.05, 1.0, &err), PAVAN_ERR_INVALID_GEOMETRY, "as many of its");
+    assert_eq(memeq(err.msg.ptr, "the panels are not this wing's; generate them again", 51), 1, "are to be made again");
+    pavan_error_drop(&err);
+    WING.span = 12.0;
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "another span");
+    WING.span = 6.0;
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), 0, "and changed back");
+    var turned: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, 27);
+    turned.normal.x = 0.1;
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "one normal turned");
+    turned.normal.x = 0.0;
+    var at_x: f64 = turned.control_point.x;
+    turned.control_point.x = 0.7;
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "or one point moved");
+    turned.control_point.x = at_x;
+    var place = 0;
+    while (place < sizeof(PavanVlmPanel)) {
+        var held = load64(LATTICE.ptr + 27 * sizeof(PavanVlmPanel) + place);
+        store64(LATTICE.ptr + 27 * sizeof(PavanVlmPanel) + place, NAN);
+        assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), PAVAN_ERR_INVALID_GEOMETRY, "or a NaN in it");
+        store64(LATTICE.ptr + 27 * sizeof(PavanVlmPanel) + place, held);
+        place = place + 8;
+    }
+    assert_eq(pavan_vlm_solve(&LIFT, &LATTICE, &WING, 0.05, 1.0, 0), 0, "and put back, all is well");
     return 0;
 }
 
@@ -534,12 +2088,21 @@ fn main(): i64 {
     alloc_init();
     test_sections();
     test_panels();
+    test_joined_surfaces();
     test_section_flow();
+    test_known_bodies();
+    test_thin_sections();
+    test_trailing_edges();
     test_refused_sections();
+    test_panel_memory();
+    test_systems();
     test_wings();
+    test_panels_of_wings();
     test_segments();
     test_wing_flow();
     test_dihedral();
+    test_twist();
+    test_lattices();
     test_refused_wings();
     return assert_summary();
 }

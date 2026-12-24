@@ -61,8 +61,18 @@ def emit():
     one("_PAVAN_TAU", "2π.", 2 * pi)
     one("_PAVAN_HALF_PI", "π/2.", pi / 2)
     one("_PAVAN_QUARTER_PI", "π/4.", pi / 4)
-    one("_PAVAN_INV_TAU", "1/(2π).", 1 / (2 * pi))
     one("_PAVAN_INV_4PI", "1/(4π).", 1 / (4 * pi))
+    digits = []
+    with R.at(1500):
+        rest = 1 / R.pi()
+        for _ in range(40):
+            rest = rest * 2 ** 32
+            digits.append(f"0x{int(float(R.floor(rest))):08X}")
+            rest = rest - R.floor(rest)
+    out.append("\n" + says("1/π in base 2^32, from the digit of 2^-32 on.")
+               + f"var _PAVAN_INV_PI_DIGITS: i64[{len(digits)}] = {{\n    "
+               + ",\n    ".join(", ".join(digits[i:i + 8]) for i in range(0, len(digits), 8)) + "\n};\n")
+    one("_PAVAN_LG_2", "lg 2, the logarithm to the base 10.", R.log10(Real(2)))
     out.append("\n" + table("_PAVAN_INV_ODD", "1/(2k + 3), k = 0 to 27: the series of t − atan t and of y − ln(1 + y) (src/mathx.cyr).",
                             [1 / Real(2 * k + 3) for k in range(28)]))
 
@@ -73,13 +83,14 @@ def emit():
                       ("g", "Standard gravity (m/s²)"), ("tropopause", "The tropopause's geopotential altitude (m)"),
                       ("tropopause_temperature", "The tropopause's temperature (K)"),
                       ("earth_radius", "The Earth radius r₀ (m) that relates geometric and geopotential altitude")):
-        one("PAVAN_" + name.upper(), f"{doc}. {S.CITED[name][1]}.", c(name))
+        one("PAVAN_" + name.upper(), f"{doc}. {S.source(name)}.", c(name))
     g, r = c("g"), c("gas_constant_air")
     one("_PAVAN_GAMMA_R", "γR (m²/(s²·K)), the square of the speed of sound per kelvin.", c("gamma") * r)
     rows = S.layers()
     iso = [row[2] == 0 for row in rows]
     out.append("\n" + says("The seven layers of US76 table 4 and the 84 852 m top, held isothermal above. p and ρ at each base are the "
-                             "hydrostatic equation integrated from sea level with ICAO's R (US76 eqs. 33a, 33b and 42).") + "\n")
+                             "hydrostatic equation integrated from sea level (ICAO Doc 7488/3 eqs. 12 to 14; US76's "
+                             "33a, 33b and 42).") + "\n")
     out.append(table("_PAVAN_ISA_H", "Base geopotential altitude (m).", [row[0] for row in rows]))
     out.append(table("_PAVAN_ISA_T", "Base temperature (K).", [row[1] for row in rows]))
     out.append(table("_PAVAN_ISA_L", "Temperature gradient (K/m), 0 in an isothermal layer.", [row[2] for row in rows]))
@@ -91,12 +102,14 @@ def emit():
     out.append(table("_PAVAN_ISA_ED", "The density's: one less in a gradient layer, the same in an isothermal one.",
                      [e if i else e - 1 for e, i in zip(ep, iso)]))
     out.append(table("_PAVAN_ISA_IEP", "1/EP: −R L/g, or −R T_b/g (m).", [1 / e for e in ep]))
+    out.append(table("_PAVAN_ISA_LOW", "What the f64s EP[0], ED[0] and IEP[0] lack of their exact values.",
+                     [e - Real(float(e)) for e in (ep[0], ep[0] - 1, 1 / ep[0])]))
     out.append(table("_PAVAN_ISA_IX", "T_b/L (m), 0 in an isothermal layer.", [Real(0) if i else row[1] / row[2] for row, i in zip(rows, iso)]))
 
     head("air's viscosity")
     beta, s = c("sutherland_beta"), c("sutherland_s")
-    one("_PAVAN_SUTHERLAND_BETA", f"β (kg/(s·m·K^½)). {S.CITED['sutherland_beta'][1]}.", beta)
-    one("_PAVAN_SUTHERLAND_S", f"Sutherland's constant (K). {S.CITED['sutherland_s'][1]}.", s)
+    one("_PAVAN_SUTHERLAND_BETA", f"β (kg/(s·m·K^½)). {S.source('sutherland_beta')}.", beta)
+    one("_PAVAN_SUTHERLAND_S", f"Sutherland's constant (K). {S.source('sutherland_s')}.", s)
     ref = Real("273.15")
     one("_PAVAN_MU_REF", "The viscosity at 273.15 K (Pa·s), by that equation.", beta * ref * R.sqrt(ref) / (ref + s))
 

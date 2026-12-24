@@ -6,38 +6,54 @@ import real as R
 from real import Real
 
 US76 = "US76"                    # U.S. Standard Atmosphere, 1976 (NOAA-S/T 76-1562): ntrs.nasa.gov/citations/19770009539
-ICAO = "ICAO Doc 7488"
+ICAO = "ICAO Doc 7488/3"         # Manual of the ICAO Standard Atmosphere, 3rd ed. (1993); ISO 2533:1975 has the same
+                                 # constants and equations
 
 # name → (decimal text, source)
 CITED = {
     "sea_level_temperature": ("288.15", f"{US76}, table 2: T0"),
     "sea_level_pressure": ("101325", f"{US76}, table 2: P0"),
-    "sea_level_density": ("1.225", f"{US76}, table 10: ρ0"),
+    "sea_level_density": ("1.225", f"{ICAO}, table A, a primary constant: ρ0"),
     "lapse_rate": ("0.0065", f"{US76}, table 4: L0, its size per metre"),
-    "gas_constant_air": ("287.05287", f"{ICAO}: R"),
     "gamma": ("1.4", f"{US76}, table 2: γ"),
     "g": ("9.80665", f"{US76}, table 2: g0"),
     "tropopause": ("11000", f"{US76}, table 4: H1"),
     "tropopause_temperature": ("216.65", f"{US76}, tables 2 and 4: T0 + L0 H1"),
-    "earth_radius": ("6356766", f"{US76}, table 2 (in km there, by its erratum): r0"),
+    "earth_radius": ("6356766", f"{ICAO}, 2.3, and {US76}, pp. 4 and 8: r0"),
     "sutherland_beta": ("0.000001458", f"{US76}, eq. 51: β"),
-    "sutherland_s": ("110.4", f"{US76}, eq. 51: S"),
+    "sutherland_s": ("110.4", f"{US76}, eq. 51: S (its table 2 prints 110, which its errata sheet corrects)"),
 }
 
-# US76 table 4: geopotential height (m) and the gradient above it (K/m); above 84 852 m the top is held isothermal (pavan's extension).
+# What the sources derive from those: name → (its value, source). Table A's note calls R "Not a primary constant per
+# se; derived from primary constants": it follows from the gas law (eq. 3) at sea level, 3860000/13447, and the
+# 287.05287 that the standards print is this, rounded.
+DERIVED = {
+    "gas_constant_air": (
+        lambda: const("sea_level_pressure") / (const("sea_level_density") * const("sea_level_temperature")),
+        f"{ICAO}, eq. 3 at sea level: R = P0/(ρ0 T0), printed as 287.05287"),
+}
+
+# US76 table 4 (ICAO's table D to 80 km): geopotential height (m) and the gradient above it (K/m). The first gradient
+# goes on below sea level, to -5 km by the standards and past it by pavan's extension; above 84 852 m the top is held
+# isothermal, pavan's extension too.
 LAYERS = [("0", "-0.0065"), ("11000", "0"), ("20000", "0.001"), ("32000", "0.0028"), ("47000", "0"), ("51000", "-0.0028"),
           ("71000", "-0.002"), ("84852", "0")]
 
 
 def const(name):
-    return Real(CITED[name][0])
+    return DERIVED[name][0]() if name in DERIVED else Real(CITED[name][0])
+
+
+def source(name):
+    return (DERIVED if name in DERIVED else CITED)[name][1]
 
 
 _layers = {}
 
 
 def layers():
-    """[(H_b, T_b, L, p_b, ρ_b)]: the hydrostatic equation integrated upwards from sea level (US76 eqs. 33a, 33b, 42)."""
+    """[(H_b, T_b, L, p_b, ρ_b)]: the hydrostatic equation integrated upwards from sea level (ICAO eqs. 12 to 14;
+    US76's 33a, 33b and 42)."""
     if R.PREC in _layers:
         return _layers[R.PREC]
     g, r = const("g"), const("gas_constant_air")

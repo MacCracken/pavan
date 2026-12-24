@@ -1,6 +1,7 @@
 # truth.cyr — the program of the accuracy gate (ADR 002). It reads rows of 12 slots, the number of a function in
-# scripts/oracle/exact.py and up to 11 f64 arguments, and writes 4 f64s for each. scripts/oracle/truth.py makes the rows,
-# runs this on every target and holds what it writes against the exact values.
+# scripts/oracle/exact.py and up to 11 f64 arguments, and writes 4 f64s for each: a NaN and three 0s where the function
+# refuses. scripts/oracle/truth.py makes the rows, runs this on every target and holds what it writes against the exact
+# values.
 include "tests/truth_code.cyr"
 
 const TRUTH_ROW = 96;

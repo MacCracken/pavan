@@ -4,12 +4,59 @@
 # strength γ. No flow crosses the middle of a panel, and the Kutta condition asks the two panels at the trailing edge
 # for the same tangential speed. The stream's speed is 1 and the chord runs from x = 0 to x = 1: scale other chords to
 # that first. The coefficients are per unit of chord, and C_m is about x = 0.25.
+#
+# C_l is that of the circulation, by Kutta and Joukowski, and C_m that of the sources and vortices, by Blasius, less the
+# part of the sources' sum, which is 0 for a closed body and here an error. C_d is summed from the pressures. A flow
+# without viscosity has none: what is left of it is the panels' error.
+#
+# An open trailing edge, as NACA's sections have, is closed: else the flow finds its way through the gap, and the finer
+# the panels, the more of the lift is lost. Between two sides about as long as each other a gap of 2.25 times the
+# shorter one or more gets panels across it, crowded at its two corners. Any other gap is taken off the thickness, most
+# of it near the edge, so that the two surfaces meet. Both are the solver's own: the coefficients count them, and only
+# the caller's panels are given back. On the NACA sections named below C_l at 5° steps up or down by at most 0.01 where
+# one more point a surface, or a side a little longer, leads from the one to the other.
+#
+# The coefficients then tend to a limit as panels are added, the error about halved for twice as many. C_l of NACA 0012
+# at 5° has the limit 0.6038, and is 0.6087 with 100 panels, 0.6063 with 200, 0.6049 with 400 and 0.6043 with 800; of
+# NACA 2412 at 0° it is 0.2607, and 0.2604 with 100 panels. The limits are those of another method, a vorticity that
+# varies along each side, on the same sections. All this is with as many points on both surfaces, which is best: with 80
+# points above and 40 below C_l of NACA 0012 is 0.0074 off at 0°, and with 400 and 200 it is 0.0013.
+#
+# On NACA sections from 0.1 % to 24 % thick, with a camber of up to 4 % at up to half the chord, 78 panels or more give
+# C_l within 0.010 of its limit and C_m within 0.005 from 0° to 5°, and within 0.027 and 0.020 from −10° to 15°.
+# With the camber at 0.9 of the chord C_l may be 0.05 off at 5° for 4 % of it, and 0.07 for 9 %. The pressures, and C_d
+# with them, are only as good where the panels are short beside the thickness: with 78 panels at 5°, the root mean
+# square of what C_p is off by between 5 % and 95 % of the chord is 0.002 for NACA 0012, 0.01 for 4412, 0.015 for 0001
+# and 0.05 for 4401, and C_d is 0.02 for 0001.
 
 # The fewest panels that make a body.
 const _PAVAN_MIN_PANELS = 4;
 
-# The most panels pavan_panel_solve takes: three n × n matrices, 100 MB then. A few hundred have C_l to 0.1 %.
+# The most panels pavan_panel_solve takes. It makes five square matrices with a row for each panel, the base's too:
+# 180 MB for a NACA section then, and 680 MB at most.
 const PAVAN_MAX_PANELS = 2048;
+
+# The bits of 2^-400 and 2^400, between which a body's perimeter must be: its area and the squares of its panels'
+# lengths, with their low parts, are then within the range of the f64s.
+const _PAVAN_LEAST_PERIMETER = 0x26F0000000000000;
+const _PAVAN_MOST_PERIMETER = 0x58F0000000000000;
+
+# The bits of 2^-960, the least square of twice the distance from a panel's middle to another's end: closer, they are
+# one point. Where one of the two panels is the base's, whose corners are rounded, it is also at least 2^-96 of the
+# gap's square.
+const _PAVAN_TOUCH = 0x03F0000000000000;
+
+# The longest gap at the trailing edge that is taken off the thickness, over the shorter of the sides beside it. A base
+# of three panels or more closes a longer one. The two ways differ least about here, and it is no whole number: bodies
+# of equal sides with some left open would be on one side of it or the other by their points' rounding.
+const _PAVAN_SHORT_GAP = 2.25;
+
+# The most that one of the sides beside the trailing edge may be longer than the other, as their quotient, for a base
+# of panels. The speed is infinite at a base's corners, and the Kutta condition compares two speeds half a side from
+# them: sides of 4 to 1 put C_l of NACA 0012 0.05 to 0.06 off, however many panels there are. On NACA's sections C_m is
+# nearer its limit with a base up to here. It is no quotient of two small whole numbers: surfaces cut evenly into so
+# many sides would be on one side of it or the other by their points' rounding.
+const _PAVAN_EVEN_SIDES = 1.11;
 
 # A panel: its ends, its middle (the control point), its outward normal, its tangent from start to end, and its length.
 struct PavanPanel {
@@ -22,8 +69,9 @@ struct PavanPanel {
 }
 
 # What a solve gives: the lift, pressure drag and quarter-chord moment coefficients, nose up positive; the vortex
-# strength γ per unit length, anticlockwise positive (C_l is −2γ times the perimeter); and `cp`, the pressure
-# coefficient at each panel's middle, f64s. pavan_panel_solution_init first, and pavan_panel_solution_drop at the end.
+# strength γ per unit length, anticlockwise positive; and `cp`, the pressure coefficient at the middle of each of the
+# caller's panels, f64s. The circulation is γ times the perimeter of the closed body, and C_l −2 times that.
+# pavan_panel_solution_init first, and pavan_panel_solution_drop at the end.
 struct PavanPanelSolution { cl: f64; cd: f64; cm: f64; gamma: f64; cp: PavanBuf; }
 
 # Makes `s` a solution with nothing in it.
@@ -64,80 +112,373 @@ fn pavan_panel_solutions_drop(solutions: *PavanBuf): i64 {
     return pavan_buf_drop(solutions);
 }
 
+# Puts at `p` the side from `from` to `to`, of any size. Its direction is found from a quarter of the points where its
+# length is past the f64s, and from 2^64 times the side below 2^-958, where an f64 has lost digits or is about to.
+fn _pavan_panel_side(p: *PavanPanel, from: *PavanPoint, to: *PavanPoint): i64 {
+    var dx: f64 = to.x - from.x;
+    var dy: f64 = to.y - from.y;
+    var length: f64 = _pavan_hypot(dx, dy);
+    var least: f64 = 0x0410000000000000;                           # 2^-958
+    p.length = length;
+    if (_pavan_is_finite(length) == 0) {
+        dx = 0.25 * to.x - 0.25 * from.x;
+        dy = 0.25 * to.y - 0.25 * from.y;
+        length = _pavan_hypot(dx, dy);
+    } elif (length < least) {
+        dx = dx * 18446744073709551616.0;                          # 2^64
+        dy = dy * 18446744073709551616.0;
+        length = _pavan_hypot(dx, dy);
+    }
+    p.start.x = from.x;
+    p.start.y = from.y;
+    p.end.x = to.x;
+    p.end.y = to.y;
+    p.center.x = _pavan_middle(from.x, to.x);
+    p.center.y = _pavan_middle(from.y, to.y);
+    p.tangent.x = dx / length;
+    p.tangent.y = dy / length;
+    p.normal.x = p.tangent.y;
+    p.normal.y = -p.tangent.x;
+    return 0;
+}
+
+# (a + b)/2, also where the sum is past the f64s.
+#must_use
+#pure
+fn _pavan_middle(a: f64, b: f64): f64 {
+    var sum: f64 = a + b;
+    if (_pavan_is_finite(sum)) { return 0.5 * sum; }
+    return 0.5 * a + 0.5 * b;
+}
+
 # Fills the buffer `out` with the PavanPanels of a section's two surfaces, buffers of PavanPoints from the leading edge
 # to the trailing edge: along the upper one from the trailing edge and back along the lower one, anticlockwise, so that
-# the normals point outward. The trailing edge stays open, a side of no length is left out, and a surface of fewer than
-# two points gives no panels. The lower surface's first point is taken to be the upper one's.
+# the normals point outward. An open trailing edge stays open here: the solver closes it. The lower surface's first
+# point is taken to be the upper one's. A side no longer than 2^-52 of the chord, the upper surface's ends apart, is
+# left out, and the next begins where it did: its direction would only be its points' rounding.
+#
+# Any longer side stays, and the Kutta condition is on the last of each surface. End each surface at its own last point,
+# then, and leave out a side that runs across the trailing edge to the other's: with one, NACA 0012 has a C_l of −0.22
+# at 0°. One point too many behind the edge may put C_l as far off, or farther.
+#
+# A surface of fewer than two points gives no panels. `out` may be the buffer of one of the surfaces, which is then
+# lost. PAVAN_ERR_OUT_OF_MEMORY leaves `out` as it was.
+#must_use
 fn pavan_panels_from_surface(out: *PavanBuf, upper: *PavanBuf, lower: *PavanBuf): i64 {
-    out.len = 0;
-    if (upper.len < 2 || lower.len < 2) { return PAVAN_ERR_NONE; }
+    if (upper.len < 2 || lower.len < 2) {
+        out.len = 0;
+        return PAVAN_ERR_NONE;
+    }
     var sides = upper.len + lower.len - 2;
-    var e = _pavan_buf_reserve(out, sides, sizeof(PavanPanel));
+    var made: PavanBuf;
+    pavan_buf_init(&made, out.owner);
+    var e = _pavan_buf_reserve(&made, sides, sizeof(PavanPanel));
     if (e != PAVAN_ERR_NONE) { return e; }
+    var nose: *PavanPoint = pavan_point_at(upper, 0);
     var from: *PavanPoint = pavan_point_at(upper, upper.len - 1);
+    var chord: PavanPanel;
+    _pavan_panel_side(&chord, nose, from);
+    var most: f64 = chord.length;                                  # 2^52 times a side left out, or 2^50 past the f64s
+    var times: f64 = 4503599627370496.0;
+    if (_pavan_is_finite(most) == 0) {
+        most = _pavan_hypot(0.25 * from.x - 0.25 * nose.x, 0.25 * from.y - 0.25 * nose.y);
+        times = 1125899906842624.0;
+        if (_pavan_is_finite(most) == 0) { most = 0.0; }
+    }
     var i = 0;
     while (i < sides) {
         var to: *PavanPoint = pavan_point_at(upper, upper.len - 2 - i);
         if (i > upper.len - 2) { to = pavan_point_at(lower, i + 2 - upper.len); }
-        var dx: f64 = to.x - from.x;
-        var dy: f64 = to.y - from.y;
-        var length: f64 = _pavan_hypot(dx, dy);
-        if (length != 0.0) {
-            var p: *PavanPanel = pavan_panel_at(out, out.len);
-            p.start.x = from.x;
-            p.start.y = from.y;
-            p.end.x = to.x;
-            p.end.y = to.y;
-            p.center.x = 0.5 * (from.x + to.x);
-            p.center.y = 0.5 * (from.y + to.y);
-            p.tangent.x = dx / length;
-            p.tangent.y = dy / length;
-            p.normal.x = p.tangent.y;
-            p.normal.y = -p.tangent.x;
-            p.length = length;
-            out.len = out.len + 1;
+        var p: *PavanPanel = pavan_panel_at(&made, made.len);
+        _pavan_panel_side(p, from, to);
+        if (!(times * p.length <= most)) {                         # a NaN is kept, for the solver to refuse
+            made.len = made.len + 1;
+            from = to;
         }
-        from = to;
         i = i + 1;
     }
+    pavan_buf_drop(out);
+    memcpy(out, &made, sizeof(PavanBuf));
     return PAVAN_ERR_NONE;
 }
 
-# (normal, tangential) velocity that a unit source on panel j makes at the middle of panel i. A unit vortex makes
-# (−tangential, normal), the source's field turned by a right angle.
+# ── the arithmetic of the influences ────────────────────────────────────────────────────────────────────────────────
+
+# The equations of a thin section are close to singular: its two surfaces' sources nearly cancel, and an error in an
+# influence grows as the thickness shrinks. The influences are therefore pairs of f64s, right to some 2^-78.
+
+# ln 2, ln 5/4, ln 3/2 and ln 7/4, each as the f64 nearest and the f64 nearest what is left.
+var _PAVAN_LN_QUARTERS: f64[8] = {
+    0.6931471805599453, 0.000000000000000023190468138462996,
+    0.22314355131420976, -0.000000000000000009091270597324799,
+    0.4054651081081644, -0.0000000000000000028811380259626426,
+    0.5596157879354227, 0.00000000000000002685492580212308
+};
+
+# atan(j/8), j = 0 to 8, the same way.
+var _PAVAN_ATAN_EIGHTHS: f64[18] = {
+    0.0, 0.0,
+    0.12435499454676144, -0.0000000000000000031253241424539383,
+    0.24497866312686414, 0.000000000000000010698755618734451,
+    0.35877067027057225, -0.000000000000000024623815582638635,
+    0.4636476090008061, 0.000000000000000022698777452961687,
+    0.5585993153435624, -0.0000000000000000054556305485916264,
+    0.6435011087932844, 0.000000000000000015834785051444286,
+    0.7188299996216245, -0.000000000000000021478388444456983,
+    0.7853981633974483, 0.00000000000000003061616997868383
+};
+
+# What is left of 1/3 and 1/5 after _PAVAN_INV_ODD's.
+const _PAVAN_THIRD_LOW = 0.00000000000000001850371707708594;
+const _PAVAN_FIFTH_LOW = -0.000000000000000011102230246251566;
+
+# What is left of π after _PAVAN_PI.
+const _PAVAN_PI_LOW = 0.00000000000000012246467991473532;
+
+# (ah + al) + (bh + bl) as a pair, to 2^-104 of the larger: fewer steps than _pavan_dd_add, whose error stays below
+# 2^-104 of a sum that cancels too.
 #must_use
-fn _pavan_panel_influence(pi: *PavanPanel, pj: *PavanPanel): (f64, f64) {
-    if (pi == pj) { return (0.5, 0.0); }
-    # The point in panel j's frame, ξ along it and η outward.
-    var dx: f64 = pi.center.x - pj.start.x;
-    var dy: f64 = pi.center.y - pj.start.y;
-    var s: f64 = pj.length;
-    var xi: f64 = _pavan_dot2(dx, pj.tangent.x, dy, pj.tangent.y);
-    var eta: f64 = _pavan_dot2(dx, pj.normal.x, dy, pj.normal.y);
-    var after: f64 = xi - s;
-    var near: f64 = after * after + eta * eta;
-    var far: f64 = xi * xi + eta * eta;
-    if (near == 0.0 || far == 0.0) {
-        #ifdef PAVAN_LOGGING
-        _pavan_warn("degenerate panel influence: a control point is on another panel's end", 0, 0);
-        #endif
-        return (0.0, 0.0);
+fn _pavan_dd_sum(ah: f64, al: f64, bh: f64, bl: f64): (f64, f64) {
+    var s: f64 = ah + bh;
+    var v: f64 = s - ah;
+    var e: f64 = ((ah - (s - v)) + (bh - v)) + (al + bl);
+    var hi: f64 = s + e;
+    var lo: f64 = e - (hi - s);
+    return (hi, lo);
+}
+
+# a b + c d as a pair, to some 2^-103 of the larger product, for four pairs.
+#must_use
+fn _pavan_dd_dot2(ah: f64, al: f64, bh: f64, bl: f64, ch: f64, cl: f64, dh: f64, dl: f64): (f64, f64) {
+    var p: f64 = ah * bh;
+    var q: f64 = ch * dh;
+    var low: f64 = (f64_fma(ah, bh, -p) + (ah * bl + al * bh)) + (f64_fma(ch, dh, -q) + (ch * dl + cl * dh));
+    var s: f64 = p + q;
+    var v: f64 = s - p;
+    low = low + ((p - (s - v)) + (q - v));
+    var hi: f64 = s + low;
+    var lo: f64 = low - (hi - s);
+    return (hi, lo);
+}
+
+# (ah + al)/(bh + bl) as a pair, to some 2^-103.
+#must_use
+fn _pavan_dd_div(ah: f64, al: f64, bh: f64, bl: f64): (f64, f64) {
+    var q: f64 = ah / bh;
+    var r: f64 = (f64_fma(-q, bh, ah) + (al - q * bl)) / bh;
+    var hi: f64 = q + r;
+    var lo: f64 = r - (hi - q);
+    return (hi, lo);
+}
+
+# q + s q³/3 + q⁵/5 + s q⁷/7 + … as a pair, |q| ≤ 1/16: atanh q for s = 1 and atan q for s = −1. With
+# z = s q², what is left from 1/7 on is an f64. Each sum's first term is far the larger, so that no two_sum is needed.
+#must_use
+fn _pavan_dd_odd_series(qh: f64, ql: f64, s: f64): (f64, f64) {
+    var zh: f64 = qh * qh;
+    var zl: f64 = s * (f64_fma(qh, qh, -zh) + 2.0 * qh * ql);
+    zh = s * zh;
+    var tail: f64 = 0.0;
+    var k = 11;
+    while (k > 1) {
+        tail = tail * zh + _PAVAN_INV_ODD[k];
+        k = k - 1;
     }
-    # Along the panel ln(r₁/r₂)/2π, and outward the angle it is seen at over 2π.
-    var grow: f64 = s * (xi + after);
-    var along: f64 = 0.0;
-    if (f64_abs(grow) <= 0.5 * near) {
-        along = 0.5 * _pavan_log1p(grow / near);
+    tail = tail * zh;
+    var h: f64 = _PAVAN_INV_ODD[1] + tail;
+    var l: f64 = (tail - (h - _PAVAN_INV_ODD[1])) + _PAVAN_FIFTH_LOW;
+    tail = h * zh;
+    l = f64_fma(h, zh, -tail) + (h * zl + l * zh);
+    h = _PAVAN_INV_ODD[0] + tail;
+    l = (tail - (h - _PAVAN_INV_ODD[0])) + (l + _PAVAN_THIRD_LOW);
+    # 1/3 + z/5 + …, times z and times q, and q itself.
+    tail = h * zh;
+    l = f64_fma(h, zh, -tail) + (h * zl + l * zh);
+    h = tail * qh;
+    l = f64_fma(tail, qh, -h) + (tail * ql + l * qh);
+    var hi: f64 = qh + h;
+    var lo: f64 = (h - (hi - qh)) + (l + ql);
+    return (hi, lo);
+}
+
+# ln(a/b)/2 as a pair, for pairs a and b > 0 whose quotient is an f64: with c the multiple of a quarter of a power of
+# two nearest a/b, ½ ln c + atanh((a − c b)/(a + c b)).
+#must_use
+fn _pavan_dd_half_ln_ratio(ah: f64, al: f64, bh: f64, bl: f64): (f64, f64) {
+    var quotient: f64 = ah / bh;
+    var near = load64(&quotient) + 0x0002000000000000;
+    var c: f64 = 0.0;
+    store64(&c, near & 0xFFFC000000000000);
+    var p: f64 = bh * c;
+    var pl: f64 = f64_fma(bh, c, -p) + bl * c;
+    var dh, dl = _pavan_dd_sum(ah, al, -p, -pl);
+    var sh, sl = _pavan_dd_sum(ah, al, p, pl);
+    dh, dl = _pavan_dd_div(dh, dl, sh, sl);
+    dh, dl = _pavan_dd_odd_series(dh, dl, 1.0);
+    var quarter = 2 * ((near >> 50) & 3);
+    if (quarter != 0) {
+        dh, dl = _pavan_dd_sum(0.5 * _PAVAN_LN_QUARTERS[quarter], 0.5 * _PAVAN_LN_QUARTERS[quarter + 1], dh, dl);
+    }
+    if (near >> 52 != 1023) {
+        var power: f64 = 0.5 * f64_from((near >> 52) - 1023);
+        p = power * _PAVAN_LN_QUARTERS[0];
+        pl = f64_fma(power, _PAVAN_LN_QUARTERS[0], -p) + power * _PAVAN_LN_QUARTERS[1];
+        return _pavan_dd_sum(p, pl, dh, dl);
+    }
+    return (dh, dl);
+}
+
+# The angle of (x, y), pairs that are not both 0, as a pair in [−π, π]: with n/d the smaller of |x| and |y| over the
+# larger and c the eighth nearest it, atan(n/d) = atan c + atan((n − c d)/(d + c n)).
+#must_use
+fn _pavan_dd_angle(yh: f64, yl: f64, xh: f64, xl: f64): (f64, f64) {
+    var nh: f64 = yh;
+    var nl: f64 = yl;
+    var dh: f64 = xh;
+    var dl: f64 = xl;
+    if (yh < 0.0) {
+        nh = -yh;
+        nl = -yl;
+    }
+    if (xh < 0.0) {
+        dh = -xh;
+        dl = -xl;
+    }
+    var steep = nh > dh;
+    if (steep) {
+        var h: f64 = nh;
+        var l: f64 = nl;
+        nh = dh;
+        nl = dl;
+        dh = h;
+        dl = l;
+    }
+    var eighths = f64_to(8.0 * (nh / dh) + 0.5);
+    if (eighths > 0) {
+        var c: f64 = 0.125 * f64_from(eighths);
+        var p: f64 = c * dh;
+        var pl: f64 = f64_fma(c, dh, -p) + c * dl;
+        var q: f64 = c * nh;
+        var ql: f64 = f64_fma(c, nh, -q) + c * nl;
+        nh, nl = _pavan_dd_sum(nh, nl, -p, -pl);
+        dh, dl = _pavan_dd_sum(dh, dl, q, ql);
+    }
+    nh, nl = _pavan_dd_div(nh, nl, dh, dl);
+    nh, nl = _pavan_dd_odd_series(nh, nl, -1.0);
+    if (eighths > 0) {
+        nh, nl = _pavan_dd_sum(_PAVAN_ATAN_EIGHTHS[2 * eighths], _PAVAN_ATAN_EIGHTHS[2 * eighths + 1], nh, nl);
+    }
+    if (steep) { nh, nl = _pavan_dd_sum(0.5 * _PAVAN_PI, 0.5 * _PAVAN_PI_LOW, -nh, -nl); }
+    if (xh < 0.0) { nh, nl = _pavan_dd_sum(_PAVAN_PI, _PAVAN_PI_LOW, -nh, -nl); }
+    if (yh < 0.0) { return (-nh, -nl); }
+    return (nh, nl);
+}
+
+# The stream's direction as pairs at `out`: cos α and what is left of it, then sin α and what is left of it. The
+# smaller of the two is the f64 nearest, and the larger the pair that makes the length 1, c − (c² + s² − 1)/(2c).
+# So the stream is off by a turn, about as small as what α's own rounding makes, and not in its speed: on a thin
+# section at a small angle little else moves a pressure near 0, and the rounding of the cosine alone would show.
+fn _pavan_dd_direction(out: *f64, alpha: f64): i64 {
+    var s, c = _pavan_sin_cos(alpha);
+    var h, l = _pavan_dd_dot2(c, 0.0, c, 0.0, s, 0.0, s, 0.0);
+    var over: f64 = 0.5 * ((h - 1.0) + l);
+    out[0] = c;
+    out[1] = 0.0;
+    out[2] = s;
+    out[3] = 0.0;
+    if (f64_abs(s) > f64_abs(c)) {
+        out[3] = -over / s;
     } else {
-        along = 0.5 * _pavan_ln(far / near);
+        out[1] = -over / c;
     }
-    var angle: f64 = _pavan_atan2(eta * s, xi * after + eta * eta);
+    return 0;
+}
+
+# ── the discrete equations ──────────────────────────────────────────────────────────────────────────────────────────
+
+# What the solver keeps of a panel, each number a pair of f64s, high and low: its ends, twice its middle, the way from
+# start to end, and its unit tangent. The outward normal is (tangent y, −tangent x).
+struct PavanPanelFrame {
+    start_x: f64; start_xl: f64; start_y: f64; start_yl: f64;
+    end_x: f64; end_xl: f64; end_y: f64; end_yl: f64;
+    mid_x: f64; mid_xl: f64; mid_y: f64; mid_yl: f64;
+    way_x: f64; way_xl: f64; way_y: f64; way_yl: f64;
+    tan_x: f64; tan_xl: f64; tan_y: f64; tan_yl: f64;
+}
+
+# Frame i of those at `frames`.
+#must_use
+fn _pavan_panel_frame_at(frames, i): *PavanPanelFrame {
+    return frames + sizeof(PavanPanelFrame) * i;
+}
+
+# Fills in the rest of a frame whose ends are set.
+fn _pavan_panel_frame(f: *PavanPanelFrame): i64 {
+    var h, l = _pavan_dd_add(f.start_x, f.start_xl, f.end_x, f.end_xl);
+    f.mid_x = h;
+    f.mid_xl = l;
+    h, l = _pavan_dd_add(f.start_y, f.start_yl, f.end_y, f.end_yl);
+    f.mid_y = h;
+    f.mid_yl = l;
+    var xh, xl = _pavan_dd_add(f.end_x, f.end_xl, -f.start_x, -f.start_xl);
+    f.way_x = xh;
+    f.way_xl = xl;
+    var yh, yl = _pavan_dd_add(f.end_y, f.end_yl, -f.start_y, -f.start_yl);
+    f.way_y = yh;
+    f.way_yl = yl;
+    # 1/√(x² + y²): a first value r, and r + ½ r (1 − r² (x² + y²)).
+    var sh, sl = _pavan_dd_mul(xh, xl, xh, xl);
+    h, l = _pavan_dd_mul(yh, yl, yh, yl);
+    sh, sl = _pavan_dd_add(sh, sl, h, l);
+    var r: f64 = 1.0 / f64_sqrt(sh);
+    var rr, rl = _pavan_two_prod(r, r);
+    h, l = _pavan_dd_mul(sh, sl, rr, rl);
+    h, l = _pavan_dd_add(1.0, 0.0, -h, -l);
+    h, l = _pavan_two_sum(r, 0.5 * r * h);
+    xh, xl = _pavan_dd_mul(xh, xl, h, l);
+    f.tan_x = xh;
+    f.tan_xl = xl;
+    yh, yl = _pavan_dd_mul(yh, yl, h, l);
+    f.tan_y = yh;
+    f.tan_yl = yl;
+    return 0;
+}
+
+# 2π times the normal and the tangential velocity that a unit source on panel j makes at the middle of panel i, another
+# one, as two pairs at `out`. A unit vortex makes (−tangential, normal), the source's field turned by a right angle.
+# Returns 1, or 0 when that middle is on an end of panel j, where they are infinite: `touch` is the square of twice the
+# distance at which the two are one point.
+#must_use
+fn _pavan_panel_influence(out: *f64, i: *PavanPanelFrame, j: *PavanPanelFrame, touch: f64): i64 {
+    # Twice the way from panel j's ends to the middle.
+    var ax, axl = _pavan_dd_sum(i.mid_x, i.mid_xl, -2.0 * j.start_x, -2.0 * j.start_xl);
+    var ay, ayl = _pavan_dd_sum(i.mid_y, i.mid_yl, -2.0 * j.start_y, -2.0 * j.start_yl);
+    var bx, bxl = _pavan_dd_sum(i.mid_x, i.mid_xl, -2.0 * j.end_x, -2.0 * j.end_xl);
+    var by, byl = _pavan_dd_sum(i.mid_y, i.mid_yl, -2.0 * j.end_y, -2.0 * j.end_yl);
+    var far, farl = _pavan_dd_dot2(ax, axl, ax, axl, ay, ayl, ay, ayl);
+    var near, nearl = _pavan_dd_dot2(bx, bxl, bx, bxl, by, byl, by, byl);
+    if (!(far > touch && near > touch)) { return 0; }
+    # Along the panel ln(far/near)/2, and outward the angle that it is seen at.
+    var u, ul = _pavan_dd_half_ln_ratio(far, farl, near, nearl);
+    var sh, sl = _pavan_dd_dot2(ay, ayl, bx, bxl, -ax, -axl, by, byl);
+    var ch, cl = _pavan_dd_dot2(ax, axl, bx, bxl, ay, ayl, by, byl);
+    var v, vl = _pavan_dd_angle(sh, sl, ch, cl);
     # Turned by the angle between the two panels.
-    var c: f64 = _pavan_dot2(pj.tangent.x, pi.tangent.x, pj.tangent.y, pi.tangent.y);
-    var d: f64 = _pavan_dot2(pj.tangent.y, pi.tangent.x, -pj.tangent.x, pi.tangent.y);
-    var normal: f64 = _pavan_dot2(angle, c, -along, d);
-    var tangential: f64 = _pavan_dot2(along, c, angle, d);
-    return (normal * _PAVAN_INV_TAU, tangential * _PAVAN_INV_TAU);
+    ch, cl = _pavan_dd_dot2(j.tan_x, j.tan_xl, i.tan_x, i.tan_xl, j.tan_y, j.tan_yl, i.tan_y, i.tan_yl);
+    sh, sl = _pavan_dd_dot2(j.tan_y, j.tan_yl, i.tan_x, i.tan_xl, -j.tan_x, -j.tan_xl, i.tan_y, i.tan_yl);
+    var h, l = _pavan_dd_dot2(v, vl, ch, cl, -u, -ul, sh, sl);
+    out[0] = h;
+    out[1] = l;
+    h, l = _pavan_dd_dot2(u, ul, ch, cl, v, vl, sh, sl);
+    out[2] = h;
+    out[3] = l;
+    return 1;
+}
+
+# The length of the way between a panel's ends.
+#must_use
+fn _pavan_panel_way(p: *PavanPanel): f64 {
+    return _pavan_hypot(p.end.x - p.start.x, p.end.y - p.start.y);
 }
 
 # PAVAN_ERR_NONE for panels that enclose a body, or why they do not.
@@ -156,15 +497,28 @@ fn _pavan_panels_check(panels: *PavanBuf, err: *PavanError): i64 {
     var last: *PavanPanel = pavan_panel_at(panels, n - 1);
     var area: f64 = _pavan_dot2(last.end.x, first.start.y, -first.start.x, last.end.y);
     var perimeter: f64 = 0.0;
+    var point = -1;
     var i = 0;
     while (i < n) {
         var p: *PavanPanel = pavan_panel_at(panels, i);
+        if (_pavan_all_finite(p, sizeof(PavanPanel) / 8) == 0) {
+            return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY, "panel {i} has a number that is not finite",
+              i, 0, 0, 0);
+        }
+        var length: f64 = _pavan_panel_way(p);
+        if (length == 0.0) { point = i; }
         area = area + _pavan_dot2(p.start.x, p.end.y, -p.end.x, p.start.y);
-        perimeter = perimeter + p.length;
+        perimeter = perimeter + length;
         i = i + 1;
     }
-    if (_pavan_is_finite(perimeter) == 0 || _pavan_is_finite(area) == 0) {
-        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "panel geometry contains non-finite coordinates");
+    var tiny: f64 = _PAVAN_LEAST_PERIMETER;
+    var huge: f64 = _PAVAN_MOST_PERIMETER;
+    if (perimeter < tiny || perimeter > huge) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY,
+          "a body of perimeter {} is out of range; scale its chord to 1", load64(&perimeter), 0, 0, 0);
+    }
+    if (point >= 0) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY, "panel {i} has no length", point, 0, 0, 0);
     }
     # A body's area is of the order of its thickness times its chord; a flat plate cannot carry these sources.
     if (f64_abs(area) < 0.000000001 * perimeter * perimeter) {
@@ -172,125 +526,491 @@ fn _pavan_panels_check(panels: *PavanBuf, err: *PavanError): i64 {
     }
     if (area < 0.0) {
         return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY,
-          "panels run clockwise (normals point inward); build them with pavan_panels_from_surface(upper, lower)");
+          "panels run clockwise, normals inward; build them with pavan_panels_from_surface(&panels, &upper, &lower)");
     }
     return PAVAN_ERR_NONE;
 }
 
-# Fills the system's matrix. Rows and columns 0 to n − 1 are the panels' normal velocities and sources, column n the
-# vortex, and row n the Kutta condition, the first and last panels' tangential speeds adding up to 0. Behind the matrix,
-# `tangential` takes the n × n tangential velocities and `swirl` each panel's from the unit vortex.
-fn _pavan_panel_matrix(s: *PavanSystem, panels: *PavanBuf, tangential: *f64, swirl: *f64): i64 {
+# The number of panels that close the base between the last panel's end and the first one's start: so many that, spaced
+# by cosine, those at the base's corners are no longer than the shorter of the sides there, and at most as many as the
+# body has. None, and _pavan_panel_close closes it, for sides unlike each other by more than _PAVAN_EVEN_SIDES, or a gap
+# shorter than _PAVAN_SHORT_GAP times the shorter: sides so long say nothing about the flow round a base, and the stream
+# would find its way through one that a panel or two make.
+#must_use
+fn _pavan_panels_base(panels: *PavanBuf): i64 {
     var n = panels.len;
-    var a: *f64 = s.cells;
+    var first: *PavanPanel = pavan_panel_at(panels, 0);
+    var last: *PavanPanel = pavan_panel_at(panels, n - 1);
+    var gap: f64 = _pavan_hypot(first.start.x - last.end.x, first.start.y - last.end.y);
+    var least: f64 = _pavan_min(_pavan_panel_way(first), _pavan_panel_way(last));
+    var most: f64 = _pavan_max(_pavan_panel_way(first), _pavan_panel_way(last));
+    if (gap < _PAVAN_SHORT_GAP * least || most > _PAVAN_EVEN_SIDES * least) { return 0; }
+    var count: f64 = _PAVAN_HALF_PI * f64_sqrt(gap / least);
+    if (!(count < f64_from(n))) { return n; }
+    return f64_to(f64_ceil(count));
+}
+
+# The first or the last panel, where the way from the last one's end to the first one's start goes back over at least
+# half of it, to within 2^-30: a point too many behind the trailing edge, which is no gap. −1 for a gap across the
+# edge, for none, and for one over less of that side, such as its points' rounding: closing it makes the side shorter.
+#must_use
+fn _pavan_panels_fold(panels: *PavanBuf): i64 {
+    var n = panels.len;
+    var first: *PavanPanel = pavan_panel_at(panels, 0);
+    var last: *PavanPanel = pavan_panel_at(panels, n - 1);
+    var gx: f64 = first.start.x - last.end.x;
+    var gy: f64 = first.start.y - last.end.y;
+    var i = n - 1;
+    while (i >= 0) {
+        var p: *PavanPanel = pavan_panel_at(panels, i);
+        var x: f64 = p.end.x - p.start.x;
+        var y: f64 = p.end.y - p.start.y;
+        var along: f64 = gx * x + gy * y;
+        if (-along >= 0.5 * (x * x + y * y)
+          && f64_abs(gx * y - gy * x) <= 0.000000000931322574615478515625 * -along) { return i; }
+        i = i - (n - 1);
+    }
+    return -1;
+}
+
+# The equations of a body: its own n panels, and the `all` with the base's behind them. The system's rows and columns
+# 0 to all − 1 are the panels' normal velocities and their sources, the last column the vortex, and the last row the
+# Kutta condition: the tangential speeds on the body's first and last panels add up to 0. The unknowns are the strengths
+# over 2π. `along` holds the all × all tangential velocities, and `swirl` each panel's from the unit vortex. Of each
+# list the one that ends in _low holds the low halves, and all of them are the system's spare bytes. `gap` is what the
+# trailing edge was open by.
+struct PavanPanelEquations {
+    n;
+    all;
+    gap: f64;
+    system: PavanSystem;
+    frames;
+    low: *f64;
+    along: *f64;
+    along_low: *f64;
+    swirl: *f64;
+    swirl_low: *f64;
+    b: *f64;
+    b_low: *f64;
+    x: *f64;
+    x_low: *f64;
+}
+
+# The system inside `q`.
+#must_use
+fn _pavan_panel_system(q: *PavanPanelEquations): *PavanSystem {
+    var p = q;
+    return p + offsetof(PavanPanelEquations, system);
+}
+
+# Makes room for the equations of n panels and `base` more, and fills in the frames. PAVAN_ERR_OUT_OF_MEMORY when there
+# is none.
+#must_use
+fn _pavan_panel_equations_init(q: *PavanPanelEquations, panels: *PavanBuf, base): i64 {
+    var n = panels.len;
+    var all = n + base;
+    var rows = all + 1;
+    q.n = n;
+    q.all = all;
+    var s: *PavanSystem = _pavan_panel_system(q);
+    var e = _pavan_system_init(s, rows, sizeof(PavanPanelFrame) * all + 8 * (rows * rows + 2 * all * all + 6 * rows));
+    if (e != PAVAN_ERR_NONE) { return e; }
+    q.low = s.extra;
+    q.along = q.low + rows * rows;
+    q.along_low = q.along + all * all;
+    q.swirl = q.along_low + all * all;
+    q.swirl_low = q.swirl + rows;
+    q.b = q.swirl_low + rows;
+    q.b_low = q.b + rows;
+    q.x = q.b_low + rows;
+    q.x_low = q.x + rows;
+    q.frames = q.x_low + rows;
+    _pavan_panel_frames(q, panels, 4);
+    return PAVAN_ERR_NONE;
+}
+
+# Fills in the frames of the body's panels, and of the base's; without one the gap, if any, is taken off the thickness
+# by _pavan_panel_close with `squares`.
+fn _pavan_panel_frames(q: *PavanPanelEquations, panels: *PavanBuf, squares): i64 {
+    var n = q.n;
+    var base = q.all - n;
+    memset(q.frames, 0, sizeof(PavanPanelFrame) * q.all);
     var i = 0;
     while (i < n) {
-        var row: *f64 = a + (n + 1) * i;
-        var along: *f64 = tangential + n * i;
+        var p: *PavanPanel = pavan_panel_at(panels, i);
+        var f: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, i);
+        f.start_x = p.start.x;
+        f.start_y = p.start.y;
+        f.end_x = p.end.x;
+        f.end_y = p.end.y;
+        _pavan_panel_frame(f);
+        i = i + 1;
+    }
+    var first: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, 0);
+    var last: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, n - 1);
+    q.gap = _pavan_hypot(first.start_x - last.end_x, first.start_y - last.end_y);
+    if (base > 0) {
+        _pavan_panel_base_frames(q, base);
+    } elif (q.gap > 0.0) {
+        _pavan_panel_close(q, squares);
+    }
+    return 0;
+}
+
+# A panel's length as a pair.
+#must_use
+fn _pavan_panel_length(f: *PavanPanelFrame): (f64, f64) {
+    return _pavan_dd_dot2(f.way_x, f.way_xl, f.tan_x, f.tan_xl, f.way_y, f.way_yl, f.tan_y, f.tan_yl);
+}
+
+# Closes the gap of a body without a base: every point moves toward the other surface by a share of half the gap, all of
+# it at the trailing edge, where the two surfaces meet in its middle, and 1 − 2s/S to the power 2^squares of it after
+# the way s of the whole way S round the body, from either end. With 4 squares, the power 16, that is 0.12 an eighth of
+# the chord from the edge, and at the nose 0.
+fn _pavan_panel_close(q: *PavanPanelEquations, squares): i64 {
+    var n = q.n;
+    var first: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, 0);
+    var last: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, n - 1);
+    var half: f64[4];
+    var hx, hxl = _pavan_two_sum(0.5 * first.start_x, -0.5 * last.end_x);
+    var hy, hyl = _pavan_two_sum(0.5 * first.start_y, -0.5 * last.end_y);
+    half[0] = hx;
+    half[1] = hxl;
+    half[2] = hy;
+    half[3] = hyl;
+    var all: f64 = 0.0;
+    var all_l: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var h, l = _pavan_panel_length(_pavan_panel_frame_at(q.frames, i));
+        all, all_l = _pavan_dd_add(all, all_l, h, l);
+        i = i + 1;
+    }
+    var way: f64 = 0.0;
+    var way_l: f64 = 0.0;
+    var share: f64 = 1.0;
+    var share_l: f64 = 0.0;
+    i = 0;
+    while (i < n) {
+        var f: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, i);
+        var h, l = _pavan_panel_length(f);
+        way, way_l = _pavan_dd_add(way, way_l, h, l);
+        var ends = f;
+        _pavan_panel_shift(ends + offsetof(PavanPanelFrame, start_x), share, share_l, &half);
+        h, l = _pavan_dd_div(-2.0 * way, -2.0 * way_l, all, all_l);
+        h, l = _pavan_dd_add(1.0, 0.0, h, l);
+        var side: f64 = 1.0;
+        if (h < 0.0) { side = -1.0; }
+        var k = 0;
+        while (k < squares) {
+            h, l = _pavan_dd_mul(h, l, h, l);
+            k = k + 1;
+        }
+        share = side * h;
+        share_l = side * l;
+        _pavan_panel_shift(ends + offsetof(PavanPanelFrame, end_x), share, share_l, &half);
+        _pavan_panel_frame(f);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Moves the point at `p`, two pairs whose low halves are 0, by −s times the two pairs at `by`.
+fn _pavan_panel_shift(p: *f64, s: f64, sl: f64, by: *f64): i64 {
+    var h, l = _pavan_dd_mul(s, sl, by[0], by[1]);
+    h, l = _pavan_dd_add(p[0], 0.0, -h, -l);
+    p[0] = h;
+    p[1] = l;
+    h, l = _pavan_dd_mul(s, sl, by[2], by[3]);
+    h, l = _pavan_dd_add(p[2], 0.0, -h, -l);
+    p[2] = h;
+    p[3] = l;
+    return 0;
+}
+
+# The frames of the base's panels, from the last panel's end to the first one's start: corner k of `base` is the
+# fraction sin²(πk/(2 base)) of the way, taken from the nearer end.
+fn _pavan_panel_base_frames(q: *PavanPanelEquations, base): i64 {
+    var from: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, q.n - 1);
+    var to: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, 0);
+    var wx, wxl = _pavan_two_sum(to.start_x, -from.end_x);
+    var wy, wyl = _pavan_two_sum(to.start_y, -from.end_y);
+    var before: *PavanPanelFrame = from;
+    var k = 1;
+    while (k <= base) {
+        var f: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, q.n + k - 1);
+        f.start_x = before.end_x;
+        f.start_xl = before.end_xl;
+        f.start_y = before.end_y;
+        f.start_yl = before.end_yl;
+        var ox: f64 = from.end_x;
+        var oy: f64 = from.end_y;
+        var steps = k;
+        if (2 * k > base) {
+            ox = to.start_x;
+            oy = to.start_y;
+            steps = k - base;
+        }
+        var s: f64 = _pavan_sin(_PAVAN_HALF_PI * f64_from(steps) / f64_from(base));
+        var part, partl = _pavan_two_prod(s, f64_abs(s));
+        var h, l = _pavan_dd_mul(wx, wxl, part, partl);
+        h, l = _pavan_dd_add(ox, 0.0, h, l);
+        f.end_x = h;
+        f.end_xl = l;
+        h, l = _pavan_dd_mul(wy, wyl, part, partl);
+        h, l = _pavan_dd_add(oy, 0.0, h, l);
+        f.end_y = h;
+        f.end_yl = l;
+        _pavan_panel_frame(f);
+        before = f;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# On which side of the line through a panel the point (x, y) is, two pairs: 1 to its left, −1 to its right, and 0 on
+# it, or so near it that the pairs cannot tell: 2^-90 of the way there, and 2^-102 of the way to the origin, which is
+# what a corner that the solver made is rounded by. Most points are so far from it that f64s can.
+#must_use
+fn _pavan_panel_left(f: *PavanPanelFrame, x: f64, xl: f64, y: f64, yl: f64): i64 {
+    var h: f64 = f.way_x * (y - f.start_y) - f.way_y * (x - f.start_x);
+    var far: f64 = f64_abs(f.way_x) * (f64_abs(y) + f64_abs(f.start_y))
+    + f64_abs(f.way_y) * (f64_abs(x) + f64_abs(f.start_x));
+    if (f64_abs(h) <= 0.000000000000003552713678800501 * far) {                                      # 2^-48
+        var ax, axl = _pavan_dd_sum(x, xl, -f.start_x, -f.start_xl);
+        var ay, ayl = _pavan_dd_sum(y, yl, -f.start_y, -f.start_yl);
+        var g, l = _pavan_dd_dot2(f.way_x, f.way_xl, ay, ayl, -f.way_y, -f.way_yl, ax, axl);
+        var near: f64 = 0.0000000000000000000000000008077935669463161
+        * (f64_abs(f.way_x * ay) + f64_abs(f.way_y * ax));                                         # 2^-90
+        if (f64_abs(g) <= near + 0.00000000000000000000000000000019721522630525295 * far) { return 0; }
+        h = g;
+    }
+    if (h > 0.0) { return 1; }
+    return -1;
+}
+
+# 1 when two panels, neighbours round the body, lie on one line, the second back over the first.
+#must_use
+fn _pavan_panel_folds(f: *PavanPanelFrame, o: *PavanPanelFrame): i64 {
+    if (f.way_x * o.way_x + f.way_y * o.way_y >= 0.0) { return 0; }
+    return _pavan_panel_left(f, o.start_x, o.start_xl, o.start_y, o.start_yl) == 0
+    && _pavan_panel_left(f, o.end_x, o.end_xl, o.end_y, o.end_yl) == 0;
+}
+
+# 1 when the first panel's start is on the panel `f`, its ends included.
+#must_use
+fn _pavan_panel_meets(f: *PavanPanelFrame, first: *PavanPanelFrame): i64 {
+    if (_pavan_panel_left(f, first.start_x, first.start_xl, first.start_y, first.start_yl) != 0) { return 0; }
+    var ax: f64 = (first.start_x - f.start_x) + (first.start_xl - f.start_xl);
+    var ay: f64 = (first.start_y - f.start_y) + (first.start_yl - f.start_yl);
+    var bx: f64 = (first.start_x - f.end_x) + (first.start_xl - f.end_xl);
+    var by: f64 = (first.start_y - f.end_y) + (first.start_yl - f.end_yl);
+    return ax * bx + ay * by <= 0.0;
+}
+
+# Returns −1, or all · i + j for two panels i < j that no body has: two that cross, each with the other's ends on its
+# two sides, or two neighbours of which one runs back over the other. The base's own are on one line. all · i + i where
+# a trailing edge whose gap is taken off the thickness is on panel i.
+#must_use
+fn _pavan_panel_crossing(q: *PavanPanelEquations): i64 {
+    var all = q.all;
+    var i = 0;
+    while (i < q.n) {
+        var f: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, i);
+        var j = i + 1;
+        while (j < all) {
+            var o: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, j);
+            if (j == i + 1 || j - i == all - 1) {
+                if (_pavan_panel_folds(f, o)) { return all * i + j; }
+            } elif (_pavan_panel_left(f, o.start_x, o.start_xl, o.start_y, o.start_yl)
+              * _pavan_panel_left(f, o.end_x, o.end_xl, o.end_y, o.end_yl) < 0) {
+                if (_pavan_panel_left(o, f.start_x, f.start_xl, f.start_y, f.start_yl)
+                  * _pavan_panel_left(o, f.end_x, f.end_xl, f.end_y, f.end_yl) < 0) { return all * i + j; }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if (q.gap > 0.0 && all == q.n) {
+        i = 1;
+        while (i < all - 1) {
+            if (_pavan_panel_meets(_pavan_panel_frame_at(q.frames, i), _pavan_panel_frame_at(q.frames, 0))) {
+                return all * i + i;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+# Fills in the matrix, `along` and `swirl`. Returns −1, or all · i + j when the middle of panel i is on an end of j.
+#must_use
+fn _pavan_panel_matrix(q: *PavanPanelEquations): i64 {
+    var all = q.all;
+    var rows = all + 1;
+    var cells: *f64 = _pavan_panel_system(q).cells;
+    var point: f64 = _PAVAN_TOUCH;
+    var corner: f64 = _pavan_max(point, 0.000000000000000000000000000012621774483536189 * q.gap * q.gap);
+    var one: f64[4];
+    var i = 0;
+    while (i < all) {
+        var here: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, i);
+        var row: *f64 = cells + rows * i;
+        var row_low: *f64 = q.low + rows * i;
+        var along: *f64 = q.along + all * i;
+        var along_low: *f64 = q.along_low + all * i;
         var nh: f64 = 0.0;
         var nl: f64 = 0.0;
         var th: f64 = 0.0;
         var tl: f64 = 0.0;
         var j = 0;
-        while (j < n) {
-            var normal, tangent = _pavan_panel_influence(pavan_panel_at(panels, i), pavan_panel_at(panels, j));
-            row[j] = normal;
-            along[j] = tangent;
-            var h, e = _pavan_two_sum(nh, normal);
+        while (j < all) {
+            var touch: f64 = point;
+            if (all == q.n || i >= q.n || j >= q.n) { touch = corner; }
+            if (i == j) {
+                one[0] = _PAVAN_PI;
+                one[1] = _PAVAN_PI_LOW;
+                one[2] = 0.0;
+                one[3] = 0.0;
+            } elif (_pavan_panel_influence(&one, here, _pavan_panel_frame_at(q.frames, j), touch) == 0) {
+                return all * i + j;
+            }
+            row[j] = one[0];
+            row_low[j] = one[1];
+            along[j] = one[2];
+            along_low[j] = one[3];
+            var h, e = _pavan_two_sum(nh, one[0]);
             nh = h;
-            nl = nl + e;
-            h, e = _pavan_two_sum(th, tangent);
+            nl = nl + (e + one[1]);
+            h, e = _pavan_two_sum(th, one[2]);
             th = h;
-            tl = tl + e;
+            tl = tl + (e + one[3]);
             j = j + 1;
         }
-        row[n] = -(th + tl);
-        swirl[i] = nh + nl;
+        var g, r = _pavan_two_sum(-th, -tl);
+        row[all] = g;
+        row_low[all] = r;
+        g, r = _pavan_two_sum(nh, nl);
+        q.swirl[i] = g;
+        q.swirl_low[i] = r;
         i = i + 1;
     }
-    var kutta: *f64 = a + (n + 1) * n;
-    var end: *f64 = tangential + n * (n - 1);
+    var kutta: *f64 = cells + rows * all;
+    var kutta_low: *f64 = q.low + rows * all;
+    var end = all * (q.n - 1);
     var k = 0;
-    while (k < n) {
-        kutta[k] = tangential[k] + end[k];
+    while (k < all) {
+        var h, l = _pavan_dd_add(q.along[k], q.along_low[k], q.along[end + k], q.along_low[end + k]);
+        kutta[k] = h;
+        kutta_low[k] = l;
         k = k + 1;
     }
-    kutta[n] = swirl[0] + swirl[n - 1];
-    return 0;
+    var h, l = _pavan_dd_add(q.swirl[0], q.swirl_low[0], q.swirl[q.n - 1], q.swirl_low[q.n - 1]);
+    kutta[all] = h;
+    kutta_low[all] = l;
+    return -1;
 }
 
-# Puts at `out` the solution for one angle of attack, its `cp` having room for the n values. `b` and `x` are n + 1 f64s
-# of scratch each. Returns 1, or 0 when the system has no finite solution.
+# Puts at `out` the solution for one angle of attack, its `cp` having room for the n values. Returns 1, or 0 when the
+# system has no finite solution.
 #must_use
-fn _pavan_panel_angle(out: *PavanPanelSolution, s: *PavanSystem, panels: *PavanBuf, alpha: f64, tangential: *f64,
-  swirl: *f64, b: *f64, x: *f64): i64 {
-    var n = panels.len;
-    var sin_a, cos_a = _pavan_sin_cos(alpha);
+fn _pavan_panel_angle(out: *PavanPanelSolution, q: *PavanPanelEquations, alpha: f64): i64 {
+    var n = q.n;
+    var all = q.all;
+    var way: f64[4];
+    _pavan_dd_direction(&way, alpha);
+    var cos_a: f64 = way[0];
+    var cos_l: f64 = way[1];
+    var sin_a: f64 = way[2];
+    var sin_l: f64 = way[3];
     var i = 0;
-    while (i < n) {
-        var p: *PavanPanel = pavan_panel_at(panels, i);
-        b[i] = -_pavan_dot2(cos_a, p.normal.x, sin_a, p.normal.y);
+    while (i < all) {
+        var f: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, i);
+        var h, l = _pavan_dd_dot2(-cos_a, -cos_l, f.tan_y, f.tan_yl, sin_a, sin_l, f.tan_x, f.tan_xl);
+        q.b[i] = h;
+        q.b_low[i] = l;
         i = i + 1;
     }
-    var first: *PavanPanel = pavan_panel_at(panels, 0);
-    var last: *PavanPanel = pavan_panel_at(panels, n - 1);
-    b[n] = -_pavan_dot2(cos_a, first.tangent.x + last.tangent.x, sin_a, first.tangent.y + last.tangent.y);
-    if (_pavan_system_solve(s, b, x) == 0) { return 0; }
-    var gamma: f64 = x[n];
+    var first: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, 0);
+    var last: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, n - 1);
+    var xh, xl = _pavan_dd_add(first.tan_x, first.tan_xl, last.tan_x, last.tan_xl);
+    var yh, yl = _pavan_dd_add(first.tan_y, first.tan_yl, last.tan_y, last.tan_yl);
+    xh, xl = _pavan_dd_dot2(-cos_a, -cos_l, xh, xl, -sin_a, -sin_l, yh, yl);
+    q.b[all] = xh;
+    q.b_low[all] = xl;
+    if (_pavan_system_solve_pairs(_pavan_panel_system(q), q.low, q.b, q.b_low, q.x, q.x_low) == 0) { return 0; }
+    var x: *f64 = q.x;
+    var x_low: *f64 = q.x_low;
     var cp: *f64 = _pavan_buf_cells(_pavan_field(out, offsetof(PavanPanelSolution, cp)));
-    # The normal and axial force and the moment, each a pair of f64s: most of each sum cancels.
-    var nh: f64 = 0.0;
-    var nl: f64 = 0.0;
-    var ah: f64 = 0.0;
-    var al: f64 = 0.0;
+    # The pressures' drag; the way round the body; and of the strengths over 2π, times the stream, twice the moment.
+    var dh: f64 = 0.0;
+    var dl: f64 = 0.0;
+    var wh: f64 = 0.0;
+    var wl: f64 = 0.0;
     var mh: f64 = 0.0;
     var ml: f64 = 0.0;
     i = 0;
-    while (i < n) {
-        var p: *PavanPanel = pavan_panel_at(panels, i);
-        var along: *f64 = tangential + n * i;
+    while (i < all) {
+        var f: *PavanPanelFrame = _pavan_panel_frame_at(q.frames, i);
+        var along: *f64 = q.along + all * i;
+        var along_low: *f64 = q.along_low + all * i;
         # The tangential speed, and 1 − its square.
-        var vh, vl = _pavan_two_prod(cos_a, p.tangent.x);
-        var qh, ql = _pavan_two_prod(sin_a, p.tangent.y);
-        vh, vl = _pavan_dd_add(vh, vl, qh, ql);
-        qh, ql = _pavan_two_prod(gamma, swirl[i]);
-        vh, vl = _pavan_dd_add(vh, vl, qh, ql);
+        var vh, vl = _pavan_dd_dot2(cos_a, cos_l, f.tan_x, f.tan_xl, sin_a, sin_l, f.tan_y, f.tan_yl);
+        var ph, pl = _pavan_dd_mul(x[all], x_low[all], q.swirl[i], q.swirl_low[i]);
+        vh, vl = _pavan_dd_add(vh, vl, ph, pl);
         var j = 0;
-        while (j < n) {
-            qh, ql = _pavan_two_prod(x[j], along[j]);
-            var t, e = _pavan_two_sum(vh, qh);
+        while (j < all) {
+            var p: f64 = x[j] * along[j];
+            vl = vl + (f64_fma(x[j], along[j], -p) + (x[j] * along_low[j] + x_low[j] * along[j]));
+            var t, e = _pavan_two_sum(vh, p);
             vh = t;
-            vl = vl + (e + ql);
+            vl = vl + e;
             j = j + 1;
         }
+        vh, vl = _pavan_two_sum(vh, vl);
         vh, vl = _pavan_dd_mul(vh, vl, vh, vl);
-        qh, ql = _pavan_dd_add(1.0, 0.0, -vh, -vl);
-        cp[i] = qh;
-        var dx: f64 = p.end.x - p.start.x;
-        var dy: f64 = p.end.y - p.start.y;
-        vh, vl = _pavan_dd_mul(qh, ql, dx, 0.0);
-        nh, nl = _pavan_dd_add(nh, nl, vh, vl);
-        vh, vl = _pavan_dd_mul(qh, ql, -dy, 0.0);
-        ah, al = _pavan_dd_add(ah, al, vh, vl);
-        # Both forces' arms: −C_p ((x − ¼) dx + y dy).
-        vh, vl = _pavan_dd_mul(qh, ql, -_pavan_dot2(p.center.x - 0.25, dx, p.center.y, dy), 0.0);
-        mh, ml = _pavan_dd_add(mh, ml, vh, vl);
+        vh, vl = _pavan_dd_add(1.0, 0.0, -vh, -vl);
+        if (i < n) { cp[i] = vh; }
+        # −C_p times the panel's part of the body's height across the stream.
+        ph, pl = _pavan_dd_dot2(sin_a, sin_l, f.way_x, f.way_xl, -cos_a, -cos_l, f.way_y, f.way_yl);
+        ph, pl = _pavan_dd_mul(vh, vl, ph, pl);
+        dh, dl = _pavan_dd_add(dh, dl, ph, pl);
+        # The moment of source and vortex: with (x, y) twice the way from the quarter chord to the panel's middle, its
+        # length times σ (y cos α − x sin α) − γ (x cos α + y sin α).
+        var length, length_l = _pavan_panel_length(f);
+        wh, wl = _pavan_dd_add(wh, wl, length, length_l);
+        vh, vl = _pavan_dd_add(f.mid_x, f.mid_xl, -0.5, 0.0);
+        ph, pl = _pavan_dd_dot2(cos_a, cos_l, f.mid_y, f.mid_yl, -sin_a, -sin_l, vh, vl);
+        vh, vl = _pavan_dd_dot2(cos_a, cos_l, vh, vl, sin_a, sin_l, f.mid_y, f.mid_yl);
+        ph, pl = _pavan_dd_dot2(x[i], x_low[i], ph, pl, -x[all], -x_low[all], vh, vl);
+        ph, pl = _pavan_dd_mul(length, length_l, ph, pl);
+        mh, ml = _pavan_dd_add(mh, ml, ph, pl);
         i = i + 1;
     }
     out.cp.len = n;
-    out.gamma = gamma;
-    out.cl = _pavan_dot2(nh, cos_a, -ah, sin_a) + (nl * cos_a - al * sin_a);
-    out.cd = _pavan_dot2(nh, sin_a, ah, cos_a) + (nl * sin_a + al * cos_a);
-    out.cm = mh + ml;
+    var gh, gl = _pavan_dd_mul(x[all], x_low[all], 2.0 * _PAVAN_PI, 2.0 * _PAVAN_PI_LOW);
+    out.gamma = gh;
+    gh, gl = _pavan_dd_mul(gh, gl, -2.0 * wh, -2.0 * wl);
+    out.cl = gh;
+    out.cd = dh;
+    gh, gl = _pavan_dd_mul(mh, ml, -2.0 * _PAVAN_PI, -2.0 * _PAVAN_PI_LOW);
+    out.cm = gh;
     return 1;
 }
 
 # Fills the buffer `out` with the PavanPanelSolutions of `count` angles of attack (rad), f64s at `alphas`: the matrix is
-# factored once for all. pavan_panel_solutions_drop frees them.
+# factored once for all. `out` must be empty or hold PavanPanelSolutions, which are freed: records of another kind would
+# be taken for them. pavan_panel_solutions_drop frees the new ones.
 #
-# PAVAN_ERR_INVALID_GEOMETRY for fewer than 4 panels or more than PAVAN_MAX_PANELS, coordinates that are not finite, no
-# area inside, or panels that run clockwise; PAVAN_ERR_INVALID_ANGLE for an angle that is not finite;
-# PAVAN_ERR_COMPUTATION for a singular system; PAVAN_ERR_OUT_OF_MEMORY. `out` is as it was then.
+# Only the panels' ends count, and an open trailing edge is closed. PAVAN_ERR_INVALID_GEOMETRY for fewer than 4 panels
+# or more than PAVAN_MAX_PANELS, a number of a panel that is not finite, a perimeter below 2^-400 or above 2^400, a
+# panel without length, no area inside, panels that run clockwise, one that crosses another or runs back over the one
+# before it, or the middle of a panel on an end of another, where the speed is infinite. All of it holds for the body
+# with its gap closed: one point too many behind the trailing edge makes a side that the gap runs back over.
+# PAVAN_ERR_INVALID_ANGLE for an angle that is not finite; PAVAN_ERR_COMPUTATION for a singular system, or one so near
+# it that refining does not settle, as where a slit's two sides are one; PAVAN_ERR_OUT_OF_MEMORY. `out` is as it was
+# then.
+#must_use
 fn pavan_panel_solve_multi(out: *PavanBuf, panels: *PavanBuf, alphas: *f64, count, err: *PavanError): i64 {
     var e = _pavan_panels_check(panels, err);
     if (e != PAVAN_ERR_NONE) { return e; }
@@ -304,34 +1024,67 @@ fn pavan_panel_solve_multi(out: *PavanBuf, panels: *PavanBuf, alphas: *f64, coun
         k = k + 1;
     }
     var n = panels.len;
+    k = _pavan_panels_fold(panels);
+    if (k >= 0) {
+        return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY,
+          "the gap at the trailing edge, closed, runs into panel {i}", k, 0, 0, 0);
+    }
     var made: PavanBuf;
     pavan_buf_init(&made, out.owner);
-    var s: PavanSystem;
-    e = _pavan_system_init(&s, n + 1, 8 * n * n + 8 * n + 16 * (n + 1));
+    var q: PavanPanelEquations;
+    var touch = -1;
+    var cross = -1;
+    e = _pavan_panel_equations_init(&q, panels, _pavan_panels_base(panels));
     if (e == PAVAN_ERR_NONE) { e = _pavan_buf_reserve(&made, count, sizeof(PavanPanelSolution)); }
     if (e == PAVAN_ERR_NONE) {
-        var tangential: *f64 = s.extra;
-        var swirl: *f64 = tangential + n * n;
-        var b: *f64 = swirl + n;
-        _pavan_panel_matrix(&s, panels, tangential, swirl);
-        if (_pavan_system_factor(&s) == 0) { e = PAVAN_ERR_COMPUTATION; }
+        cross = _pavan_panel_crossing(&q);
+        # A tail thin beside its trailing edge may be closed through itself: take the gap off nearer the edge then.
+        k = 6;
+        while (cross >= 0 && q.gap > 0.0 && q.all == n && k <= 10) {
+            _pavan_panel_frames(&q, panels, k);
+            cross = _pavan_panel_crossing(&q);
+            k = k + 2;
+        }
+        if (cross < 0) { touch = _pavan_panel_matrix(&q); }
+        if (cross >= 0 || touch >= 0) {
+            e = PAVAN_ERR_INVALID_GEOMETRY;
+        } elif (_pavan_system_factor(_pavan_panel_system(&q)) == 0) {
+            e = PAVAN_ERR_COMPUTATION;
+        }
         while (made.len < count && e == PAVAN_ERR_NONE) {
             var one: *PavanPanelSolution = pavan_panel_solution_at(&made, made.len);
             pavan_panel_solution_init(one);
             e = _pavan_buf_reserve(_pavan_field(one, offsetof(PavanPanelSolution, cp)), n, 8);
             if (e == PAVAN_ERR_NONE) {
                 made.len = made.len + 1;
-                if (_pavan_panel_angle(one, &s, panels, alphas[made.len - 1], tangential, swirl, b, b + n + 1) == 0) {
-                    e = PAVAN_ERR_COMPUTATION;
-                }
+                if (_pavan_panel_angle(one, &q, alphas[made.len - 1]) == 0) { e = PAVAN_ERR_COMPUTATION; }
             }
         }
     }
-    _pavan_system_drop(&s);
+    _pavan_system_drop(_pavan_panel_system(&q));
     if (e != PAVAN_ERR_NONE) {
         pavan_panel_solutions_drop(&made);
         if (e == PAVAN_ERR_COMPUTATION) {
-            return _pavan_refuse(err, e, "the influence system of the panels is singular");
+            return _pavan_refuse(err, e, "the influence system of the panels is singular or too near it");
+        }
+        if (e == PAVAN_ERR_INVALID_GEOMETRY) {
+            if (cross >= 0) { touch = cross; }
+            var i = touch / q.all;
+            var j = touch % q.all;
+            if (i < n && j < n && i != j) {
+                if (cross < 0) {
+                    return _pavan_fail(err, e, "the middle of panel {i} is on an end of panel {i}", i, j, 0, 0);
+                }
+                if (j == i + 1 || j - i == q.all - 1) {
+                    return _pavan_fail(err, e, "panel {i} runs back over panel {i}", j, i, 0, 0);
+                }
+                if (q.gap > 0.0 && q.all == n) {
+                    return _pavan_fail(err, e, "panels {i} and {i} cross when the trailing edge is closed", i, j, 0, 0);
+                }
+                return _pavan_fail(err, e, "panels {i} and {i} cross", i, j, 0, 0);
+            }
+            if (i >= n) { i = j; }
+            return _pavan_fail(err, e, "the gap at the trailing edge, closed, runs into panel {i}", i, 0, 0, 0);
         }
         return _pavan_refuse(err, e, "no memory for the panel method");
     }
@@ -342,6 +1095,7 @@ fn pavan_panel_solve_multi(out: *PavanBuf, panels: *PavanBuf, alphas: *f64, coun
 
 # Puts at `out`, an initialised solution, the flow at one angle of attack (rad), and frees what it held. The errors are
 # pavan_panel_solve_multi's, and leave it as it was.
+#must_use
 fn pavan_panel_solve(out: *PavanPanelSolution, panels: *PavanBuf, alpha_rad: f64, err: *PavanError): i64 {
     var one: PavanBuf;
     pavan_buf_init(&one, 0);
@@ -357,6 +1111,7 @@ fn pavan_panel_solve(out: *PavanPanelSolution, panels: *PavanBuf, alpha_rad: f64
 # ── JSON, as serde_json writes 1.1.1's types ────────────────────────────────────────────────────────────────────────
 
 # Appends a panel's JSON.
+#must_use
 fn pavan_panel_to_json(p: *PavanPanel, out: *PavanBuf): i64 {
     var before = out.len;
     var parts = p;
@@ -371,6 +1126,7 @@ fn pavan_panel_to_json(p: *PavanPanel, out: *PavanBuf): i64 {
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_panel_from_json(panel: *PavanPanel, p, n, err: *PavanError): i64 {
     var read: PavanPanel;
     var r: PavanJson;
@@ -387,6 +1143,7 @@ fn pavan_panel_from_json(panel: *PavanPanel, p, n, err: *PavanError): i64 {
 }
 
 # Appends a solution's JSON.
+#must_use
 fn pavan_panel_solution_to_json(s: *PavanPanelSolution, out: *PavanBuf): i64 {
     var before = out.len;
     var cp = _pavan_field(s, offsetof(PavanPanelSolution, cp));
@@ -399,6 +1156,7 @@ fn pavan_panel_solution_to_json(s: *PavanPanelSolution, out: *PavanBuf): i64 {
 }
 
 # Reads one from the `n` bytes at `p` into an initialised solution, and frees what it held.
+#must_use
 fn pavan_panel_solution_from_json(solution: *PavanPanelSolution, p, n, err: *PavanError): i64 {
     var read: PavanPanelSolution;
     pavan_panel_solution_init(&read);

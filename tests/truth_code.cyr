@@ -1,5 +1,6 @@
-# truth_code.cyr — every function of pavan behind its number in scripts/oracle/exact.py, for tests/truth.cyr, which the
-# accuracy gate runs, and tests/pavan.fcyr.
+# truth_code.cyr — every function of numbers that pavan has, behind its number in scripts/oracle/exact.py, for
+# tests/truth.cyr, which the accuracy gate runs, and tests/pavan.fcyr. truth.py reads this file for the numbers that are
+# answered, `id == n`, and the pavan_ functions called for each.
 include "lib/thread.cyr"
 include "lib/pravash.cyr"
 include "src/constants_data.cyr"
@@ -25,6 +26,19 @@ include "src/panel.cyr"
 include "src/vlm.cyr"
 include "src/soorat.cyr"
 include "src/cfd.cyr"
+
+# The most points of a list that a row asks for.
+const TRUTH_MOST = 100000;
+
+# More than any count of a wing's lattice.
+const TRUTH_ANY = 0x7000000000000000;
+
+# The whole number that a row has as an f64; 0 for one that is past ±most, and for a NaN.
+#must_use
+fn truth_whole(x: f64, most): i64 {
+    if (!(f64_abs(x) <= f64_from(most))) { return 0; }
+    return f64_to(x);
+}
 
 # One-valued functions, by their numbers.
 fn truth_scalar(id, x: *f64): f64 {
@@ -97,26 +111,37 @@ fn truth_scalar(id, x: *f64): f64 {
     if (id == 104) { return pavan_stagnation_to_heat_flux(a, b, c); }
     if (id == 105) { return pavan_mach_to_stagnation_temperature(a, b); }
     if (id == 106) { return pavan_skin_friction_to_heat_flux(a, b, c, d, e); }
+    if (id == 141) { return pavan_wind_to_effective_airspeed(a, b); }
+    if (id == 142) { return pavan_static_margin(a, b); }
+    if (id == 144) {
+        if (pavan_is_turbulent(a)) { return 1.0; }
+        return 0.0;
+    }
+    if (id == 146) { return pavan_vlm_oswald_efficiency(a, b, c); }
     return _pavan_nan();
 }
 
-# What the solvers' rows build up: a section's two surfaces, and the last solutions.
+# What the solvers' rows build up: a section's two surfaces and its pressures, and the last solutions.
 var TRUTH_UPPER = PavanBuf { 0, 0, 0, 0 };
 var TRUTH_LOWER = PavanBuf { 0, 0, 0, 0 };
+var TRUTH_PRESSURES = PavanBuf { 0, 0, 0, 0 };
 var TRUTH_PANELS = PavanBuf { 0, 0, 0, 0 };
 var TRUTH_SECTION = PavanPanelSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0 };
 var TRUTH_WING = PavanVlmSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 # Row 119 starts a section, and row 118 adds a point to its upper or lower surface; 120 solves it, and 121 gives four of
-# the pressure coefficients. Row 130 solves a wing, 131 gives four of its circulations and 132 of its strips' lifts.
+# the pressure coefficients. For row 154, which gives four numbers of the section's mesh, 118 also takes pressures (2).
+# Row 130 solves a wing, 131 gives four of its circulations and 132 of its strips' lifts.
 fn truth_solver(id, x: *f64, r: *f64): i64 {
     if (id == 118) {
         if (x[0] == 0.0) { return _pavan_buf_append(&TRUTH_UPPER, x + 1, 1, 16); }
+        if (x[0] == 2.0) { return _pavan_buf_append(&TRUTH_PRESSURES, x + 1, 1, 8); }
         return _pavan_buf_append(&TRUTH_LOWER, x + 1, 1, 16);
     }
     if (id == 119) {
         TRUTH_UPPER.len = 0;
         TRUTH_LOWER.len = 0;
+        TRUTH_PRESSURES.len = 0;
         return 0;
     }
     if (id == 120) {
@@ -138,15 +163,18 @@ fn truth_solver(id, x: *f64, r: *f64): i64 {
         memcpy(r, &TRUTH_WING, 32);
         return e;
     }
-    var from: PavanBuf;
-    pavan_buf_init(&from, 0);
-    if (id == 121) { memcpy(&from, &TRUTH_SECTION + offsetof(PavanPanelSolution, cp), sizeof(PavanBuf)); }
-    if (id == 131) { memcpy(&from, &TRUTH_WING + offsetof(PavanVlmSolution, circulation), sizeof(PavanBuf)); }
-    if (id == 132) { memcpy(&from, &TRUTH_WING + offsetof(PavanVlmSolution, span_cl), sizeof(PavanBuf)); }
-    var k = f64_to(x[0]);
+    if (id == 121) { return truth_four(&TRUTH_SECTION + offsetof(PavanPanelSolution, cp), x[0], r); }
+    if (id == 131) { return truth_four(&TRUTH_WING + offsetof(PavanVlmSolution, circulation), x[0], r); }
+    if (id == 132) { return truth_four(&TRUTH_WING + offsetof(PavanVlmSolution, span_cl), x[0], r); }
+    return 0;
+}
+
+# Four f64s of a list from number k on, as far as it goes.
+fn truth_four(list: *PavanBuf, k: f64, r: *f64): i64 {
+    var from = truth_whole(k, TRUTH_MOST);
     var i = 0;
-    while (k >= 0 && k < from.len && i < 4 && k + i < from.len) {
-        r[i] = load64(from.ptr + 8 * (k + i));
+    while (from >= 0 && i < 4 && from + i < list.len) {
+        r[i] = load64(list.ptr + 8 * (from + i));
         i = i + 1;
     }
     return 0;
@@ -161,6 +189,7 @@ fn truth_record(id, x: *f64, r: *f64): i64 {
     var thrust: PavanThrustResult;
     var stable: PavanLongitudinalStability;
     var trimmed: PavanTrimSolution;
+    var section: PavanNacaProfile;
     var e = 0;
     if (id == 20) {
         e = pavan_compute_aero_force(&force, x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
@@ -195,22 +224,29 @@ fn truth_record(id, x: *f64, r: *f64): i64 {
         memcpy(r, &thrust, 24);
     } elif (id == 91) {
         e = pavan_longitudinal_stability_new(&stable, x[0], x[1], x[2]);
-        memcpy(r, &stable, 16);
-    } elif (id == 95 || id == 96) {
-        if (id == 95) {
-            e = pavan_trim(&trimmed, x[0], x[1], x[2], x[3], x[4], 0);
-        } else {
-            e = pavan_trim_at_speed(&trimmed, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 0);
-        }
+        memcpy(r, &stable, 32);
+    } elif (id == 95) {
+        e = pavan_trim(&trimmed, x[0], x[1], x[2], x[3], x[4], 0);
         r[0] = trimmed.alpha_rad;
         r[1] = trimmed.elevator_rad;
         r[2] = trimmed.cm_residual;
+    } elif (id == 96) {
+        e = pavan_trim_at_speed(&trimmed, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 0);
+        r[0] = trimmed.alpha_rad;
+        r[1] = trimmed.elevator_rad;
+        r[2] = trimmed.cm_residual;
+    } elif (id == 155) {
+        e = pavan_trim_at_speed(&trimmed, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 0);
+        r[0] = trimmed.cl;
+        r[1] = trimmed.cd;
     } elif (id == 100) {
         r[0] = pavan_cp_to_lift_per_span(x, x + 3, x + 6, 3, x[9]);
     } elif (id == 110) {
-        var profile: PavanNacaProfile;
-        pavan_naca_new(&profile, x[0], x[1], x[2]);
-        e = truth_airfoil(&profile, f64_to(x[3]), f64_to(x[4]), r);
+        pavan_naca_new(&section, x[0], x[1], x[2]);
+        e = truth_airfoil(&section, f64_to(x[3]), f64_to(x[4]), r);
+    } elif (id == 111) {
+        pavan_naca_new(&section, x[0], x[1], x[2]);
+        e = truth_profile(&section, truth_whole(x[3], TRUTH_MOST), truth_whole(x[4], TRUTH_MOST), x[5], r);
     } elif (id == 133) {
         var mesh: PavanBlMeshParams;
         pavan_bl_mesh_params(&mesh, x[0], x[1], x[2], x[3], x[4]);
@@ -218,12 +254,52 @@ fn truth_record(id, x: *f64, r: *f64): i64 {
         r[1] = f64_from(mesh.bl_cells);
         r[2] = mesh.growth_ratio;
         r[3] = mesh.bl_thickness;
+    } elif (id == 140) {
+        var rho, p, t = pavan_altitude_to_flight_conditions(x[0]);
+        r[0] = rho;
+        r[1] = p;
+        r[2] = t;
+    } elif (id == 143) {
+        pavan_aero_body_new(&body, 16.2, 0.027, x[0], 0.8, 1.5);
+        r[0] = pavan_aero_body_lift_curve_slope(&body);
+    } elif (id == 145) {
+        var wing: PavanWingGeometry;
+        pavan_wing_tapered(&wing, x[0], x[1], x[2], truth_whole(x[3], TRUTH_ANY), truth_whole(x[4], TRUTH_ANY));
+        r[0] = pavan_wing_reference_area(&wing);
+        r[1] = pavan_wing_aspect_ratio(&wing);
+        r[2] = f64_from(pavan_wing_total_panels(&wing));
+    } elif (id == 147) {
+        e = truth_lattice(x, r);
+    } elif (id == 148) {
+        e = truth_side(x, r);
+    } elif (id == 149) {
+        pavan_naca_from_digits(&section, truth_whole(x[0], TRUTH_MOST), truth_whole(x[1], TRUTH_MOST),
+          truth_whole(x[2], TRUTH_MOST), truth_whole(x[3], TRUTH_MOST));
+        memcpy(r, &section, 24);
+    } elif (id == 150) {
+        if (x[0] == 0.0) {
+            pavan_naca0012(&section);
+        } elif (x[0] == 1.0) {
+            pavan_naca2412(&section);
+        } else {
+            pavan_naca4415(&section);
+        }
+        memcpy(r, &section, 24);
+    } elif (id == 152) {
+        e = truth_plate(x, r);
+    } elif (id == 153) {
+        e = truth_field(x, r);
+    } elif (id == 154) {
+        e = truth_mesh(x, r);
     } elif (id >= 118 && id <= 132) {
         e = truth_solver(id, x, r);
     } else {
         r[0] = truth_scalar(id, x);
     }
-    if (e != 0) { r[0] = _pavan_nan(); }
+    if (e != 0) {                                                  # a refusal: a NaN and nothing else
+        memset(r, 0, 32);
+        r[0] = _pavan_nan();
+    }
     return e;
 }
 
@@ -240,5 +316,156 @@ fn truth_airfoil(profile: *PavanNacaProfile, n, i, r: *f64): i64 {
     }
     pavan_buf_drop(&upper);
     pavan_buf_drop(&lower);
+    return e;
+}
+
+# Row 111: a section's profile: the camber line's point i, the chord and how many points, or both surfaces' point i.
+fn truth_profile(section: *PavanNacaProfile, n, i, part: f64, r: *f64): i64 {
+    var profile: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&profile);
+    var e = pavan_airfoil_profile_from_naca(&profile, section, n);
+    var upper: *PavanBuf = &profile;
+    var lower: *PavanBuf = &profile + offsetof(PavanAirfoilProfile, lower);
+    var camber: *PavanBuf = &profile + offsetof(PavanAirfoilProfile, camber);
+    if (e == 0 && i >= 0 && i < camber.len && upper.len == camber.len && lower.len == camber.len) {
+        if (part == 0.0) {
+            memcpy(r, pavan_point_at(camber, i), 16);
+            r[2] = profile.chord;
+            r[3] = f64_from(camber.len);
+        } else {
+            memcpy(r, pavan_point_at(upper, i), 16);
+            memcpy(r + 2, pavan_point_at(lower, i), 16);
+        }
+    }
+    pavan_airfoil_profile_drop(&profile);
+    return e;
+}
+
+# Row 147: four of the 27 f64s of panel k of a wing's lattice.
+fn truth_lattice(x: *f64, r: *f64): i64 {
+    var wing: PavanWingGeometry;
+    var panels: PavanBuf;
+    memcpy(&wing, x, 48);
+    wing.n_span = truth_whole(x[6], 64);
+    wing.n_chord = truth_whole(x[7], 64);
+    pavan_buf_init(&panels, 0);
+    var e = pavan_vlm_generate_panels(&panels, &wing);
+    var k = truth_whole(x[8], TRUTH_MOST);
+    var from = 4 * truth_whole(x[9], 6);
+    if (e == 0 && k >= 0 && k < panels.len && from >= 0) {
+        var count = 27 - from;
+        if (count > 4) { count = 4; }
+        var panel = pavan_vlm_panel_at(&panels, k);
+        memcpy(r, panel + 8 * from, 8 * count);
+    }
+    pavan_buf_drop(&panels);
+    return e;
+}
+
+# Row 148: four of the 11 f64s of panel k of a section of three points: the nose, and the end of either surface.
+fn truth_side(x: *f64, r: *f64): i64 {
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    var panels: PavanBuf;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    pavan_buf_init(&panels, 0);
+    var e = _pavan_buf_append(&upper, x, 2, 16) | _pavan_buf_append(&lower, x, 1, 16)
+    | _pavan_buf_append(&lower, x + 4, 1, 16);
+    if (e == 0) { e = pavan_panels_from_surface(&panels, &upper, &lower); }
+    var k = truth_whole(x[6], 1);
+    var from = 4 * truth_whole(x[7], 2);
+    if (e == 0 && k >= 0 && k < panels.len && from >= 0) {
+        var count = 11 - from;
+        if (count > 4) { count = 4; }
+        var panel = pavan_panel_at(&panels, k);
+        memcpy(r, panel + 8 * from, 8 * count);
+    }
+    pavan_buf_drop(&upper);
+    pavan_buf_drop(&lower);
+    pavan_buf_drop(&panels);
+    return e;
+}
+
+# Row 152: station i of a flat plate's boundary layer.
+fn truth_plate(x: *f64, r: *f64): i64 {
+    var layer: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&layer);
+    var e = pavan_boundary_layer_flat_plate(&layer, x[0], x[1], truth_whole(x[2], TRUTH_MOST));
+    var i = truth_whole(x[3], TRUTH_MOST);
+    if (e == 0 && i >= 0 && i < layer.x_stations.len) {
+        r[0] = load64(layer.x_stations.ptr + 8 * i);
+        r[1] = load64(layer.thickness.ptr + 8 * i);
+        r[2] = f64_from(load64(layer.is_laminar.ptr + 8 * i));
+        r[3] = load64(layer.cf.ptr + 8 * i);
+    }
+    pavan_boundary_layer_drop(&layer);
+    return e;
+}
+
+# Row 153: a uniform stream: point i and the greatest speed, the grid and its origin, or the spacing and the lists.
+fn truth_field(x: *f64, r: *f64): i64 {
+    var field: PavanFlowField2D;
+    pavan_flow_field_init(&field);
+    var e = pavan_flow_field_uniform(&field, truth_whole(x[0], 256), truth_whole(x[1], 256), x[2], x[3], x[4], x[5],
+      x[6]);
+    var i = truth_whole(x[7], TRUTH_MOST);
+    if (e == 0 && x[8] == 0.0) {
+        if (i >= 0 && i < field.velocities.len && i < field.scalar.len) {
+            memcpy(r, field.velocities.ptr + 16 * i, 16);
+            r[2] = load64(field.scalar.ptr + 8 * i);
+        }
+        r[3] = field.max_speed;
+    } elif (e == 0 && x[8] == 1.0) {
+        r[0] = f64_from(field.nx);
+        r[1] = f64_from(field.ny);
+        r[2] = field.origin.x;
+        r[3] = field.origin.y;
+    } elif (e == 0) {
+        r[0] = field.spacing;
+        r[1] = f64_from(field.velocities.len);
+        r[2] = f64_from(field.scalar.len);
+    }
+    pavan_flow_field_drop(&field);
+    return e;
+}
+
+# Row 154: the mesh of the section of rows 118 with a C_l and a C_d: those and its pressures' ends, or four numbers of
+# its points and its pressures, one list after the other.
+fn truth_mesh(x: *f64, r: *f64): i64 {
+    var mesh: PavanPanelMesh;
+    var panels: PavanBuf;
+    var solution: PavanPanelSolution;
+    pavan_panel_mesh_init(&mesh);
+    pavan_buf_init(&panels, 0);
+    pavan_panel_solution_init(&solution);
+    solution.cl = x[0];
+    solution.cd = x[1];
+    var pressures = &solution + offsetof(PavanPanelSolution, cp);
+    var e = pavan_panels_from_surface(&panels, &TRUTH_UPPER, &TRUTH_LOWER)
+    | _pavan_buf_append(pressures, TRUTH_PRESSURES.ptr, TRUTH_PRESSURES.len, 8);
+    if (e == 0) { e = pavan_panel_mesh_from_solution(&mesh, &panels, &solution); }
+    var part = truth_whole(x[2], TRUTH_MOST);
+    if (e == 0 && part == 0) {
+        r[0] = mesh.cl;
+        r[1] = mesh.cd;
+        r[2] = mesh.cp_min;
+        r[3] = mesh.cp_max;
+    } elif (e == 0 && part > 0) {
+        var k = 4 * (part - 1);
+        var i = 0;
+        while (i < 4) {
+            var j = k + i - 2 * mesh.points.len;
+            if (j < 0) {
+                r[i] = load64(mesh.points.ptr + 8 * (k + i));
+            } elif (j < mesh.cp.len) {
+                r[i] = load64(mesh.cp.ptr + 8 * j);
+            }
+            i = i + 1;
+        }
+    }
+    pavan_panel_mesh_drop(&mesh);
+    pavan_buf_drop(&panels);
+    pavan_panel_solution_drop(&solution);
     return e;
 }

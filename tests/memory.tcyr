@@ -1,0 +1,580 @@
+# memory.tcyr — memory by itself: buffers and regions, their growth and their limits, what a refused allocation
+# leaves, and calls whose input lies in what they fill. Poison is on: a block that is freed is written over and has
+# marked ends, and fl_live_count says how many are in use.
+
+include "tests/lib.cyr"
+
+# An allocator that refuses every request and keeps the size of the last.
+var asked = -1;
+var ASKED: i64[5];
+
+fn asked_alloc(state, size): i64 {
+    asked = size;
+    return 0;
+}
+
+fn test_growth() {
+    test_group("a buffer grows");
+    var b: PavanBuf;
+    pavan_buf_init(&b, 0);
+    var moves = 0;
+    var last = 0;
+    var kept = 1;
+    var i = 0;
+    while (i < 1000) {
+        kept = kept & (pavan_buf_add_f64(&b, f64_from(i)) == 0);
+        moves = moves + (b.ptr != last);
+        last = b.ptr;
+        i = i + 1;
+    }
+    assert_eq(b.len, 1000, "a thousand numbers");
+    assert(b.cap >= 8000, "with room for them");
+    assert(moves <= 9, "32 bytes doubled eight times are 8192: the copies an element costs do not grow with the list");
+    while (i > 0) {
+        i = i - 1;
+        var x: f64 = load64(b.ptr + 8 * i);
+        kept = kept & (x == f64_from(i));
+    }
+    assert_eq(kept, 1, "in their order after every move");
+    assert_eq(_pavan_buf_reserve(&b, b.cap / 8, 8), 0, "room that it has");
+    assert_eq(b.ptr, last, "moves nothing");
+    var words: i64[2];
+    words[0] = 7;
+    words[1] = 8;
+    assert_eq(_pavan_buf_append(&b, &words, 0, 8) | _pavan_buf_append(&b, &words, -3, 8), 0, "none, or fewer still");
+    assert_eq(b.len, 1000, "add none");
+    pavan_buf_drop(&b);
+    assert_eq(b.ptr + b.len + b.cap, 0, "dropped, it is empty");
+    pavan_buf_drop(&b);
+    assert_eq(fl_live_count(), 0, "and holds no block, dropped once or twice");
+
+    test_group("elements of another size");
+    assert_eq(_pavan_buf_cstr(&b, "0123456789012345678901234567890123456789"), 0, "forty bytes");
+    assert_eq(_pavan_buf_reserve(&b, 10, 100), 0, "then room for ten times a hundred");
+    assert(b.cap >= 1000, "is a thousand bytes, past twice the block");
+    assert_eq(memeq(b.ptr, "0123456789012345678901234567890123456789", 40), 1, "the forty are kept");
+    pavan_buf_drop(&b);
+    assert_eq(_pavan_buf_append(&b, "01234567890123456789012345678901", 32, 1), 0, "a block filled to its last byte");
+    assert_eq(_pavan_buf_reserve(&b, 40, 100), 0, "moves to where 32 elements would be 3200 bytes");
+    assert_eq(memeq(b.ptr, "01234567890123456789012345678901", 32), 1, "with the 32 bytes that there are");
+    pavan_buf_drop(&b);
+    assert_eq(fl_poison_violations(), 0, "and copies nothing past them");
+
+    test_group("a buffer's limits");
+    ASKED[0] = &asked_alloc;
+    pavan_buf_init(&b, &ASKED);
+    assert_eq(_pavan_buf_reserve(&b, 5, 24), PAVAN_ERR_OUT_OF_MEMORY, "a refused request");
+    assert(asked >= 120, "for five of 24 bytes");
+    assert_eq(_pavan_buf_reserve(&b, _PAVAN_BUF_MAX / 8, 8), PAVAN_ERR_OUT_OF_MEMORY, "the most that it may hold");
+    assert_eq(asked, _PAVAN_BUF_MAX, "is asked for");
+    asked = -1;
+    assert_eq(_pavan_buf_reserve(&b, _PAVAN_BUF_MAX / 8 + 1, 8), PAVAN_ERR_OUT_OF_MEMORY, "8 bytes past the most");
+    assert_eq(_pavan_buf_append(&b, &words, 0x7FFFFFFFFFFFFFFF, 1), PAVAN_ERR_OUT_OF_MEMORY, "2^63 - 1 bytes");
+    b.len = 5;
+    assert_eq(_pavan_buf_append(&b, &words, 0x7FFFFFFFFFFFFFFF, 1), PAVAN_ERR_OUT_OF_MEMORY, "2^63 + 4 in all");
+    assert_eq(asked, -1, "are not even asked for");
+    assert_eq(b.len, 5, "and add nothing");
+    b.len = 0;
+    b.cap = _PAVAN_BUF_MAX / 4 * 3;
+    assert_eq(_pavan_buf_reserve(&b, _PAVAN_BUF_MAX / 8 * 7, 1), PAVAN_ERR_OUT_OF_MEMORY, "seven eighths of the most");
+    assert_eq(asked, _PAVAN_BUF_MAX, "ask for the most, not for twice the three quarters that it has");
+    return 0;
+}
+
+fn test_region() {
+    test_group("a region");
+    var r: PavanRegion;
+    _pavan_region_init(&r);
+    assert_eq(_pavan_region_alloc(&r, 0) | _pavan_region_alloc(&r, -8), 0, "nothing for no size");
+    assert_eq(r.refused, 0, "which is no refusal");
+    assert_eq(fl_live_count(), 0, "and takes no block");
+    var last = 0;
+    var apart = 1;
+    var i = 1;
+    while (i <= 600) {
+        var p = _pavan_region_alloc(&r, i);
+        apart = apart & (p != 0) & (p % 8 == 0);
+        if (i > 1) { apart = apart & (load8(last) == (i - 1) % 251) & (load8(last + i - 2) == (i - 1) % 251); }
+        memset(p, i % 251, i);
+        last = p;
+        i = i + 1;
+    }
+    assert_eq(apart, 1, "pieces of 1 to 600 bytes, each on a multiple of 8 and none over another");
+    assert(fl_live_count() <= 8, "180 kB in blocks from 4 kB up, each at least twice the last");
+    var one = _pavan_region_alloc(&r, 8000);
+    memset(one, 5, 8000);
+    var big = _pavan_region_alloc(&r, 500000);
+    assert(big != 0, "a piece larger than any block so far");
+    memset(big, 9, 500000);
+    assert_eq(load8(one + 7999), 5, "is beside the last");
+    assert_eq(_pavan_region_alloc(&r, 0), 0, "nothing for no size, with a block or without");
+    assert_eq(_pavan_region_alloc(&r, 0x7FFFFFFFFFFFFFFF), 0, "nor for 2^63 - 1 bytes");
+    r.refused = 0;
+    assert_eq(_pavan_region_alloc(&r, _PAVAN_BUF_MAX + 1), 0, "nor for more than a buffer may hold");
+    assert_eq(r.refused, 1, "which is a refusal");
+    _pavan_region_drop(&r);
+    assert_eq(fl_live_count(), 0, "dropped, it holds no block");
+    assert_eq(r.refused, 0, "and is as new");
+    i = -16;
+    while (i <= 16) {
+        memset(_pavan_region_alloc(&r, _PAVAN_REGION_BLOCK + i), 1, _PAVAN_REGION_BLOCK + i);
+        _pavan_region_drop(&r);
+        i = i + 1;
+    }
+    assert_eq(fl_poison_violations(), 0, "a first piece about as large as a block lies in what it is given");
+    fl_fail_after(0);
+    assert_eq(_pavan_region_alloc(&r, 8), 0, "without memory, nothing");
+    fl_fail_after(-1);
+    assert_eq(r.refused, 1, "and it says so");
+    _pavan_region_drop(&r);
+
+    test_group("a piece of another size");
+    var a = _pavan_region_alloc(&r, 16);
+    store64(a, 11);
+    store64(a + 8, 22);
+    var larger = realloc_via(&r, a, 16, 40);                       # as bayan calls it: a region is an Allocator
+    assert_eq(load64(larger), 11, "a larger one starts with the old one's bytes");
+    assert_eq(load64(larger + 8), 22, "all of them");
+    assert(_pavan_region_realloc(&r, 0, 0, 8) != 0, "there may be no old one");
+    assert(_pavan_region_realloc(&r, a, 0, 8) != 0, "or an empty one");
+    var filler = _pavan_region_alloc(&r, r.end - r.at - 8);
+    assert(filler != 0, "all of the block but 8 bytes");
+    var smaller = _pavan_region_realloc(&r, a, 16, 8);
+    assert_eq(smaller + 8, r.end, "a smaller one ends with the block");
+    assert_eq(load64(smaller), 11, "and has what fits");
+    fl_fail_after(0);
+    assert_eq(realloc_via(&r, a, 16, 8000), 0, "one that is refused is 0");
+    fl_fail_after(-1);
+    assert_eq(load64(a), 11, "and the old one stands");
+    reset_via(&r);
+    assert_eq(fl_poison_violations(), 0, "nothing is written past any of them");
+    return assert_eq(fl_live_count(), 0, "no block is left");
+}
+
+# Lists that the caller fills, with a section that is not NACA's among them.
+fn test_own_lists() {
+    test_group("a section of one's own");
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    var panels: PavanBuf;
+    var flow: PavanPanelSolution;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    pavan_buf_init(&panels, 0);
+    pavan_panel_solution_init(&flow);
+    assert_eq(pavan_buf_add_point(&upper, 0.0, 0.0) | pavan_buf_add_point(&upper, 0.5, 0.1)
+      | pavan_buf_add_point(&upper, 1.0, 0.0), 0, "a diamond's upper side");
+    assert_eq(pavan_buf_add_point(&lower, 0.0, 0.0) | pavan_buf_add_point(&lower, 0.5, -0.1)
+      | pavan_buf_add_point(&lower, 1.0, 0.0), 0, "and its lower one");
+    var top: *PavanPoint = pavan_point_at(&upper, 1);
+    same(top.x, 0.5, "keep x");
+    same(top.y, 0.1, "and y");
+    assert_eq(pavan_panels_from_surface(&panels, &upper, &lower), 0, "give panels");
+    assert_eq(panels.len, 4, "four");
+    var side: *PavanPanel = pavan_panel_at(&panels, 0);
+    near(side.length, 0.5099019513592785, 0.0000000000000002, "each √0.26 long");
+    assert_eq(pavan_panel_solve(&flow, &panels, 0.0, 0), 0, "and a flow");
+    near(flow.cl, 0.0, 0.000000000000001, "without lift at 0°, by symmetry");
+    pavan_panel_solution_drop(&flow);
+    pavan_buf_drop(&panels);
+    pavan_buf_drop(&lower);
+    pavan_buf_drop(&upper);
+
+    test_group("lists that cannot grow");
+    var numbers: PavanBuf;
+    pavan_buf_init(&numbers, fail_after_n_allocs(1));
+    var i = 0;
+    while (pavan_buf_add_point(&numbers, f64_from(i), 7.0) == 0) { i = i + 1; }
+    assert_eq(pavan_buf_add_point(&numbers, 0.0, 0.0), PAVAN_ERR_OUT_OF_MEMORY, "one of points says so");
+    assert_eq(numbers.len, i, "and has what it had");
+    top = pavan_point_at(&numbers, i - 1);
+    same(top.x, f64_from(i - 1), "to the last");
+    pavan_buf_init(&numbers, fail_after_n_allocs(0));
+    assert_eq(pavan_buf_add_f64(&numbers, 7.0), PAVAN_ERR_OUT_OF_MEMORY, "one of numbers too");
+    assert_eq(numbers.len, 0, "and stays empty");
+
+    test_group("an allocator of the caller's");
+    var allowed = 0;
+    var e = PAVAN_ERR_OUT_OF_MEMORY;
+    while (e != PAVAN_ERR_NONE && allowed < 20) {
+        var a = fail_after_n_allocs(allowed);
+        pavan_buf_init(&upper, a);
+        pavan_buf_init(&lower, a);
+        pavan_buf_init(&panels, a);
+        e = pavan_naca_surface_coordinates(&NACA, 10, &upper, &lower);
+        if (e == PAVAN_ERR_NONE) { e = pavan_panels_from_surface(&panels, &upper, &lower); }
+        if (e != PAVAN_ERR_NONE) {
+            assert_eq(e, PAVAN_ERR_OUT_OF_MEMORY, "that refuses is out of memory");
+            assert_eq(panels.len, 0, "with no panels");
+        }
+        allowed = allowed + 1;
+    }
+    assert_eq(panels.len, 18, "until there is enough");
+    assert(allowed > 2, "after more than one refusal");
+    return 0;
+}
+
+const RECORD = 20;                              # words, past the size of every record with lists
+
+# What the fills are made from.
+var NACA = PavanNacaProfile { 0.02, 0.4, 0.12 };
+var WING = PavanWingGeometry { 6.0, 1.0, 1.0, 0.0, 0.0, 0.0, 2, 1 };
+var UPPER = PavanBuf { 0, 0, 0, 0 };
+var LOWER = PavanBuf { 0, 0, 0, 0 };
+var FEW_UPPER = PavanBuf { 0, 0, 0, 0 };
+var FEW_LOWER = PavanBuf { 0, 0, 0, 0 };
+var PANELS = PavanBuf { 0, 0, 0, 0 };
+var LATTICE = PavanBuf { 0, 0, 0, 0 };
+var FLOW = PavanPanelSolution { 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0 };
+
+# Does fill k into the record `out`. (tests/records.tcyr has the records that are read from JSON.)
+fn fill(k, out): i64 {
+    if (k == 0) { return pavan_naca_surface_coordinates(&NACA, 9, out, out + sizeof(PavanBuf)); }
+    if (k == 1) { return pavan_panels_from_surface(out, &UPPER, &LOWER); }
+    if (k == 2) { return pavan_vlm_generate_panels(out, &WING); }
+    if (k == 3) { return pavan_flow_field_uniform(out, 3, 2, 0.0, 0.0, 1.0, 3.0, 4.0); }
+    if (k == 4) { return pavan_airfoil_profile_from_naca(out, &NACA, 9); }
+    if (k == 5) { return pavan_panel_mesh_from_solution(out, &PANELS, &FLOW); }
+    if (k == 6) { return pavan_boundary_layer_flat_plate(out, 2.0, 1000000.0, 9); }
+    if (k == 7) { return pavan_panel_solve(out, &PANELS, 0.1, 0); }
+    return pavan_vlm_solve(out, &LATTICE, &WING, 0.1, 10.0, 0);
+}
+
+# Makes the record what fill k is to find there: for the first three nothing, since they would do with the memory of a
+# list as long as theirs, but for the panels, which leave what they found: four panels, in a block too small for 16.
+fn clear(k, record, lists, count): i64 {
+    if (k > 2) { return 0; }
+    _pavan_lists_drop(lists, count);
+    if (k == 1) { return pavan_panels_from_surface(record, &FEW_UPPER, &FEW_LOWER); }
+    return 0;
+}
+
+# The freelist refuses the block after the next `served`: every one from there on, or with `once` 1 that one alone. It
+# refuses those whose number is past fl_fail_after's, and the number after the greatest is the least.
+fn refuse_after(served, once): i64 {
+    if (once == 0) { return fl_fail_after(served); }
+    fl_fail_after(0x7FFFFFFFFFFFFFFE);
+    _fl_fail_n = 0x7FFFFFFFFFFFFFFE - served;
+    return 0;
+}
+
+# Every function that fills lists, but for the solvers of many angles and the CFD, with each allocation refused in turn.
+fn test_refusals() {
+    test_group("one block refused");
+    refuse_after(1, 1);
+    var before = fl_alloc(8);
+    assert(before != 0, "not the first");
+    assert_eq(fl_alloc(8), 0, "but the second");
+    var after = fl_alloc(8);
+    assert(after != 0, "and not the third");
+    fl_fail_after(-1);
+    fl_free(before);
+    fl_free(after);
+    done(pavan_naca_surface_coordinates(&NACA, 3, &FEW_UPPER, &FEW_LOWER));
+    done(pavan_naca_surface_coordinates(&NACA, 9, &UPPER, &LOWER));
+    done(pavan_panels_from_surface(&PANELS, &UPPER, &LOWER));
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    done(pavan_panel_solve(&FLOW, &PANELS, 0.1, 0));
+    refuse(0, "a section's points", 0, 2, 1);
+    refuse(1, "its panels", 0, 1, 0);
+    refuse(2, "a lattice", 0, 1, 1);
+    refuse(3, "a flow field", 0, 3, 1);
+    refuse(4, "a drawn section", 0, 4, 0);
+    refuse(5, "a mesh", 0, 2, 0);
+    refuse(6, "a boundary layer", 0, 4, 0);
+    refuse(7, "a section's flow", offsetof(PavanPanelSolution, cp), 1, 0);
+    refuse(8, "a wing's", offsetof(PavanVlmSolution, span_cl), 2, 0);
+    pavan_panel_solution_drop(&FLOW);
+    pavan_buf_drop(&LATTICE);
+    pavan_buf_drop(&PANELS);
+    pavan_buf_drop(&LOWER);
+    pavan_buf_drop(&UPPER);
+    pavan_buf_drop(&FEW_LOWER);
+    return pavan_buf_drop(&FEW_UPPER);
+}
+
+# Fill k, whose record has `count` lists from the offset `at` on: the code, what is left of the record, which is
+# nothing when `empties` is 1 and what it was when it is 0, and the blocks in use. Memory is refused from a block on,
+# and then for one block alone, as when a large list cannot be had and a smaller one can.
+fn refuse(k, name, at, count, empties): i64 {
+    test_group(name);
+    var record: i64[RECORD];
+    var before: i64[RECORD];
+    memset(&record, 0, 8 * RECORD);
+    var lists = &record + at;
+    var live = fl_live_count();
+    assert_eq(fill(k, &record), 0, "it is filled");
+    var full = fl_live_count();
+    var once = 0;
+    while (once < 2) {
+        var served = 0;
+        var says = 1;
+        var leaves = 1;
+        var e = PAVAN_ERR_OUT_OF_MEMORY;
+        while (e != PAVAN_ERR_NONE && served < 200) {
+            clear(k, &record, lists, count);
+            var held = fl_live_count();
+            memcpy(&before, &record, 8 * RECORD);
+            refuse_after(served, once);
+            e = fill(k, &record);
+            fl_fail_after(-1);
+            if (e != PAVAN_ERR_NONE) {
+                says = says & (e == PAVAN_ERR_OUT_OF_MEMORY);
+                if (k == 3) {
+                    leaves = leaves & empty_field(&record) & (fl_live_count() <= full);
+                } elif (empties == 1) {
+                    leaves = leaves & (load64(lists + 8) + load64(lists + 32 * (count - 1) + 8) == 0);
+                    leaves = leaves & (fl_live_count() <= full);
+                } else {
+                    leaves = leaves & memeq(&record, &before, 8 * RECORD) & (fl_live_count() == held);
+                }
+            }
+            served = served + 1;
+        }
+        assert_eq(e, 0, "until there is enough");
+        assert(served > 1, "after a refusal");
+        assert_eq(says, 1, "each is out of memory");
+        assert_eq(leaves, 1, "and leaves what the function says");
+        assert_eq(fill(k, &record), 0, "filled over what it holds");
+        assert_eq(fl_live_count(), full, "it holds as many blocks as the first time");
+        once = once + 1;
+    }
+    _pavan_lists_drop(lists, count);
+    return assert_eq(fl_live_count(), live, "and none once dropped");
+}
+
+# 1 when the field has no points and no memory for any.
+#must_use
+fn empty_field(f: *PavanFlowField2D): i64 {
+    return (f.nx + f.ny + f.velocities.len + f.velocities.ptr + f.scalar.len + f.scalar.ptr) == 0;
+}
+
+# A document whose tree is of many blocks.
+fn test_long_json() {
+    test_group("a long document");
+    var live = fl_live_count();
+    var flow: PavanPanelSolution;
+    var again: PavanPanelSolution;
+    var text: PavanBuf;
+    pavan_panel_solution_init(&flow);
+    pavan_panel_solution_init(&again);
+    pavan_buf_init(&text, 0);
+    var i = 0;
+    var kept = 1;
+    while (i < 5000) {
+        kept = kept & (pavan_buf_add_f64(_pavan_solution_cp(&flow), f64_from(i) / 8.0) == 0);
+        i = i + 1;
+    }
+    assert_eq(pavan_panel_solution_to_json(&flow, &text), 0, "5000 pressures");
+    assert_eq(pavan_panel_solution_from_json(&again, text.ptr, text.len, 0), 0, "are read");
+    assert_eq(pavan_panel_solution_from_json(&again, text.ptr, text.len, 0), 0, "and read over those");
+    assert_eq(again.cp.len, 5000, "all");
+    assert_eq(memeq(again.cp.ptr, flow.cp.ptr, 40000) & kept, 1, "as they were");
+    pavan_panel_solution_drop(&again);
+    pavan_panel_solution_drop(&flow);
+    pavan_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "and no block of the tree is left");
+    return 0;
+}
+
+# A point, and the two ends of a vortex.
+var ENDS: f64[9] = { 0.3, 0.4, 0.5, 0.1, -1.0, 0.0, 0.2, 1.0, 0.1 };
+
+# A glider's forces at a speed and an angle are the same in the glider's own record as in another.
+fn glides(speed: f64, angle: f64, name): i64 {
+    var body: PavanAeroBody;
+    var force: PavanAeroForce;
+    pavan_aero_body_glider(&body);
+    pavan_aero_body_compute_forces(&force, &body, speed, 100.0, angle);
+    pavan_aero_body_compute_forces(_pavan_field(&body, 0), &body, speed, 100.0, angle);
+    return assert_eq(memeq(&body, &force, sizeof(PavanAeroForce)), 1, name);
+}
+
+# What owned.cyr's header and the comments of these functions allow: input that lies in what the call fills. What is
+# freed is written over, so a call that read it after that would be seen.
+fn test_replaced_input() {
+    test_group("angles in the solutions that they replace");
+    var flows: PavanBuf;
+    var apart: PavanBuf;
+    pavan_buf_init(&flows, 0);
+    pavan_buf_init(&apart, 0);
+    var angles: f64[2];
+    angles[0] = 0.05;
+    angles[1] = 0.1;
+    done(pavan_naca_surface_coordinates(&NACA, 9, &UPPER, &LOWER));
+    done(pavan_panels_from_surface(&PANELS, &UPPER, &LOWER));
+    done(pavan_vlm_generate_panels(&LATTICE, &WING));
+    assert_eq(pavan_panel_solve_multi(&apart, &PANELS, &angles, 2, 0), 0, "a section at two");
+    assert_eq(pavan_panel_solve_multi(&flows, &PANELS, &angles, 2, 0), 0, "twice");
+    memcpy(flows.ptr, &angles, 16);
+    assert_eq(pavan_panel_solve_multi(&flows, &PANELS, flows.ptr, 2, 0), 0, "with the angles in the last list");
+    var flow: *PavanPanelSolution = pavan_panel_solution_at(&flows, 1);
+    var other: *PavanPanelSolution = pavan_panel_solution_at(&apart, 1);
+    assert_eq(memeq(flow, other, offsetof(PavanPanelSolution, cp)), 1, "is the same");
+    pavan_panel_solutions_drop(&flows);
+    pavan_panel_solutions_drop(&apart);
+    assert_eq(pavan_vlm_solve_multi(&apart, &LATTICE, &WING, &angles, 2, 10.0, 0), 0, "a wing at two");
+    assert_eq(pavan_vlm_solve_multi(&flows, &LATTICE, &WING, &angles, 2, 10.0, 0), 0, "twice");
+    memcpy(flows.ptr, &angles, 16);
+    assert_eq(pavan_vlm_solve_multi(&flows, &LATTICE, &WING, flows.ptr, 2, 10.0, 0), 0, "with the angles in the last");
+    var lift: *PavanVlmSolution = pavan_vlm_solution_at(&flows, 1);
+    var want: *PavanVlmSolution = pavan_vlm_solution_at(&apart, 1);
+    assert_eq(memeq(lift, want, offsetof(PavanVlmSolution, span_cl)), 1, "is the same");
+    pavan_vlm_solutions_drop(&flows);
+    pavan_vlm_solutions_drop(&apart);
+    pavan_buf_drop(&LATTICE);
+    pavan_buf_drop(&PANELS);
+    pavan_buf_drop(&LOWER);
+    pavan_buf_drop(&UPPER);
+
+    test_group("a record of numbers in its own place");
+    var speed: PavanVec3;
+    pavan_biot_savart_segment(&speed, &ENDS, &ENDS + 24, &ENDS + 48);
+    var k = 0;
+    while (k < 3) {
+        var here: f64[9];
+        memcpy(&here, &ENDS, 72);
+        pavan_biot_savart_segment(&here + 24 * k, &here, &here + 24, &here + 48);
+        assert_eq(memeq(&here + 24 * k, &speed, 24), 1, "a vortex's velocity at its point, its start or its end");
+        k = k + 1;
+    }
+    var engine: PavanPropulsion;
+    var thrust: PavanThrustResult;
+    pavan_propulsion_propeller(&engine, 100000.0, 0.8, 2.0);
+    assert_eq(pavan_compute_thrust(&thrust, &engine, 50.0, 1000.0, 0), 0, "a propeller's thrust");
+    done(pavan_compute_thrust(_pavan_field(&engine, 0), &engine, 50.0, 1000.0, 0));
+    assert_eq(memeq(&engine, &thrust, sizeof(PavanThrustResult)), 1, "in the engine's place");
+    glides(50.0, 0.05, "a glider's forces in the glider's place");
+    glides(50.0, 0.0, "without lift");
+    glides(0x1EB67E9C127B6E74, 0.05, "or at 1e-160 m/s");         # q is below 2^-1022
+
+    test_group("a document in the reader's own buffers");
+    var a: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&a);
+    var name = &a + offsetof(PavanAirfoilProfile, designation);
+    var text = "[[[0,1]],[],[],\"a name of more than 32 bytes, all kept\",2]";
+    assert_eq(_pavan_buf_cstr(name, text), 0, "a section's JSON in its own name");
+    assert_eq(pavan_airfoil_profile_from_json(&a, a.designation.ptr, a.designation.len, 0), 0, "is read");
+    reads(name, "a name of more than 32 bytes, all kept", "and is the name in it");
+    same(a.chord, 2.0, "with its chord");
+    pavan_airfoil_profile_drop(&a);
+    var v: PavanVortexSet;
+    pavan_vortex_set_init(&v);
+    text = "[[[[0,0,0],[1,2,3],4]]]";
+    assert_eq(_pavan_buf_cstr(_pavan_field(&v, 0), text), 0, "vortices' JSON in their own list");
+    assert_eq(pavan_vortex_set_from_json(&v, v.filaments.ptr, v.filaments.len, 0), 0, "is read");
+    var one: *PavanVortexFilament = pavan_vortex_filament_at(&v, 0);
+    same(one.end.z + one.gamma, 7.0, "and is the vortex in it");
+    pavan_vortex_set_drop(&v);
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    in_the_message(&err, "{\"lift\":[],\"drag\":1,\"moment\":2}", "lift: expected a number");
+    in_the_message(&err, "{\"lift\":0,\"drag\":1,\"moment\"=2}", "expected ':' after key at byte 27");
+    return pavan_error_drop(&err);
+}
+
+# A force's JSON that is the message of `err` gives way to the reason that it is refused for.
+fn in_the_message(err: *PavanError, text, why): i64 {
+    var force: PavanAeroForce;
+    pavan_error_set(err, PAVAN_ERR_COMPUTATION, text, strlen(text));
+    assert_eq(pavan_aero_force_from_json(&force, err.msg.ptr, err.msg.len, err), PAVAN_ERR_DESERIALIZE, text);
+    return refused(err, PAVAN_ERR_DESERIALIZE, why, "one in an error's message gives way to the reason");
+}
+
+fn test_json_in_place() {
+    test_group("a record's JSON after a text of its own");
+    var f: PavanFlowField2D;
+    pavan_flow_field_init(&f);
+    assert_eq(pavan_flow_field_uniform(&f, 1, 1, 0.0, -1.0, 0.5, 3.0, 4.0), 0, "a field");
+    var said = &f + offsetof(PavanFlowField2D, scalar_name);
+    assert_eq(_pavan_buf_cstr(said, " \"m/s\", of the stream"), 0, "with a longer name");
+    assert_eq(pavan_flow_field_to_json(&f, said), 0, "is written after that name");
+    reads(said, "speed \"m/s\", of the stream{\"velocities\":[[3.0,4.0]],\"scalar\":[5.0],\"dimensions\":[1,1],"
+      + "\"origin\":[0.0,-1.0],\"spacing\":0.5,\"scalar_name\":\"speed \\\"m/s\\\", of the stream\","
+      + "\"max_speed\":5.0}", "and has the name as it was");
+    pavan_flow_field_drop(&f);
+    var drawn: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&drawn);
+    drawn.chord = 1.0;
+    said = &drawn + offsetof(PavanAirfoilProfile, designation);
+    assert_eq(_pavan_buf_cstr(said, "a name that a longer text moves"), 0, "a section's name");
+    assert_eq(pavan_airfoil_profile_to_json(&drawn, said), 0, "too");
+    reads(said, "a name that a longer text moves{\"upper\":[],\"lower\":[],\"camber\":[],"
+      + "\"designation\":\"a name that a longer text moves\",\"chord\":1.0}", "is as it was");
+    pavan_airfoil_profile_drop(&drawn);
+    var agree = 0;
+    var n = 0;
+    while (n < 200) {
+        agree = agree + in_place(n);
+        n = n + 1;
+    }
+    assert_eq(agree, 200, "and so is a name of 0 to 199 bytes, wherever the text outgrows its block");
+
+    test_group("a list that is no text");                          # json.cyr's header rules it out: the JSON is wrong
+    var v: PavanVortexSet;
+    var one: PavanVortexFilament;
+    pavan_vortex_set_init(&v);
+    memset(&one, 0, sizeof(PavanVortexFilament));
+    assert_eq(pavan_vortex_set_add(&v, &one) | pavan_vortex_set_add(&v, &one), 0, "two vortices");
+    assert_eq(pavan_vortex_set_to_json(&v, _pavan_field(&v, 0)), 0, "and their JSON after them");
+    assert(v.filaments.len < 1000, "does not grow without end");
+    pavan_vortex_set_drop(&v);
+    var b: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&b);
+    assert_eq(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, 9), 0, "nine stations");
+    var laminar = &b + offsetof(PavanBoundaryLayerProfile, is_laminar);
+    assert_eq(pavan_boundary_layer_to_json(&b, laminar), 0, "and theirs in the list of where they are laminar");
+    assert(b.is_laminar.len < 2000, "does not either");
+    pavan_boundary_layer_drop(&b);
+    pavan_flow_field_init(&f);
+    assert_eq(pavan_flow_field_uniform(&f, 5, 4, 0.0, 0.0, 0.5, 3.0, 4.0), 0, "a field of twenty points");
+    assert_eq(pavan_flow_field_to_json(&f, _pavan_field(&f, 0)), 0, "and its JSON after its velocities");
+    assert(f.velocities.len < 20000, "nor does that");
+    pavan_flow_field_drop(&f);
+    return 0;
+}
+
+# 1 when a section's JSON after its own name, of `n` bytes with a quotation mark in every seven, is the same bytes as
+# after a copy of that name in another buffer. Freed memory is poisoned, so a name read where it was is seen.
+#must_use
+fn in_place(n): i64 {
+    var a: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&a);
+    var name: *PavanBuf = &a + offsetof(PavanAirfoilProfile, designation);
+    var apart: PavanBuf;
+    pavan_buf_init(&apart, 0);
+    var e = 0;
+    var i = 0;
+    while (i < n) {
+        var letter[8];
+        store8(&letter, 97 + i % 26);
+        if (i % 7 == 6) { store8(&letter, 34); }
+        e = e | _pavan_buf_append(name, &letter, 1, 1) | _pavan_buf_append(&apart, &letter, 1, 1);
+        i = i + 1;
+    }
+    e = e | pavan_airfoil_profile_to_json(&a, &apart) | pavan_airfoil_profile_to_json(&a, name);
+    var ok = e == 0 && name.len == apart.len;
+    if (ok) { ok = memeq(name.ptr, apart.ptr, name.len) == 1; }
+    pavan_airfoil_profile_drop(&a);
+    pavan_buf_drop(&apart);
+    return ok;
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    test_growth();
+    test_region();
+    test_own_lists();
+    test_refusals();
+    test_replaced_input();
+    test_json_in_place();
+    test_long_json();
+    test_group("in all of it");
+    assert_eq(fl_live_count(), 0, "every block is freed");
+    assert_eq(fl_poison_violations(), 0, "nothing is written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

@@ -1,7 +1,9 @@
 # airfoil.cyr — NACA four-digit sections: thickness, camber line and surface points (airfoil.rs).
 #
-# The thickness is NACA's y_t = 5t (0.2969√x − 0.1260x − 0.3516x² + 0.2843x³ − 0.1015x⁴), its open trailing edge
-# included, and the camber line two parabolas that meet at the greatest camber.
+# The thickness is NACA's y_t = 5t (0.2969√x − 0.1260x − 0.3516x² + 0.2843x³ − 0.1015x⁴), and the camber
+# line two parabolas that meet at the greatest camber (NACA Report 460, 1933, pages 4 and 5,
+# https://ntrs.nasa.gov/citations/19930091108). The trailing edge is open by design: the report asks for an ordinate
+# of 0.002 at x = 1 of a section 20 % thick. The panel method closes it (src/panel.cyr).
 
 # A section, as fractions of the chord: greatest camber (first digit/100), its position (second digit/10) and greatest
 # thickness (the last two digits/100).
@@ -56,16 +58,43 @@ fn pavan_naca_is_symmetric(p: *PavanNacaProfile): bool {
     return p.max_camber == 0.0;
 }
 
-# (x, 1 − x) of station i of n, by full-cosine spacing, x = ½(1 − cos(πi/(n − 1))) = sin²(πi/(2(n − 1))): each of the
-# two is accurate however small it is. The points crowd at the edges, which the panel method needs to converge.
+# x of station i of n, by full-cosine spacing, x = ½(1 − cos(πi/(n − 1))) = sin²(πi/(2(n − 1))): accurate
+# however small it is. So is 1 − x, the x of station n − 1 − i. The points crowd at the edges, where the flow
+# changes fastest.
 #must_use
-fn _pavan_naca_station(i, n): (f64, f64) {
+fn _pavan_naca_station(i, n): f64 {
     var last = n - 1;
     if (last < 1) { last = 1; }
     var half: f64 = _PAVAN_HALF_PI / f64_from(last);
     var s: f64 = _pavan_sin(half * f64_from(i));
-    var c: f64 = _pavan_sin(half * f64_from(last - i));
-    return (s * s, c * c);
+    return s * s;
+}
+
+# at − x for station i of n, x its rounded place and u that of 1 − x. Behind a camber's place that is itself behind
+# mid-chord it is u − (1 − at): a station halfway between that place and the trailing edge has a slope that hardly
+# depends on the place, and x would bring in a rounding that may be large beside what is left of the chord.
+#
+# Within a few last places of the station the sign is only the rounding's, and the camber line's two parabolas bend by
+# 1/at² and 1/(1 − at)²: there the place is the square of a pair of f64s, the sine of the station's angle. An f64's
+# sine and cosine point in a direction that is a little off: turned back by what its own angle lacks, it is right.
+#must_use
+fn _pavan_naca_ahead(at: f64, x: f64, u: f64, i, n): f64 {
+    var ahead: f64 = at - x;
+    var near: f64 = 0.0000000000009094947017729282379150390625;     # 2^-40
+    if (!(f64_abs(ahead) <= near * at)) {
+        if (ahead < 0.0 && at > 0.5 && at < 1.0) { return u - (1.0 - at); }
+        return ahead;
+    }
+    var turn: f64[4];                                               # the cosine and the sine, pairs
+    var low: f64 = 0.5 * _PAVAN_PI_LOW;
+    var h, l = _pavan_dd_mul(_PAVAN_HALF_PI, low, f64_from(i), 0.0);
+    h, l = _pavan_dd_div(h, l, f64_from(n - 1), 0.0);
+    _pavan_dd_direction(&turn, h);
+    var off, off_low = _pavan_dd_angle(turn[2], turn[3], turn[0], turn[1]);
+    off = (h - off) - off_low + l;
+    h, l = _pavan_dd_add(turn[2], turn[3], off * turn[0], 0.0);
+    h, l = _pavan_dd_mul(h, l, h, l);
+    return (at - h) - l;
 }
 
 # The half thickness of a section of thickness t at x = 1 − u. NACA's coefficients are whole ten-thousandths; behind
@@ -80,32 +109,65 @@ fn _pavan_naca_half_thickness(t: f64, x: f64, u: f64): f64 {
     } else {
         sum = 21.0 + u * (3823.0 - 2969.0 / (1.0 + root) - u * (1077.0 - u * (1217.0 - 1015.0 * u)));
     }
-    return t * sum / 2000.0;
+    return _pavan_product(t, sum, 1.0, 1.0, 2000.0, 1.0, 1.0);
 }
 
-# (y_c, dy_c/dx) of the camber line at x = 1 − u. A camber position of 0 has no line, and one of 1 or more a single
-# parabola over the whole chord.
+# The slope of a camber line, 2^1000, past which an f64 may not hold its cosine.
+const _PAVAN_NACA_STEEP = 0x7E70000000000000;
+
+# How long the camber line's parabola is that a place `ahead` before the camber's position is on: the position itself,
+# or what is behind it.
+#must_use
+#pure
+fn _pavan_naca_side(at: f64, ahead: f64): f64 {
+    if (ahead <= 0.0 && at < 1.0) { return 1.0 - at; }
+    return at;
+}
+
+# y over the size of the camber line's slope, 2 m ahead/side²: y times the cosine where the slope is so steep that an
+# f64 does not hold the cosine, or not the slope.
+#must_use
+#pure
+fn _pavan_naca_over_slope(p: *PavanNacaProfile, ahead: f64, y: f64): f64 {
+    var side: f64 = _pavan_naca_side(p.camber_position, ahead);
+    var m, e = _pavan_split(y);
+    m, e = _pavan_times(m, e, side);
+    m, e = _pavan_times(m, e, side);
+    var n, f = _pavan_split(2.0 * ahead);
+    n, f = _pavan_times(n, f, p.max_camber);
+    return _pavan_scaled(m / f64_abs(n), e - f);
+}
+
+# (y_c, dy_c/dx) of the camber line at x = 1 − u.
 #must_use
 #pure
 fn _pavan_naca_camber(p: *PavanNacaProfile, x: f64, u: f64): (f64, f64) {
+    return _pavan_naca_line(p, x, u, p.camber_position - x);
+}
+
+# The same, `ahead` the camber's position less x. A position of 0 has no line, and one of 1 or more a single parabola
+# over the whole chord.
+#must_use
+#pure
+fn _pavan_naca_line(p: *PavanNacaProfile, x: f64, u: f64, ahead: f64): (f64, f64) {
     var m: f64 = p.max_camber;
     var at: f64 = p.camber_position;
     if (m == 0.0 || at == 0.0) { return (0.0, 0.0); }
-    var side: f64 = at;
+    var side: f64 = _pavan_naca_side(at, ahead);
     var from: f64 = x;
-    if (x >= at && at < 1.0) {
-        side = 1.0 - at;
-        from = u;
-    }
-    # Both parabolas are m z (2 − z), z the distance from their own end over its length.
+    if (ahead <= 0.0 && at < 1.0) { from = u; }
+    # Both parabolas are m z (2 − z), z the distance from their own end over its length. Over a length that is more
+    # than the chord, z and the length's square may leave the f64s, and m over the length does not.
     var z: f64 = from / side;
-    return (m * z * (2.0 - z), 2.0 * m * (at - x) / (side * side));
+    if (side > 1.0) { return (m / side * from * (2.0 - z), 2.0 * (m / side * (ahead / side))); }
+    return (m * z * (2.0 - z), m * (2.0 * (ahead / side) / side));
 }
 
 # Fills the buffers `upper` and `lower` with the `num_points` PavanPoints of each surface, from the leading edge at
-# x = 0 to the trailing edge at x = 1; they must be initialised, and what they held is written over. A point is the
-# camber line's, half a thickness up or down its normal. PAVAN_ERR_OUT_OF_MEMORY, with both empty, when they cannot be
-# had; a count below 1 gives none.
+# x = 0 to the trailing edge at x = 1; they must be initialised, and two different ones, and what they held is written
+# over. A point is the camber line's, half a thickness up or down its normal. PAVAN_ERR_OUT_OF_MEMORY, with both empty,
+# when they cannot be had; a count below 1 gives none.
+#must_use
 fn pavan_naca_surface_coordinates(p: *PavanNacaProfile, num_points, upper: *PavanBuf, lower: *PavanBuf): i64 {
     upper.len = 0;
     lower.len = 0;
@@ -117,20 +179,39 @@ fn pavan_naca_surface_coordinates(p: *PavanNacaProfile, num_points, upper: *Pava
         #endif
         return PAVAN_ERR_OUT_OF_MEMORY;
     }
+    # Each station once: it is point i's x, kept with it, and 1 − x for the point as far from the other edge.
     var i = 0;
     while (i < num_points) {
-        var x, u = _pavan_naca_station(i, num_points);
-        var yt: f64 = _pavan_naca_half_thickness(p.max_thickness, x, u);
-        var yc, slope = _pavan_naca_camber(p, x, u);
-        var along: f64 = _pavan_hypot(1.0, slope);
-        var cos_t: f64 = 1.0 / along;
-        var sin_t: f64 = slope / along;
+        var at: f64 = _pavan_naca_station(i, num_points);
+        var one: *PavanPoint = pavan_point_at(upper, i);
+        var other: *PavanPoint = pavan_point_at(lower, num_points - 1 - i);
+        one.x = at;
+        other.x = at;
+        i = i + 1;
+    }
+    if (num_points == 1) { pavan_point_at(lower, 0).x = 1.0; }                     # the leading edge alone
+    var steep: f64 = _PAVAN_NACA_STEEP;
+    i = 0;
+    while (i < num_points) {
         var up: *PavanPoint = pavan_point_at(upper, i);
         var down: *PavanPoint = pavan_point_at(lower, i);
-        up.x = x - yt * sin_t;
-        up.y = yc + yt * cos_t;
-        down.x = x + yt * sin_t;
-        down.y = yc - yt * cos_t;
+        var x: f64 = up.x;
+        var u: f64 = down.x;
+        var yt: f64 = _pavan_naca_half_thickness(p.max_thickness, x, u);
+        var ahead: f64 = _pavan_naca_ahead(p.camber_position, x, u, i, num_points);
+        var yc, slope = _pavan_naca_line(p, x, u, ahead);
+        var along: f64 = _pavan_hypot(1.0, slope);
+        var back: f64 = yt * (slope / along);                        # half a thickness along the normal
+        var rise: f64 = yt * (1.0 / along);
+        if (f64_abs(slope) > steep) {                                # the normal lies along the chord
+            back = yt;
+            if (slope < 0.0) { back = -yt; }
+            rise = _pavan_naca_over_slope(p, ahead, yt);
+        }
+        up.x = x - back;
+        up.y = yc + rise;
+        down.x = x + back;
+        down.y = yc - rise;
         i = i + 1;
     }
     upper.len = num_points;
@@ -139,11 +220,13 @@ fn pavan_naca_surface_coordinates(p: *PavanNacaProfile, num_points, upper: *Pava
 }
 
 # Appends the section's JSON, as serde_json writes 1.1.1's NacaProfile.
+#must_use
 fn pavan_naca_to_json(p: *PavanNacaProfile, out: *PavanBuf): i64 {
     return _pavan_json_put_record(out, p, "max_camber\0camber_position\0max_thickness\0");
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_naca_from_json(profile: *PavanNacaProfile, p, n, err: *PavanError): i64 {
     return _pavan_json_read_record(profile, "max_camber\0camber_position\0max_thickness\0", p, n, err);
 }

@@ -11,14 +11,26 @@
 # (density (kg/m³), pressure (Pa), temperature (K)) of the ISA at a geopotential altitude (m).
 #must_use
 fn pavan_altitude_to_flight_conditions(altitude_m: f64): (f64, f64, f64) {
-    var rho: f64 = pavan_standard_density(altitude_m);
-    var p: f64 = pavan_standard_pressure(altitude_m);
+    var rho: f64 = 0.0;
+    var p: f64 = 0.0;
     var t: f64 = pavan_standard_temperature(altitude_m);
+    if (altitude_m < _PAVAN_ISA_DEEP) {
+        rho = pavan_standard_density(altitude_m);
+        p = pavan_standard_pressure(altitude_m);
+        return (rho, p, t);
+    }
+    # The same bits as those two give, with one logarithm for both.
+    var i = _pavan_isa_layer(altitude_m);
+    var grow: f64 = _pavan_isa_growth(i, altitude_m);
+    rho = _PAVAN_ISA_RHO[i] * _pavan_exp(_PAVAN_ISA_ED[i] * grow);
+    p = _PAVAN_ISA_P[i] * _pavan_exp(_PAVAN_ISA_EP[i] * grow);
     return (rho, p, t);
 }
 
-# The true airspeed (m/s) of a vehicle that moves over the ground at `ground_speed_ms` against a wind component
-# `headwind_ms`, negative for a tailwind. A true airspeed has the wind in it already: do not pass one here.
+# The airspeed along its track (m/s) of a vehicle that moves over the ground at `ground_speed_ms` against a wind
+# component `headwind_ms`, negative for a tailwind. It is the true airspeed when the wind has no component across the
+# track or vertical; with one of w that is √(this² + w²). A true airspeed has the wind in it already: do not pass
+# one here.
 #must_use
 #pure
 fn pavan_wind_to_effective_airspeed(ground_speed_ms: f64, headwind_ms: f64): f64 {
@@ -26,6 +38,36 @@ fn pavan_wind_to_effective_airspeed(ground_speed_ms: f64, headwind_ms: f64): f64
 }
 
 # ── pravash: fluid dynamics ─────────────────────────────────────────────────────────────────────────────────────────
+
+# Σ C_p ℓ n_y as (m, e), m 2^e, where a part or the sum may leave the f64s: in units of the largest part's 2^top.
+#must_use
+fn _pavan_cp_sum(cp_values: *f64, panel_lengths: *f64, panel_normals_y: *f64, n): (f64, i64) {
+    var sum: f64 = 0.0;
+    var lost: f64 = 0.0;
+    var top = 0;
+    var parts = 0;
+    var round = 0;
+    while (round < 2) {
+        var i = 0;
+        while (i < n) {
+            var m, e = _pavan_split(cp_values[i]);
+            m, e = _pavan_times(m, e, panel_lengths[i]);
+            m, e = _pavan_times(m, e, panel_normals_y[i]);
+            if (round == 1) {
+                var s, off = _pavan_two_sum(sum, _pavan_scaled(m, e - top));
+                sum = s;
+                lost = lost + off;
+            } elif (m != 0.0 && (parts == 0 || e > top)) {
+                top = e;
+                parts = 1;
+            }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    if (lost != lost) { lost = 0.0; }                               # the sum is infinite, and lost nothing
+    return (sum + lost, top);
+}
 
 # The pressure force per unit span along y (N/m) on `n` panels, −Σ C_p ℓ n_y q: f64s at `cp_values`, `panel_lengths`
 # (m) and `panel_normals_y`, the outward normals' y, and q the dynamic pressure (Pa). It is the lift when x is along
@@ -35,15 +77,26 @@ fn pavan_cp_to_lift_per_span(cp_values: *f64, panel_lengths: *f64, panel_normals
   dynamic_pressure: f64): f64 {
     var sum: f64 = 0.0;
     var lost: f64 = 0.0;
+    var whole = 1;
     var i = 0;
     while (i < n) {
-        var part: f64 = cp_values[i] * panel_lengths[i] * panel_normals_y[i];
+        var turned: f64 = cp_values[i] * panel_lengths[i];
+        var part: f64 = turned * panel_normals_y[i];
+        if (part != 0.0 || (cp_values[i] != 0.0 && panel_lengths[i] != 0.0 && panel_normals_y[i] != 0.0)) {
+            whole = whole & _pavan_is_normal(turned) & _pavan_is_normal(part);
+        }
         var s, e = _pavan_two_sum(sum, part);
         sum = s;
         lost = lost + e;
         i = i + 1;
     }
-    return -(sum + lost) * dynamic_pressure;
+    var force: f64 = (sum + lost) * dynamic_pressure;
+    if (whole == 0 || _pavan_is_finite(force) == 0) {
+        var m, e = _pavan_cp_sum(cp_values, panel_lengths, panel_normals_y, n);
+        m, e = _pavan_times(m, e, dynamic_pressure);
+        force = _pavan_scaled(m, e);
+    }
+    return 0.0 - force;                                             # a sum of 0 gives 0, not −0
 }
 
 # Reynolds number ρ|V|L/μ; 0 for a viscosity that is not positive.
@@ -52,14 +105,24 @@ fn pavan_cp_to_lift_per_span(cp_values: *f64, panel_lengths: *f64, panel_normals
 fn pavan_flow_to_reynolds(velocity_ms: f64, density_kg_m3: f64, characteristic_length_m: f64,
   viscosity_pa_s: f64): f64 {
     if (viscosity_pa_s <= 0.0) { return 0.0; }
-    return density_kg_m3 * f64_abs(velocity_ms) * characteristic_length_m / viscosity_pa_s;
+    var speed: f64 = f64_abs(velocity_ms);
+    return _pavan_product(density_kg_m3, speed, characteristic_length_m, 1.0, viscosity_pa_s, 1.0, 1.0);
 }
 
 # ── goonj: acoustics ────────────────────────────────────────────────────────────────────────────────────────────────
 
-# A flow's aeroacoustic source power as a level (dB re 1 pW), by Lighthill's scaling P ∝ ρV³L²M⁵I², M = V/c and I the
-# turbulent intensity, held to [0, 1]. The factor of proportionality is not calibrated: use differences of levels, not
-# a level by itself. 0 for a power that is not positive, and for a sound speed or length that is not.
+# ρV³L²M⁵I², M = V/c: the power of a flow's sound but for its factor.
+#must_use
+fn _pavan_source_power(rho: f64, v: f64, c: f64, l: f64, ti: f64): f64 {
+    var mach: f64 = v / c;
+    var root: f64 = v * l * mach * mach * ti;                       # P = ρ V M root²
+    return rho * v * mach * root * root;
+}
+
+# A flow's aeroacoustic source power as a level (dB re 1 pW), by Lighthill's scaling P ∝ ρV³L²M⁵, M = V/c, which
+# is ρV⁸L²/c⁵ (NASA CR-189717, section 2.1), times I², I the turbulent intensity, held to [0, 1]: a factor of the
+# model's own. The factor of proportionality is not calibrated: use differences of levels, not a level by itself. 0 for
+# a power that is not positive, and for a sound speed or length that is not.
 #must_use
 fn pavan_flow_to_aeroacoustic_power_db(velocity_ms: f64, density_kg_m3: f64, speed_of_sound: f64,
   turbulent_intensity: f64, reference_length_m: f64): f64 {
@@ -67,20 +130,27 @@ fn pavan_flow_to_aeroacoustic_power_db(velocity_ms: f64, density_kg_m3: f64, spe
     var ti: f64 = _pavan_clamp(turbulent_intensity, 0.0, 1.0);
     var v: f64 = f64_abs(velocity_ms);
     if (density_kg_m3 <= 0.0 || v == 0.0 || ti == 0.0) { return 0.0; }
-    var mach: f64 = v / speed_of_sound;
-    var root: f64 = v * reference_length_m * mach * mach * ti;      # P = ρ V M root²
-    var power: f64 = density_kg_m3 * v * mach * root * root;
+    var power: f64 = _pavan_source_power(density_kg_m3, v, speed_of_sound, reference_length_m, ti);
+    # An ordinary power may come from products that were not: under the normal f64s they have lost their digits. Of the
+    # partial products only ρV, ρVM and VL can be there beside such a power.
+    var least: f64 = 0x0010000000000000;                            # 2^-1022, the least normal f64
+    var flux: f64 = density_kg_m3 * v;
+    var whole = 0;
+    if (flux >= least && flux * (v / speed_of_sound) >= least && v * reference_length_m >= least) { whole = 1; }
     var level: f64 = 0.0;
-    if (power > 0.0000000000000000000000000000000000000000000000000000000000001
+    if (whole == 1 && power > 0.0000000000000000000000000000000000000000000000000000000000001
       && power < 10000000000000000000000000000000000000000000000000000000000000.0) {
         level = _pavan_log10(power * 1000000000000.0);
-    } else {                                                        # past an f64, or near it: factor by factor
-        var lr: f64 = _pavan_log10(density_kg_m3);
-        var lv: f64 = _pavan_log10(v);
-        var lc: f64 = _pavan_log10(speed_of_sound);
-        var ll: f64 = _pavan_log10(reference_length_m);
-        var li: f64 = _pavan_log10(ti);
-        level = 12.0 + lr + 8.0 * lv - 5.0 * lc + 2.0 * ll + 2.0 * li;
+    } else {                                                        # the powers of 2 apart
+        var rm, re = _pavan_split(density_kg_m3);
+        var vm, ve = _pavan_split(v);
+        var cm, ce = _pavan_split(speed_of_sound);
+        var lm, le = _pavan_split(reference_length_m);
+        var im, ie = _pavan_split(ti);
+        power = _pavan_source_power(rm, vm, cm, lm, im);
+        level = 12.0 + _pavan_log10(power);
+        level = level + f64_from(re + 8 * ve - 5 * ce + 2 * le + 2 * ie) * _PAVAN_LG_2;
+        if (level == -_pavan_inf()) { return 0.0; }                 # no power at all: an infinite sound speed
     }
     return 10.0 * level;
 }
@@ -92,7 +162,7 @@ fn pavan_flow_to_aeroacoustic_power_db(velocity_ms: f64, density_kg_m3: f64, spe
 fn pavan_mach_to_shock_noise_db(mach: f64): f64 {
     if (mach <= 0.8) { return 0.0; }
     if (mach >= 1.5) { return 20.0; }
-    return (mach - 0.8) * 200.0 / 7.0;
+    return f64_fma(5.0, mach, -4.0) * 40.0 / 7.0;                   # M − 4/5 times 5, for 0.8 is no f64
 }
 
 # ── ushma: heat ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -103,14 +173,21 @@ fn pavan_mach_to_shock_noise_db(mach: f64): f64 {
 #must_use
 #pure
 fn pavan_stagnation_to_heat_flux(stag_temperature_k: f64, wall_temperature_k: f64, convection_coeff_w_m2_k: f64): f64 {
-    return convection_coeff_w_m2_k * (stag_temperature_k - wall_temperature_k);
+    var rise: f64 = stag_temperature_k - wall_temperature_k;
+    if (_pavan_is_finite(rise) == 0) {                              # half of it may be finite
+        rise = 0.5 * stag_temperature_k - 0.5 * wall_temperature_k;
+        return _pavan_product(rise, convection_coeff_w_m2_k, 2.0, 1.0, 1.0, 1.0, 1.0);
+    }
+    return convection_coeff_w_m2_k * rise;
 }
 
 # Stagnation temperature T(1 + M²/5) (K) of air, γ = 1.4.
 #must_use
 #pure
 fn pavan_mach_to_stagnation_temperature(mach: f64, static_temperature_k: f64): f64 {
-    return static_temperature_k * (1.0 + mach * mach / 5.0);
+    var square: f64 = mach * mach;
+    if (square == _pavan_inf()) { return _pavan_product(static_temperature_k, mach, mach, 1.0, 5.0, 1.0, 1.0); }
+    return static_temperature_k * (1.0 + square / 5.0);
 }
 
 # Heating rate (W/m²) from a skin friction coefficient, by Reynolds' analogy St = C_f/2 (its factor 1):
@@ -120,5 +197,11 @@ fn pavan_mach_to_stagnation_temperature(mach: f64, static_temperature_k: f64): f
 fn pavan_skin_friction_to_heat_flux(cf: f64, dynamic_pressure_pa: f64, velocity_ms: f64, specific_heat_j_per_kg_k: f64,
   temp_diff_k: f64): f64 {
     if (velocity_ms <= 0.0) { return 0.0; }
-    return cf * (dynamic_pressure_pa / velocity_ms) * specific_heat_j_per_kg_k * temp_diff_k;
+    var flux: f64 = dynamic_pressure_pa / velocity_ms;
+    var share: f64 = cf * flux;
+    var per_kelvin: f64 = share * specific_heat_j_per_kg_k;
+    if (_pavan_is_normal(flux) & _pavan_is_normal(share) & _pavan_is_normal(per_kelvin)) {
+        return per_kelvin * temp_diff_k;
+    }
+    return _pavan_product(cf, dynamic_pressure_pa, specific_heat_j_per_kg_k, temp_diff_k, velocity_ms, 1.0, 1.0);
 }

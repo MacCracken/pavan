@@ -1,0 +1,1207 @@
+# cfd_parts.tcyr — the parts of the CFD's solver by themselves, each against what is worked out by hand for a simple
+# section or a simple flow: the areas that the section leaves open, the forces of a given pressure and a given shear,
+# the terms of the momentum equation, the pressure's matrix, the far field and the picture.
+
+include "lib/thread.cyr"
+include "lib/pravash.cyr"
+include "tests/lib.cyr"
+include "src/cfd.cyr"
+
+# The simulation here: main gives it its memory, zeros, which hold nothing.
+var FLOW: *PavanAirfoilCfd = 0;
+var UPPER = PavanBuf { 0, 0, 0, 0 };
+var LOWER = PavanBuf { 0, 0, 0, 0 };
+var TABLE = PavanBuf { 0, 0, 0, 0 };
+
+# The f64s at an address.
+fn f64s(p): *f64 { return p; }
+
+# Makes FLOW 60 by 30 cells about a rhombus on the chord line, from (0, 0) by (½, ±half) to (1, 0), in a stream of a
+# speed (m/s) and an angle in degrees: 10 cells to its chord of 1 m, and 40 of the solver's.
+fn rhombus_in(half: f64, speed: f64, degrees: f64): i64 {
+    var c: PavanAirfoilCfdConfig;
+    pavan_airfoil_cfd_config_default_for(&c, speed, 0.0);
+    c.grid_nx = 60;
+    c.grid_ny = 30;
+    c.domain_width = 6.0;
+    c.angle_of_attack_rad = rad(degrees);
+    UPPER.len = 0;
+    LOWER.len = 0;
+    var e = pavan_buf_add_point(&UPPER, 0.0, 0.0) | pavan_buf_add_point(&UPPER, 0.5, half);
+    e = e | pavan_buf_add_point(&UPPER, 1.0, 0.0) | pavan_buf_add_point(&LOWER, 0.0, 0.0);
+    e = e | pavan_buf_add_point(&LOWER, 0.5, 0.0 - half) | pavan_buf_add_point(&LOWER, 1.0, 0.0);
+    pavan_airfoil_cfd_drop(FLOW);
+    memset(FLOW, 0, sizeof(PavanAirfoilCfd));
+    return e | _pavan_cfd_make(FLOW, &UPPER, &LOWER, &TABLE, &c, 0);
+}
+
+# The same in 50 m/s.
+fn rhombus(half: f64, degrees: f64): i64 {
+    return rhombus_in(half, 50.0, degrees);
+}
+
+# FLOW made that of a plate, a rhombus of no height, at a Reynolds number and an angle in degrees.
+fn plate(reynolds: f64, degrees: f64): i64 {
+    # US76: μ = 1.7894e-5 Pa·s and ρ = 1.2250 kg/m³ at sea level
+    return rhombus_in(0.0, reynolds * 0.000017894 / 1.225, degrees);
+}
+
+# FLOW with the section taken out: a stream alone, on the same grid.
+fn empty(degrees: f64): i64 {
+    var e = rhombus(0.25, degrees);
+    memset(FLOW.cells.ptr, 0, 8 * FLOW.cells.len);
+    FLOW.joins.len = 0;
+    var table: *f64 = f64s(TABLE.ptr);
+    var i = 0;
+    while (i < _PAVAN_CFD_PAIRS / 2 * (FLOW.chord + 2)) {
+        table[2 * i] = 1000.0;
+        table[2 * i + 1] = 0.0 - 1000.0;
+        i = i + 1;
+    }
+    _pavan_cfd_cut(FLOW, table, 0.0, 0.0);
+    e = e | _pavan_cfd_share(FLOW);
+    _pavan_cfd_couple(FLOW);
+    _pavan_cfd_grids(FLOW);
+    give(0, FLOW.run_x, 0.0, 0.0, 0.0);
+    give(1, FLOW.run_y, 0.0, 0.0, 0.0);
+    return e;
+}
+
+# Where cell (i, j)'s velocity along x (`up` 0) or y (1) is.
+#must_use
+fn place(up, i, j): (f64, f64) {
+    var s: *PavanAirfoilCfd = FLOW;
+    var x: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_AT + up);
+    var y: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_AT + 1 - up);
+    var wide: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_WIDTH + up);
+    var high: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_WIDTH + 1 - up);
+    var last = s.nx;
+    if (up) {
+        var n = i;
+        i = j;
+        j = n;
+        last = s.ny;
+    }
+    var along: f64 = x[last] + wide[last];
+    if (i <= last) { along = x[i]; }
+    var across: f64 = y[0] - 0.5 * high[0];
+    if (j > 0) { across = y[j - 1] + 0.5 * high[j]; }
+    if (up) { return (across, along); }
+    return (along, across);
+}
+
+# Makes a velocity c + a x + b y + d y² at every one of its places in FLOW: the present one, the last, the one expected
+# and the next, and the flow through the faces with it.
+fn give(up, c: f64, a: f64, b: f64, d: f64): i64 {
+    var s: *PavanAirfoilCfd = FLOW;
+    var area: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA + up);
+    var guess: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_GUESS + up);
+    var flux: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_FLUX + up);
+    var j = 0;
+    while (j <= s.ny + 1) {
+        var i = 0;
+        while (i <= s.nx + 1) {
+            var k = j * s.wide + i;
+            var x, y = place(up, i, j);
+            guess[k] = c + a * x + b * y + d * y * y;
+            flux[k] = area[k] * guess[k];
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while (j < 3) {
+        memcpy(_pavan_cfd_speed(s, up, j), guess, 8 * s.size);
+        j = j + 1;
+    }
+    return 0;
+}
+
+# Makes the pressure a x + b y + c at the middle of every cell of FLOW.
+fn press(a: f64, b: f64, c: f64): i64 {
+    var s: *PavanAirfoilCfd = FLOW;
+    var p: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_P);
+    var j = 0;
+    while (j <= s.ny + 1) {
+        var i = 0;
+        while (i <= s.nx + 1) {
+            var unused, y = place(0, i, j);
+            var x, other = place(1, i, j);
+            p[j * s.wide + i] = a * x + b * y + c;
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn test_grid() {
+    test_group("the solver's grid");
+    assert_eq(rhombus(0.25, 0.0), 0, "about a rhombus half as thick as it is long");
+    var s: *PavanAirfoilCfd = FLOW;
+    var x: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_AT);
+    var y: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_AT + 1);
+    assert_eq(s.chord, 40, "four of its cells to one of the 10");
+    same(x[s.lead], 0.0, "a line at the leading edge");
+    same(x[s.lead + 40], 1.0, "one at the trailing edge");
+    same(y[s.level], 0.0, "and one at the chord line");
+    near(x[0], -5.0, 0.000000000001, "5 chords ahead, where the grid shows 1.5");
+    near(x[s.nx], 9.0, 0.000000000001, "8 behind, where it shows 3.5");
+    near(y[0], -5.25, 0.000000000001, "5 under the section");
+    near(y[s.ny], 5.25, 0.000000000001, "and over it");
+    var fair = 1;
+    var up = 0;
+    while (up < 2) {
+        var line: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_AT + up);
+        var width: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_WIDTH + up);
+        var last = s.nx;
+        if (up) { last = s.ny; }
+        var i = 1;
+        while (i <= last) {
+            fair = fair & (f64_abs(line[i] - line[i - 1] - width[i]) < 0.000000000001) & (width[i] > 0.02)
+            & (width[i] < width[i - 1] * 1.31) & (width[i] * 1.31 > width[i - 1]);
+            i = i + 1;
+        }
+        up = up + 1;
+    }
+    assert_eq(fair, 1, "each cell from line to line, and none more than 1.31 times the next");
+    assert_eq(s.parts, 2, "a step over one of the 10 is two of the solver's");
+    near(s.tau, 0.05, 0.0000000000000001, "each over two of the 40");
+    near(1.0 / s.viscosity, 3423000.0, 700.0, "50 m/s on 1 m at sea level: US76 has ν = 1.4607e-5 m²/s");
+
+    test_group("and what a longer window gives");
+    var line: f64[600];
+    var width: f64[600];
+    var lead = 0;
+    var n = _pavan_cfd_axis(0, 0, 0.025, 30.0, 0.1, 40, 0.25, 100.0, &lead);
+    var first = lead;
+    assert_eq(_pavan_cfd_axis(&line, &width, 0.025, 30.0, 0.1, 40, 0.25, 100.0, &lead), n, "as many when only counted");
+    assert_eq(lead, first, "and as many ahead");
+    near(line[0], -30.0, 0.00000000001, "it starts 30 chords ahead");
+    near(line[n], 101.0, 0.00000000001, "and ends 100 behind the section");
+    same(line[lead], 0.0, "0 and");
+    same(line[lead + 40], 1.0, "1 are lines of it");
+    return 0;
+}
+
+# How far the solver's air goes from the section: ahead of it, behind it, and under and over the chord line, in chords.
+fn reaches(ahead: f64, behind: f64, half: f64, name): i64 {
+    var x: *f64 = _pavan_cfd_line(FLOW, _PAVAN_CFD_AT);
+    var y: *f64 = _pavan_cfd_line(FLOW, _PAVAN_CFD_AT + 1);
+    var off: f64 = f64_abs(x[0] + ahead) + f64_abs(x[FLOW.nx] - 1.0 - behind);
+    off = off + f64_abs(y[0] + half) + f64_abs(y[FLOW.ny] - half);
+    return near(off, 0.0, 0.0000000001, name);
+}
+
+# What a plate along a slow stream still does to it at the nearest edge, as a part of the stream's speed: out of the
+# wake it is a source of ½ C_d, which gives C_d/(4πr) at r chords, and Oseen's equations have C_d = 8π/(Re (S + 1)) with
+# S = ln(16/Re) − 0.57722 (Miyagi, J. Phys. Soc. Japan 19 (1964) 1063, as in arXiv 2605.19468). `log` is ln(16/Re).
+#must_use
+fn felt(reynolds: f64, log: f64): f64 {
+    var x: *f64 = _pavan_cfd_line(FLOW, _PAVAN_CFD_AT);
+    var y: *f64 = _pavan_cfd_line(FLOW, _PAVAN_CFD_AT + 1);
+    var r: f64 = _pavan_min(_pavan_min(0.0 - x[0], x[FLOW.nx] - 1.0), _pavan_min(0.0 - y[0], y[FLOW.ny]));
+    return 2.0 / (r * reynolds * (log + 0.42278));
+}
+
+fn test_room() {
+    test_group("room for a steep stream");
+    rhombus(0.25, 19.0);
+    reaches(5.0, 8.0, 5.25, "one of 19° has what a level one has");
+    rhombus(0.25, 21.0);
+    reaches(40.0, 40.0, 40.25, "one of 21°, whose wake does not leave on the right, 40 chords on every side");
+    rhombus(0.25, -90.0);
+    reaches(40.0, 40.0, 40.25, "so has one from above");
+    rhombus(0.25, 180.0);
+    reaches(40.0, 40.0, 40.25, "and one from behind");
+
+    test_group("and for a slow one");
+    plate(10.0, 0.0);
+    reaches(5.0, 8.0, 5.0, "at Re 10 it is what a fast one has");
+    plate(1.0, 0.0);
+    assert(felt(1.0, 2.772588722239781) < 0.02, "at Re 1 the edges are where a plate is felt by less than 2 %");
+    plate(0.1, 0.0);
+    assert(felt(0.1, 5.075173815233827) < 0.02, "and at Re 0.1");
+    plate(0.0001, 0.0);
+    reaches(1000.0, 1000.0, 1000.0, "but it is 1000 chords at the most");
+    return 0;
+}
+
+# A plate at Re 20 and 60°, which has a steady flow: Zhdanko and Kolomenskiy, arXiv 2605.19468, figure 5, have a C_l of
+# 0.817 and a C_d of 1.891 in free air. After 24 chords these are still settling, some 2 % above. The step is twice the
+# automatic one here, which what is settled does not depend on.
+fn test_steep() {
+    test_group("a plate in a steep stream");
+    assert_eq(plate(20.0, 60.0), 0, "at Re 20 and 60°");
+    FLOW.tau = 0.1;
+    var i = 0;
+    while (i < 240) {
+        _pavan_cfd_advance(FLOW);
+        i = i + 1;
+    }
+    near(FLOW.cl, 0.817, 0.03 * 0.817, "has the published lift");
+    near(FLOW.cd, 1.891, 0.03 * 1.891, "and drag");
+    return 0;
+}
+
+# What is open of the grid about a rhombus of slope ½, whose area is ¼.
+fn test_cut() {
+    test_group("what the section leaves open");
+    rhombus(0.25, 0.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    var volume: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_VOLUME);
+    var area_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA);
+    var area_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA + 1);
+    var rooms_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_ROOMS);
+    var rooms_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_ROOMS + 1);
+    var width: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_WIDTH);
+    var height: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_WIDTH + 1);
+    var solid: f64 = 0.0;
+    var air: f64 = 0.0;
+    var in_x: f64 = 0.0;
+    var in_y: f64 = 0.0;
+    var whole = 1;
+    var j = 1;
+    while (j <= s.ny) {
+        var i = 1;
+        while (i <= s.nx) {
+            var k = j * s.wide + i;
+            solid = solid + (1.0 - volume[k]) * width[i] * height[j];
+            air = air + volume[k] * width[i] * height[j];
+            in_x = in_x + rooms_x[k];
+            in_y = in_y + rooms_y[k];
+            var sides = (area_x[k] > 0.0) + (area_x[k - 1] > 0.0) + (area_y[k] > 0.0) + (area_y[k - s.wide] > 0.0);
+            whole = whole & (volume[k] >= 0.0) & (volume[k] <= 1.0) & (sides != 1) & ((volume[k] > 0.0) == (sides > 1));
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    near(solid, 0.25, 0.0005, "the area of the section is closed");
+    assert_eq(whole, 1, "a cell is closed on every side, or else open on two at least");
+    # The rim's velocities have the half cells ahead, and those of the outlet half a cell more.
+    var ahead: f64 = 0.5 * width[1] * 10.5;
+    var behind: f64 = 0.5 * width[s.nx] * 10.5;
+    near(in_x, air - ahead + behind, 0.0000000001, "all the air belongs to some velocity along x");
+    near(in_y, air - 0.5 * height[1] * 14.0 + 0.5 * height[s.ny] * 14.0, 0.0000000001, "and to some along y");
+    # At x = ¼ and ¾ it is ¼ thick, and at y = ±0.1 it is 0.6 long.
+    var at: i64[2];
+    at[0] = 10;
+    at[1] = 30;
+    var n = 0;
+    while (n < 2) {
+        var shut: f64 = 0.0;
+        j = 1;
+        while (j <= s.ny) {
+            shut = shut + height[j] - area_x[j * s.wide + s.lead + at[n]];
+            j = j + 1;
+        }
+        near(shut, 0.25, 0.0000000001, "a quarter of the way along it and a quarter from its end it is ¼ thick");
+        shut = 0.0;
+        var i = 1;
+        while (i <= s.nx) {
+            shut = shut + width[i] - area_y[(s.level + 4 - 8 * n) * s.wide + i];
+            i = i + 1;
+        }
+        near(shut, 0.6, 0.002, "a tenth of a chord over and under its chord line it is 0.6 long");
+        n = n + 1;
+    }
+    var mid: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_MID);
+    # At x = 0.275 it reaches 0.1375, the middle of the cell from 0.125 to 0.15.
+    near(area_x[(s.level + 6) * s.wide + s.lead + 11], 0.0125, 0.0000000000001, "half a face is open over it");
+    near(mid[(s.level + 6) * s.wide + s.lead + 11], 0.14375, 0.0000000000001, "and that half's middle is its place");
+    near(mid[(s.level - 5) * s.wide + s.lead + 11], -0.14375, 0.0000000000001, "and under it");
+    # The cells are squares here, so what two velocities in line rub through is the open part of the cell between.
+    var along_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_ALONG);
+    var along_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_ALONG + 1);
+    var worst: f64 = 0.0;
+    var cut = 0;
+    j = s.level - 9;
+    while (j <= s.level + 10) {
+        var i = s.lead + 1;
+        while (i <= s.lead + 40) {
+            var k = j * s.wide + i;
+            if (area_x[k] > 0.0 && area_x[k - 1] > 0.0) {
+                worst = _pavan_max(worst, f64_abs(along_x[k - 1] - volume[k]));
+                cut = cut + (volume[k] < 1.0);
+            }
+            if (area_y[k] > 0.0 && area_y[k - s.wide] > 0.0) {
+                worst = _pavan_max(worst, f64_abs(along_y[k - s.wide] - volume[k]));
+            }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    near(worst, 0.0, 0.000000000001, "the friction in a cell is by what is open of it");
+    # The surface climbs half a cell in each: every other one that it cuts is open ahead and behind.
+    assert_eq(cut, 40, "in those that are cut too");
+    return 0;
+}
+
+# What NACA sections leave of the grid, with 10 and with 20 of the caller's cells to the chord.
+fn test_sections() {
+    test_group("NACA sections in the solver's grid");
+    var c: PavanAirfoilCfdConfig;
+    var p: PavanNacaProfile;
+    var s: *PavanAirfoilCfd = FLOW;
+    var shut = 1;
+    var halves = 1;
+    var i = 0;
+    while (i < 16) {
+        pavan_airfoil_cfd_config_default_for(&c, 20.0, 0.0);
+        if (i % 2) {
+            c.grid_nx = 60;
+            c.grid_ny = 30;
+        }
+        # 0006 to 0024, then 2410 to 2419: slivers of cells at the nose that open to one side only are among them.
+        pavan_naca_new(&p, 0.0, 0.0, 0.06 + 0.025 * f64_from(i));
+        if (i > 7) { pavan_naca_new(&p, 0.02, 0.4, 0.01 * f64_from(2 + i)); }
+        pavan_airfoil_cfd_drop(s);
+        shut = shut & (pavan_airfoil_cfd_new(s, &p, &c, 0) == 0);
+        var volume: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_VOLUME);
+        var area_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA);
+        var area_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA + 1);
+        var wall_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_WALL);
+        var wall_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_WALL + 1);
+        var j = s.y0;
+        while (j <= s.y1) {
+            var a = s.lead;
+            while (a <= s.lead + s.chord + 1) {
+                var k = j * s.wide + a;
+                var sides = (area_x[k] > 0.0) + (area_x[k - 1] > 0.0) + (area_y[k] > 0.0) + (area_y[k - s.wide] > 0.0);
+                shut = shut & (sides != 1) & ((volume[k] > 0.0) == (sides > 1));
+                if (i < 8) {
+                    # Rows level + n and level + 1 − n, and the lines on top of level + n and level − n, are images.
+                    var other = (2 * s.level + 1 - j) * s.wide + a;
+                    halves = halves & (volume[k] == volume[other]) & (area_x[k] == area_x[other])
+                    & (area_y[k] == area_y[other - s.wide])
+                    & (f64_abs(wall_x[k] - wall_x[other]) <= 0.000000001 * wall_x[k])
+                    & (f64_abs(wall_y[k] - wall_y[other - s.wide]) <= 0.000000001 * wall_y[k]);
+                }
+                a = a + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(shut, 1, "no cell of any of them is open on one side alone");
+    assert_eq(halves, 1, "and those without camber leave as much, and are rubbed on as much, over as under them");
+    return 0;
+}
+
+# 1 when air gets from the top of the solver's grid to its lowest row through the columns of the chord alone, from one
+# open cell to the next by the open sides, for a section of this camber and thickness.
+#must_use
+fn lets_through(camber: f64, thickness: f64): i64 {
+    var c: PavanAirfoilCfdConfig;
+    var p: PavanNacaProfile;
+    var s: *PavanAirfoilCfd = FLOW;
+    pavan_airfoil_cfd_config_default_for(&c, 20.0, 0.0);
+    c.grid_nx = 60;
+    c.grid_ny = 30;
+    p.max_camber = camber;
+    p.camber_position = 0.4;
+    p.max_thickness = thickness;
+    pavan_airfoil_cfd_drop(s);
+    if (pavan_airfoil_cfd_new(s, &p, &c, 0) != 0) { return 1; }
+    var area_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA);
+    var area_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA + 1);
+    var wide = s.wide;
+    var first = s.lead + 1;
+    var last = s.lead + s.chord;
+    var seen: PavanBuf;
+    pavan_buf_init(&seen, 0);
+    if (_pavan_buf_reserve(&seen, s.size, 8) != PAVAN_ERR_NONE) { return 1; }
+    var mark: *i64 = _pavan_cfd_whole(seen.ptr);
+    memset(mark, 0, 8 * s.size);
+    var i = first;
+    while (i <= last) {
+        mark[s.ny * wide + i] = 1;
+        i = i + 1;
+    }
+    var more = 1;
+    while (more) {
+        more = 0;
+        var j = s.ny;
+        while (j >= 1) {
+            i = first;
+            while (i <= last) {
+                var k = j * wide + i;
+                if (mark[k] == 0) {
+                    mark[k] = (mark[k + wide] & (area_y[k] > 0.0)) | (mark[k - wide] & (area_y[k - wide] > 0.0));
+                    if (i < last) { mark[k] = mark[k] | (mark[k + 1] & (area_x[k] > 0.0)); }
+                    if (i > first) { mark[k] = mark[k] | (mark[k - 1] & (area_x[k - 1] > 0.0)); }
+                    more = more | mark[k];
+                }
+                i = i + 1;
+            }
+            j = j - 1;
+        }
+    }
+    var through = 0;
+    i = first;
+    while (i <= last) {
+        through = through | mark[wide + i];
+        i = i + 1;
+    }
+    pavan_buf_drop(&seen);
+    return through;
+}
+
+# A section that is thinner than a cell is closed all the same, from column to column where its mean line climbs.
+fn test_thin() {
+    test_group("a section thinner than a cell");
+    assert_eq(lets_through(0.1, 0.0), 0, "of a tenth camber and no thickness is closed");
+    assert_eq(lets_through(0.0 - 0.1, 0.0), 0, "and so is its image");
+    assert_eq(lets_through(0.04, 0.01), 0, "and one of 1 % thickness, which is 0.4 of a cell");
+    assert_eq(lets_through(0.0 - 0.04, 0.01), 0, "and its image");
+    assert_eq(lets_through(0.0, 0.0), 0, "and a plate");
+    return 0;
+}
+
+# A cell that the air can only enter by one side.
+fn test_pockets() {
+    test_group("a cell that nothing flows through");
+    # A bar from −0.1 to 0.1 all along the chord, with a slot of one cell's width half way down from the top of it.
+    rhombus(0.25, 0.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    var table: *f64 = f64s(TABLE.ptr);
+    var c = 0;
+    while (c <= s.chord + 1) {
+        var n = 0;
+        while (n <= _PAVAN_CFD_FINE_SUB) {
+            var row = _PAVAN_CFD_PAIRS * c + 2 * n;
+            table[row] = 1.0;
+            table[row + 1] = 0.0 - 1.0;
+            if (c >= 1 && c <= s.chord) {
+                table[row] = 0.0 - 0.1;
+                table[row + 1] = 0.1;
+                if (c == 20 && n < _PAVAN_CFD_FINE_SUB) { table[row + 1] = 0.05; }
+            }
+            n = n + 1;
+        }
+        c = c + 1;
+    }
+    memset(s.cells.ptr, 0, 8 * s.cells.len);
+    _pavan_cfd_cut(s, table, 0.0 - 0.1, 0.1);
+    var volume: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_VOLUME);
+    var area_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA + 1);
+    var k = (s.level + 4) * s.wide + s.lead + 20;
+    same(volume[k], 0.0, "a slot's top cell, open above alone, is closed");
+    same(volume[k - s.wide], 0.0, "and so is the one under it, which opened to that");
+    same(area_y[k], 0.0, "with the side to the air");
+    same(volume[k + s.wide], 1.0, "which stays");
+    return 0;
+}
+
+# The forces of a pressure and of a shear that are known, at 30° and at 0°.
+fn test_forces() {
+    test_group("the forces of a pressure");
+    rhombus(0.25, 30.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    give(0, 0.0, 0.0, 0.0, 0.0);
+    give(1, 0.0, 0.0, 0.0, 0.0);
+    press(0.0, 0.0, 7.0);
+    _pavan_cfd_forces(s);
+    near(s.cl, 0.0, 0.000000000000005, "an even one lifts nothing");
+    near(s.cd, 0.0, 0.000000000000005, "nor drags");
+    near(s.cm, 0.0, 0.000000000000005, "nor turns");
+    # ∮ p n over a closed curve is the integral of ∇p inside it: the force is −¼ along the gradient, at (½, 0).
+    press(0.0, 1.0, 0.0);
+    _pavan_cfd_forces(s);
+    near(s.cl, -0.4330127018922193, 0.001, "one that rises upwards pushes down: −2/4 cos 30°");
+    near(s.cd, -0.25, 0.001, "and forwards, −2/4 sin 30°");
+    near(s.cm, 0.125, 0.001, "behind the quarter chord, which turns the nose up: 2/4 times ¼");
+    press(1.0, 0.0, 0.0);
+    _pavan_cfd_forces(s);
+    near(s.cl, 0.25, 0.001, "one that rises downstream lifts 2/4 sin 30°");
+    near(s.cd, -0.4330127018922193, 0.001, "and pulls 2/4 cos 30°");
+    near(s.cm, 0.0, 0.000000000000005, "along the chord line, with no moment");
+
+    test_group("the forces of a shear");
+    # u = y over a plate and −y under it: a friction of ν on each side of 1. No flow is so: only the sum is tried.
+    rhombus(0.0, 0.0);
+    press(0.0, 0.0, 0.0);
+    give(1, 0.0, 0.0, 0.0, 0.0);
+    give(0, 0.0, 0.0, 1.0, 0.0);
+    var u: *f64 = _pavan_cfd_speed(s, 0, 0);
+    var k = 0;
+    while (k < s.size) {
+        u[k] = f64_abs(u[k]);
+        k = k + 1;
+    }
+    _pavan_cfd_forces(s);
+    near(s.cd / s.viscosity, 4.0, 0.04, "on both sides of a plate C_d is 4/Re");
+    near(s.cm, 0.0, 0.000000000000001, "with no moment");
+    give(0, 0.0, 0.0, 1.0, 0.0);
+    _pavan_cfd_forces(s);
+    near(s.cd, 0.0, 0.000000000000001, "one that goes back under it leaves no drag");
+    # Two frictions of ν over 1 at a height of 0.0125, where the velocities next to the plate are.
+    near(s.cm / s.viscosity, 0.05, 0.0005, "but turns the nose up");
+
+    # Both speeds are the distance to a rhombus of four sides √5/4 long: each side is rubbed with ν along x and along
+    # y.
+    rhombus(0.25, 0.0);
+    press(0.0, 0.0, 0.0);
+    var up = 0;
+    while (up < 2) {
+        var speed: *f64 = _pavan_cfd_speed(s, up, 0);
+        var mid: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_MID + up);         # of what is open of a face
+        var j = 0;
+        while (j <= s.ny + 1) {
+            var i = 0;
+            while (i <= s.nx + 1) {
+                var x, y = place(up, i, j);
+                if (mid[j * s.wide + i] != 0.0) {
+                    if (up) { x = mid[j * s.wide + i]; } else { y = mid[j * s.wide + i]; }
+                }
+                speed[j * s.wide + i] = (f64_abs(y) + 0.5 * f64_abs(x - 0.5) - 0.25) * 0.8944271909999159;    # 2/√5
+                i = i + 1;
+            }
+            j = j + 1;
+        }
+        up = up + 1;
+    }
+    _pavan_cfd_forces(s);
+    near(s.cd / s.viscosity, 4.47213595499958, 0.09, "round a rhombus of a perimeter of √5, C_d is 2√5/Re");
+    near(s.cl / s.viscosity, 4.47213595499958, 0.09, "and C_l as much");
+    near(s.cm / s.viscosity, -1.118033988749895, 0.03, "a quarter of a chord behind the axis");
+
+    # A wedge from (0, 0) to a trailing edge of the height ½ at 1. The air behind that goes up at its distance from it.
+    var c: PavanAirfoilCfdConfig;
+    pavan_airfoil_cfd_config_default_for(&c, 50.0, 0.0);
+    c.grid_nx = 60;
+    c.grid_ny = 30;
+    c.domain_width = 6.0;
+    UPPER.len = 0;
+    LOWER.len = 0;
+    var e = pavan_buf_add_point(&UPPER, 0.0, 0.0) | pavan_buf_add_point(&UPPER, 1.0, 0.25);
+    e = e | pavan_buf_add_point(&LOWER, 0.0, 0.0) | pavan_buf_add_point(&LOWER, 1.0, 0.0 - 0.25);
+    pavan_airfoil_cfd_drop(FLOW);
+    assert_eq(e | _pavan_cfd_make(FLOW, &UPPER, &LOWER, &TABLE, &c, 0), 0, "a wedge");
+    press(0.0, 0.0, 0.0);
+    give(0, 0.0, 0.0, 0.0, 0.0);
+    give(1, 0.0, 0.0, 0.0, 0.0);
+    var v: *f64 = _pavan_cfd_speed(s, 1, 0);
+    var j = s.y0;
+    while (j <= s.y1) {
+        var i = s.lead + s.chord + 1;
+        while (i <= s.nx) {
+            var x, y = place(1, i, j);
+            v[j * s.wide + i] = x - 1.0;
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    _pavan_cfd_forces(s);
+    near(s.cl / s.viscosity, 1.0, 0.02, "is rubbed on its blunt end: a C_l of 2 × ½/Re");
+    near(s.cm / s.viscosity, -0.75, 0.015, "three quarters of a chord behind the axis");
+    near(s.cd, 0.0, 0.000000000000001, "without a drag");
+    return 0;
+}
+
+# The terms of the momentum equation, each in a flow without a section where it is known.
+fn test_momentum() {
+    test_group("Koren's limiter");
+    same(_pavan_cfd_rise(1.0, 1.0), 1.0, "an even slope is kept");
+    same(_pavan_cfd_rise(1.0, 0.0 - 1.0), 0.0, "at a peak there is none");
+    near(_pavan_cfd_rise(1.0, 2.0), 1.3333333333333333, 0.0000000000000003, "(2 ahead + behind)/3");
+    near(_pavan_cfd_rise(0.0 - 2.0, 0.0 - 1.0), -1.6666666666666667, 0.0000000000000003, "for a fall too");
+    same(_pavan_cfd_rise(1.0, 10.0), 2.0, "at most twice the one ahead");
+    same(_pavan_cfd_rise(10.0, 1.0), 2.0, "or twice the one behind");
+
+    test_group("what moves a velocity");
+    empty(0.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    s.tau = 0.000001;
+    s.viscosity = 0.5;
+    press(0.0, 0.0, 0.0);
+    # u = 1 + 0.3 x and v = −0.3 y are free of divergence: −(u ∂x + v ∂y) u = −0.3 u and of v −0.09 y.
+    give(0, 1.0, 0.3, 0.0, 0.0);
+    give(1, 0.0, 0.0, 0.0 - 0.3, 0.0);
+    _pavan_cfd_momentum(s, 0);
+    _pavan_cfd_momentum(s, 1);
+    var worst: f64 = 0.0;
+    var worst_up: f64 = 0.0;
+    var u: *f64 = _pavan_cfd_speed(s, 0, 0);
+    var v: *f64 = _pavan_cfd_speed(s, 1, 0);
+    var u_next: *f64 = _pavan_cfd_speed(s, 0, 1);
+    var v_next: *f64 = _pavan_cfd_speed(s, 1, 1);
+    var j = s.level - 6;
+    while (j <= s.level + 6) {
+        var i = s.lead;
+        while (i <= s.lead + 40) {
+            var k = j * s.wide + i;
+            var unused, y = place(1, i, j);
+            worst = _pavan_max(worst, f64_abs((u_next[k] - u[k]) / s.tau + 0.3 * u[k]));
+            worst_up = _pavan_max(worst_up, f64_abs((v_next[k] - v[k]) / s.tau + 0.09 * y));
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    near(worst, 0.0, 0.000001, "a stream that quickens carries u away, −u ∂u/∂x");
+    near(worst_up, 0.0, 0.000001, "and v, −v ∂v/∂y, with the wind from below and from above");
+    # u = 1 + 0.2 y with v = 0.5: −v ∂u/∂y = −0.1.
+    give(0, 1.0, 0.0, 0.2, 0.0);
+    give(1, 0.5, 0.0, 0.0, 0.0);
+    _pavan_cfd_momentum(s, 0);
+    var k = s.level * s.wide + s.lead + 20;
+    near((u_next[k] - u[k]) / s.tau, -0.1, 0.000001, "a wind across a shear");
+    give(1, 0.0 - 0.5, 0.0, 0.0, 0.0);
+    _pavan_cfd_momentum(s, 0);
+    near((u_next[k] - u[k]) / s.tau, 0.1, 0.000001, "and one the other way");
+    # v = 0.4 x in u = 1: −u ∂v/∂x.
+    give(0, 1.0, 0.0, 0.0, 0.0);
+    give(1, 0.0, 0.4, 0.0, 0.0);
+    _pavan_cfd_momentum(s, 1);
+    near((v_next[k] - v[k]) / s.tau, -0.4, 0.000001, "the stream across a shear of v");
+    # v = 0.1 x² now, and none expected. A third-order scheme has the slope of a parabola right, −0.2 x, where the
+    # upwind one is half a cell behind; so what makes it third-order is not taken from the speeds expected.
+    s.viscosity = 0.0;
+    var i = 0;
+    while (i < s.wide) {
+        j = 0;
+        while (j <= s.ny + 1) {
+            var x, y = place(1, i, j);
+            v[j * s.wide + i] = 0.1 * x * x;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    memset(_pavan_cfd_column(s, _PAVAN_CFD_GUESS + 1), 0, 8 * s.size);
+    _pavan_cfd_momentum(s, 1);
+    var at_x, other = place(1, s.lead + 20, s.level);
+    near((v_next[k] - v[k]) / s.tau, -0.2 * at_x, 0.0001, "the stream along a parabola of v, by the present speeds");
+    s.viscosity = 0.5;
+    # u = y²: ν ∂²u/∂y² = 2ν.
+    give(0, 0.0, 0.0, 0.0, 1.0);
+    give(1, 0.0, 0.0, 0.0, 0.0);
+    _pavan_cfd_momentum(s, 0);
+    near((u_next[k] - u[k]) / s.tau, 1.0, 0.00001, "friction, 2ν on a parabola");
+    give(0, 0.0, 0.0, 0.0, 0.0);
+    press(0.7, 0.0 - 0.3, 0.0);
+    _pavan_cfd_momentum(s, 0);
+    _pavan_cfd_momentum(s, 1);
+    near(u_next[k] / s.tau, -0.7, 0.000001, "and a pressure, −∂p/∂x");
+    near(v_next[k] / s.tau, 0.3, 0.000001, "−∂p/∂y");
+    # All the air goes back at 1 and up at ½. What comes in downstream has the stream's velocity, (1, 0).
+    press(0.0, 0.0, 0.0);
+    give(0, 0.0 - 1.0, 0.0, 0.0, 0.0);
+    give(1, 0.5, 0.0, 0.0, 0.0);
+    _pavan_cfd_momentum(s, 0);
+    _pavan_cfd_momentum(s, 1);
+    var end = s.level * s.wide + s.nx;
+    var area: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA);
+    var rooms_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_ROOMS);
+    var rooms_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_ROOMS + 1);
+    near((u_next[end] - u[end]) / s.tau * rooms_x[end] / area[end], 2.0, 0.00001, "air that comes back in");
+    near((v_next[end] - v[end]) / s.tau * rooms_y[end] / area[end], -0.5, 0.00001, "brings the stream's v too");
+
+    test_group("the second-order backward formula");
+    press(0.0, 0.0, 0.0);
+    s.turns = 1;
+    give(0, 1.0, 0.0, 0.0, 0.0);
+    var last: *f64 = _pavan_cfd_speed(s, 0, 2);
+    i = 0;
+    while (i < s.size) {
+        last[i] = 0.7;
+        i = i + 1;
+    }
+    _pavan_cfd_momentum(s, 0);
+    u_next = _pavan_cfd_speed(s, 0, 1);
+    near(u_next[k], 1.1, 0.000001, "(4 × 1 − 0.7)/3 without a force");
+    s.turns = 0;
+    give(0, 1.0, 0.0, 0.0, 0.0);
+    last = _pavan_cfd_speed(s, 0, 2);
+    i = 0;
+    while (i < s.size) {
+        last[i] = 0.7;
+        i = i + 1;
+    }
+    _pavan_cfd_momentum(s, 0);
+    u_next = _pavan_cfd_speed(s, 0, 1);
+    near(u_next[k], 1.0, 0.000001, "and the first step has no last speed");
+    return 0;
+}
+
+# A number from 0 to 1 for each word of the list at `p` that is inside the rim of FLOW's grid and in the air.
+fn scatter(p: *f64, seed): i64 {
+    var s: *PavanAirfoilCfd = FLOW;
+    var volume: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_VOLUME);
+    memset(p, 0, 8 * s.size);
+    var j = 1;
+    while (j <= s.ny) {
+        var i = 1;
+        while (i <= s.nx) {
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+            if (volume[j * s.wide + i] > 0.0) { p[j * s.wide + i] = f64_from(seed) / 2147483648.0; }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn test_poisson() {
+    test_group("the pressure's matrix");
+    rhombus(0.25, 0.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    var g: *PavanCfdLevel = _pavan_cfd_level(s, 0);
+    var n = s.size;
+    var a: *f64 = f64s(alloc(8 * n));
+    var b: *f64 = f64s(alloc(8 * n));
+    var a_out: *f64 = f64s(alloc(8 * n));
+    var b_out: *f64 = f64s(alloc(8 * n));
+    var t = alloc(8 * n);
+    memset(a_out, 0, 8 * n);
+    memset(b_out, 0, 8 * n);
+    scatter(a, 1);
+    scatter(b, 2);
+    _pavan_cfd_apply(g, a, a_out, t);
+    _pavan_cfd_apply(g, b, b_out, t);
+    var ab: f64 = _pavan_cfd_dot(a, b_out, t, n);
+    var ba: f64 = _pavan_cfd_dot(b, a_out, t, n);
+    near(ab / ba, 1.0, 0.0000000000001, "is symmetric: a · A b = b · A a");
+    assert(_pavan_cfd_dot(a, a_out, t, n) > 0.0, "and positive: a · A a > 0");
+    var k = 0;
+    while (k < n) {
+        if (a[k] > 0.0) { a[k] = 1.0; }                            # the air inside the rim
+        k = k + 1;
+    }
+    _pavan_cfd_apply(g, a, a_out, t);
+    var most: f64 = 0.0;
+    var least: f64 = 1000.0;
+    var j = 1;
+    while (j <= s.ny) {
+        var i = 1;
+        while (i < s.nx) {
+            most = _pavan_max(most, f64_abs(a_out[j * s.wide + i]));
+            i = i + 1;
+        }
+        least = _pavan_min(least, a_out[j * s.wide + s.nx]);
+        j = j + 1;
+    }
+    near(most, 0.0, 0.0000000000001, "an even pressure moves nothing");
+    assert(least > 0.0, "but for the air that leaves, where the pressure is given");
+
+    test_group("one turn over the coarser grids");
+    var r: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_R);
+    scatter(a, 3);
+    scatter(b, 4);
+    memcpy(r, a, 8 * n);
+    _pavan_cfd_turn_over(s, 0);
+    memcpy(a_out, g.x, 8 * n);
+    memcpy(r, b, 8 * n);
+    _pavan_cfd_turn_over(s, 0);
+    ab = _pavan_cfd_dot(b, a_out, t, n);
+    ba = _pavan_cfd_dot(a, g.x, t, n);
+    near(ab / ba, 1.0, 0.000000000001, "is as symmetric, which conjugate gradients need");
+
+    test_group("the solve");
+    var phi: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_PHI);
+    memset(phi, 0, 8 * n);
+    memcpy(r, a, 8 * n);
+    var took = _pavan_cfd_solve(s, 0.0000001, 100);
+    assert(took > 3 && took < 25, "takes some 10 to 20 turns");
+    memset(a_out, 0, 8 * n);
+    _pavan_cfd_apply(g, phi, a_out, t);
+    f64v_sub(a_out, a_out, a, n);
+    ab = _pavan_cfd_dot(a_out, a_out, t, n);
+    assert(ab < 0.0000000000000101, "and leaves what it was allowed to");
+    memcpy(r, a, 8 * n);
+    assert_eq(_pavan_cfd_solve(s, 0.0000002, 100), 0, "and from its own answer, none");
+    memset(phi, 0, 8 * n);
+    memcpy(r, a, 8 * n);
+    assert_eq(_pavan_cfd_solve(s, 0.0000001, 2), 2, "or as few as it is told to");
+    return 0;
+}
+
+# The sum of the squares of what the cells of FLOW gain, in areas times the stream's speed.
+fn gained(): f64 {
+    var s: *PavanAirfoilCfd = FLOW;
+    var u: *f64 = _pavan_cfd_speed(s, 0, 0);
+    var v: *f64 = _pavan_cfd_speed(s, 1, 0);
+    var area_x: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA);
+    var area_y: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_AREA + 1);
+    var volume: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_VOLUME);
+    var sum: f64 = 0.0;
+    var through: f64 = 0.0;
+    var j = 1;
+    while (j <= s.ny) {
+        var i = 1;
+        while (i <= s.nx) {
+            var k = j * s.wide + i;
+            if (volume[k] > 0.0) {
+                var gain: f64 = area_x[k - 1] * u[k - 1] - area_x[k] * u[k];
+                gain = gain + (area_y[k - s.wide] * v[k - s.wide] - area_y[k] * v[k]);
+                sum = sum + gain * gain;
+            }
+            through = through + f64_abs(area_x[k] * u[k]);
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    assert(through > 100.0, "the air moves");
+    return sum;
+}
+
+# After a step no cell gains air, and what is left over is under the limit.
+fn test_projection() {
+    test_group("what a cell gains in a step");
+    rhombus(0.25, 5.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    var i = 0;
+    while (i < 3) {
+        assert_eq(pavan_airfoil_cfd_step(s, 0, 0), 0, "a step");
+        i = i + 1;
+    }
+    # (1e-6/40)², and as much of half of what goes by in a step that is shorter: a pressure is a change over a time.
+    assert(gained() < 0.00000000000000063, "is a millionth of what the stream takes through one's side");
+    s.tau = 0.0002;
+    _pavan_cfd_advance(s);
+    assert(gained() < 0.00000000000000000001, "or of half of what goes by, in a short one");
+    s.tau = 0.05;
+    i = 0;
+    while (i < 20) {                                               # to a flow that changes little
+        _pavan_cfd_advance(s);
+        i = i + 1;
+    }
+    var took = 0;
+    while (i < 30) {
+        took = took + _pavan_cfd_advance(s);
+        i = i + 1;
+    }
+    assert(took > 40 && took < 110, "after a while it takes some eight iterations");
+    # What a pressure takes off a speed in the time 1/7 it does at a slope of 7 times that. The cells are 1/40 wide.
+    empty(0.0);
+    press(0.0, 0.0, 0.0);
+    give(0, 1.0, 0.1, 0.0, 0.0);
+    var u: *f64 = _pavan_cfd_speed(s, 0, 0);
+    var at = (s.level + 5) * s.wide + s.lead + 30;
+    var before: f64 = u[at];
+    _pavan_cfd_project(s, 7.0);
+    var p: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_P);
+    assert(f64_abs(before - u[at]) > 0.01, "a stream that gains air everywhere is slowed");
+    near((p[at + 1] - p[at]) * 40.0, 7.0 * (before - u[at]), 0.00000000001, "by the pressure it is given");
+    return 0;
+}
+
+# What the solver keeps from one step for the next.
+fn test_step() {
+    test_group("one step after others");
+    assert_eq(rhombus(0.25, 5.0), 0, "of a rhombus at 5°");
+    var s: *PavanAirfoilCfd = FLOW;
+    var i = 0;
+    while (i < 4) {
+        _pavan_cfd_advance(s);
+        i = i + 1;
+    }
+    var k = (s.level + 8) * s.wide + s.lead + 10;
+    var now: *f64 = _pavan_cfd_speed(s, 0, 0);
+    var last: *f64 = _pavan_cfd_speed(s, 0, 2);
+    var ahead: f64 = 2.0 * now[k] - last[k];
+    assert(f64_abs(now[k] - last[k]) > 0.0001, "the flow still changes");
+    var bound: f64 = s.bound;
+    var wake: f64 = s.wake;
+    _pavan_cfd_advance(s);
+    var guess: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_GUESS);
+    near(guess[k], ahead, 0.000000000000001, "it expects the speeds on the line through the last two");
+    # The means over three chords of travel.
+    var part: f64 = s.tau / 3.0;
+    near(s.bound, bound + part * (s.cl - bound), 0.000000000000001, "the far field follows the lift");
+    near(s.wake, wake + part * (s.cd - wake), 0.000000000000001, "and the drag");
+    assert(s.wake > 0.0 && s.cd > 0.0 && s.cd < 2.0, "of this one");
+    give(0, 0.5, 0.0, 0.0, 0.0);
+    give(1, 0.5, 0.0, 0.0, 0.0);
+    _pavan_cfd_bernoulli(s, _pavan_cfd_speed(s, 0, 0), _pavan_cfd_speed(s, 1, 0));
+    var p: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_P);
+    same(p[k], 0.25, "the first pressure is Bernoulli's, ½ (1 − V²)");
+    return 0;
+}
+
+# A stream alone is a solution of the equations, and of what is made of them.
+fn test_stream() {
+    test_group("a stream without a section");
+    assert_eq(empty(10.0), 0, "at 10°");
+    var s: *PavanAirfoilCfd = FLOW;
+    var shot: PavanCfdSnapshot;
+    var i = 0;
+    var e = 0;
+    while (i < 5) {
+        e = e | pavan_airfoil_cfd_step(s, &shot, 0);
+        i = i + 1;
+    }
+    assert_eq(e, 0, "goes on");
+    var u: *f64 = _pavan_cfd_speed(s, 0, 0);
+    var v: *f64 = _pavan_cfd_speed(s, 1, 0);
+    var worst: f64 = 0.0;
+    var j = 1;
+    while (j <= s.ny) {
+        i = 1;
+        while (i <= s.nx) {
+            var k = j * s.wide + i;
+            worst = _pavan_max(worst, f64_abs(u[k] - 0.984807753012208));
+            worst = _pavan_max(worst, f64_abs(v[k] - 0.17364817766693033));
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    near(worst, 0.0, 0.00000000001, "and stays cos 10° and sin 10° everywhere");
+    near(shot.cl, 0.0, 0.0000000001, "without a lift");
+    near(shot.cd, 0.0, 0.0000000001, "or a drag");
+    return 0;
+}
+
+fn test_far_field() {
+    test_group("the far field");
+    rhombus(0.25, 0.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    var sum: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_CURL);
+    var moment: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_CURL + 1);
+    var u, v = _pavan_cfd_outer(s, 3.0, 4.0);
+    same(u, 1.0, "before the first step it is the stream");
+    same(v, 0.0, "alone");
+    s.turns = 1;
+    # A vortex of strength Γ is Γ/(2π r²) times (−y, x), here with r = 5.
+    sum[s.lead] = 0.5;
+    u, v = _pavan_cfd_outer(s, 3.0, 4.0);
+    near(u - 1.0, -0.012732395447351627, 0.0000000000000003, "a vortex of ½ at the leading edge: −½ × 4/(2π 25)");
+    near(v, 0.009549296585513721, 0.0000000000000003, "½ × 3/(2π 25)");
+    # The same 0.05 above the chord line, of which the pair is the first-order part.
+    moment[s.lead] = 0.025;
+    u, v = _pavan_cfd_outer(s, 3.0, 4.0);
+    var r2: f64 = 9.0 + 3.95 * 3.95;
+    near(u - 1.0, -0.5 * 3.95 / (2.0 * PI * r2), 0.000002, "and 0.05 above it");
+    near(v, 0.5 * 3.0 / (2.0 * PI * r2), 0.000002, "in both directions");
+    sum[s.lead] = 0.0;
+    moment[s.lead] = 0.0;
+    # The wake of a C_d of 0.4 fills up with 0.2: a source of 0.2/(2π r) at the outlet.
+    s.wake = 0.4;
+    u, v = _pavan_cfd_outer(s, 9.0, 2.0);
+    near(u, 1.0, 0.0000000000001, "a wake's displacement: over the outlet");
+    near(v, 0.015915494309189534, 0.0000000000001, "0.2/(2π 2) outwards");
+
+    test_group("the vorticity it comes from");
+    # u = y turns by −1 everywhere, and only what is within 0.8 of the height counts.
+    give(0, 0.0, 0.0, 1.0, 0.0);
+    give(1, 0.0, 0.0, 0.0, 0.0);
+    s.tau = 100.0;
+    _pavan_cfd_curl(s);
+    var width: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_WIDTH);
+    var i = s.lead - 3;
+    var mean: f64 = 0.5 * (width[i] + width[i + 1]);
+    near(sum[i] / mean, -8.4, 0.9, "−1 over each column of corners");
+    near(moment[i], 0.0, 0.00000000001, "with no moment");
+    var kept: f64 = sum[i];
+    s.tau = 0.21;                                                  # a tenth of the delay, 2τ/(0.4 × 5.25) = 0.2
+    give(0, 0.0, 0.0, 0.0, 0.0);
+    _pavan_cfd_curl(s);
+    near(sum[i] / kept, 0.8, 0.000000000001, "and a change is followed by its part of the delay");
+
+    test_group("the pressure behind the outlet");
+    # With C_l = 1 a vortex of ½ at the quarter chord, clockwise: at its own height it blows −½/(2π d) along y.
+    s.bound = 1.0;
+    s.wake = 0.0;
+    _pavan_cfd_outlet(s);
+    var p: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_P);
+    var y: *f64 = _pavan_cfd_line(s, _PAVAN_CFD_AT + 1);
+    var d: f64 = 8.75 + 0.5 * width[s.nx];
+    var h: f64 = 0.0125;
+    var q: f64 = 0.5 / (2.0 * PI * (d * d + h * h));
+    var x_speed: f64 = 1.0 + q * h;
+    var y_speed: f64 = q * d;
+    near(p[(s.level + 1) * s.wide + s.nx + 1], 0.5 * (1.0 - x_speed * x_speed - y_speed * y_speed), 0.000000000000001,
+      "is Bernoulli's at the speed that the lift makes there");
+    # The drag's source of ½ blows away from the quarter chord. Two chords up, both have a part in both speeds.
+    s.wake = 1.0;
+    _pavan_cfd_outlet(s);
+    var n = s.ny - 1;
+    h = 0.5 * (y[n - 1] + y[n]);
+    q = 0.5 / (2.0 * PI * (d * d + h * h));
+    x_speed = 1.0 + q * (h + d);
+    y_speed = q * (h - d);
+    near(p[n * s.wide + s.nx + 1], 0.5 * (1.0 - x_speed * x_speed - y_speed * y_speed), 0.000000000000001,
+      "and at the speed that the drag makes with it");
+    s.wake = 0.0;
+    s.bound = 0.0;
+    _pavan_cfd_outlet(s);
+    same(p[(s.level + 1) * s.wide + s.nx + 1], 0.0, "and the stream's without either");
+    return 0;
+}
+
+# The caller's drawing of a rhombus, worked out by hand. A cell is solid when its middle is in the section, and those
+# are whole cells from the chord line. With a half height of 0.26 chords the section is 0.52c cells high at c cells
+# along, up to 5, and 0.52 (10 − c) from there: 0, 0.52, 1.04, 1.56, 2.08, 2.6 and back, so 0, 0, 1, 1, 2, 2, 2, 1, 1
+# and 0 rows on either side of the chord line's.
+fn test_drawing() {
+    test_group("the section in the caller's grid");
+    rhombus(0.26, 0.0);
+    var s: *PavanAirfoilCfd = FLOW;
+    var solid: *i64 = _pavan_cfd_whole(s.solid.ptr);
+    var high: i64[10];
+    var total = 0;
+    var c = 0;
+    while (c < 10) {
+        high[c] = 0;
+        var y = 0;
+        while (y < 30) {
+            high[c] = high[c] + solid[y * 60 + 15 + c];
+            y = y + 1;
+        }
+        total = total + high[c];
+        c = c + 1;
+    }
+    assert(high[0] == 1 && high[1] == 1 && high[2] == 3 && high[3] == 3 && high[4] == 5, "grows to the middle");
+    assert(high[5] == 5 && high[6] == 5 && high[7] == 3 && high[8] == 3 && high[9] == 1, "and shrinks from there");
+    var all = 0;
+    c = 0;
+    while (c < 1800) {
+        all = all + solid[c];
+        c = c + 1;
+    }
+    assert_eq(all, total, "with nothing ahead of it or behind");
+    var top: *PavanSurfaceCell = _pavan_cfd_surface_at(s, 10);
+    var under: *PavanSurfaceCell = _pavan_cfd_surface_at(s, 11);
+    assert(top.cx == 20 && top.cy == 17 && under.cx == 20 && under.cy == 13, "the surface is its highest and lowest");
+    rhombus(0.25, 0.0);
+    top = _pavan_cfd_surface_at(s, 4);
+    under = _pavan_cfd_surface_at(s, 5);
+    near(top.nx, -0.4472135954999579, 0.0000000000000002, "on a slope of ½ the normal leans −1/√5");
+    near(top.ny, 0.8944271909999159, 0.0000000000000002, "and 2/√5 up");
+    near(under.nx, -0.4472135954999579, 0.0000000000000002, "and as far under it");
+    near(under.ny, -0.8944271909999159, 0.0000000000000002, "down");
+    top = _pavan_cfd_surface_at(s, 14);
+    near(top.nx, 0.4472135954999579, 0.0000000000000002, "the other way behind its middle");
+    var hint = 0;
+    near(_pavan_cfd_height(&UPPER, 0.75, &hint), 0.125, 0.00000000000000003, "its height three quarters along");
+    assert_eq(hint, 1, "is found on the second line of two");
+    near(_pavan_cfd_height(&UPPER, 0.25, &hint), 0.125, 0.00000000000000003, "from where a search can go back");
+    assert_eq(hint, 0, "to the first");
+    same(_pavan_cfd_nearest(2.5), 2.0, "half way between two lines the one nearer the chord line is taken");
+    same(_pavan_cfd_nearest(0.0 - 2.5), -2.0, "over it and under it");
+    same(_pavan_cfd_nearest(2.6), 3.0, "else the nearer one");
+    same(_pavan_cfd_nearest(0.0 - 0.4), 0.0, "or the chord line itself");
+    return 0;
+}
+
+# A flow that is even in each direction comes out of the picture as it went in, either way up.
+fn test_picture() {
+    test_group("the picture");
+    var turned = 0;
+    while (turned < 2) {
+        rhombus(0.25, 5.0 - 10.0 * f64_from(turned));
+        var s: *PavanAirfoilCfd = FLOW;
+        var way: f64 = 1.0 - 2.0 * f64_from(turned);
+        same(s.side, way, "of a stream from below, or from above");
+        give(0, 1.0, 0.1, 0.2, 0.0);
+        give(1, 0.3, 0.05, 0.0 - 0.1, 0.0);
+        press(0.5, 0.25, 2.0);
+        assert_eq(_pavan_cfd_show(s), 1, "is finite");
+        var vx, vy = pavan_airfoil_cfd_velocity_field(s);
+        var p: *f64 = pavan_airfoil_cfd_pressure_field(s);
+        var solid: *i64 = _pavan_cfd_whole(s.solid.ptr);
+        var worst: f64 = 0.0;
+        var i = 0;
+        while (i < 1800) {
+            var x: f64 = f64_from(i % 60 - 15) / 10.0;
+            var y: f64 = f64_from(i / 60 - 15) / 10.0 * way;
+            var far: f64 = f64_abs(y) - 0.5 * _pavan_min(x, 1.0 - x);
+            var u: f64 = load64(vx + 8 * i);
+            var v: f64 = load64(vy + 8 * i);
+            if (solid[i]) { worst = _pavan_max(worst, f64_abs(u) + f64_abs(v) + f64_abs(p[i])); }
+            elif (x < -0.1 || x > 1.1 || far > 0.1) {
+                worst = _pavan_max(worst, f64_abs(u / 50.0 - (1.0 + 0.1 * x + 0.2 * y)));
+                worst = _pavan_max(worst, f64_abs(v / 50.0 - (0.3 + 0.05 * x - 0.1 * y) * way));
+                # dt Δp/ρ: 0.002 s times 50² m²/s²
+                worst = _pavan_max(worst, f64_abs(p[i] / 5.0 - (0.5 * x + 0.25 * y + 2.0)));
+            }
+            i = i + 1;
+        }
+        near(worst, 0.0, 0.00000000001, "each cell has the flow at its middle, and the body none");
+        turned = turned + 1;
+    }
+    # A pressure of 2 in the air and of 1000 in the cells that the section closes.
+    var s: *PavanAirfoilCfd = FLOW;
+    press(0.0, 0.0, 2.0);
+    var p: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_P);
+    var volume: *f64 = _pavan_cfd_column(s, _PAVAN_CFD_VOLUME);
+    var shut = 0;
+    var j = s.y0;
+    while (j <= s.y1) {
+        var i = s.lead + 1;
+        while (i <= s.lead + s.chord) {
+            if (volume[j * s.wide + i] == 0.0) {
+                p[j * s.wide + i] = 1000.0;
+                shut = shut + 1;
+            }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    assert(shut > 300, "some 400 cells are closed");
+    assert_eq(_pavan_cfd_show(s), 1, "which is finite");
+    p = pavan_airfoil_cfd_pressure_field(s);
+    var solid: *i64 = _pavan_cfd_whole(s.solid.ptr);
+    var off = 0;
+    var i = 0;
+    while (i < 1800) {
+        off = off + (solid[i] == 0 && !(f64_abs(p[i] - 10.0) <= 0.0000000000001));
+        i = i + 1;
+    }
+    assert_eq(off, 0, "and none of the picture has a part of theirs, or no pressure");
+    give(1, NAN, 0.0, 0.0, 0.0);
+    assert_eq(_pavan_cfd_show(FLOW), 0, "and a velocity that is no number is seen");
+
+    test_group("a state that is not finite");
+    var shot: PavanCfdSnapshot;
+    rhombus(0.25, 5.0);
+    assert_eq(_pavan_cfd_state(s, &shot, 1, 0), 0, "is one with");
+    assert_eq(_pavan_cfd_state(s, &shot, 0, 0), PAVAN_ERR_COMPUTATION, "a field that is not,");
+    s.cl = NAN;
+    assert_eq(_pavan_cfd_state(s, &shot, 1, 0), PAVAN_ERR_COMPUTATION, "a lift,");
+    s.cl = 0.0;
+    s.cd = NAN;
+    assert_eq(_pavan_cfd_state(s, &shot, 1, 0), PAVAN_ERR_COMPUTATION, "a drag,");
+    s.cd = 0.0;
+    s.cm = NAN;
+    assert_eq(_pavan_cfd_state(s, &shot, 1, 0), PAVAN_ERR_COMPUTATION, "a moment");
+    s.cm = 0.0;
+    s.dt = NAN;
+    assert_eq(_pavan_cfd_state(s, &shot, 1, 0), PAVAN_ERR_COMPUTATION, "or a time");
+    return 0;
+}
+
+#must_use
+fn simulation(): *PavanAirfoilCfd {
+    var p = alloc(sizeof(PavanAirfoilCfd));
+    memset(p, 0, sizeof(PavanAirfoilCfd));
+    return p;
+}
+
+fn main(): i64 {
+    alloc_init();
+    FLOW = simulation();
+    test_grid();
+    test_room();
+    test_cut();
+    test_sections();
+    test_thin();
+    test_pockets();
+    test_forces();
+    test_momentum();
+    test_poisson();
+    test_projection();
+    test_step();
+    test_stream();
+    test_far_field();
+    test_steep();
+    test_drawing();
+    test_picture();
+    pavan_airfoil_cfd_drop(FLOW);
+    pavan_buf_drop(&UPPER);
+    pavan_buf_drop(&LOWER);
+    pavan_buf_drop(&TABLE);
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

@@ -7,20 +7,27 @@
 struct PavanLongitudinalStability { neutral_point: f64; static_margin: f64; cm_alpha: f64; cl_alpha: f64; }
 
 # A control surface: its chord over the local chord, its inboard and outboard edges as fractions of the semi-span, and
-# its greatest deflection either way (rad).
+# its greatest deflection either way (rad). A record for the caller: no function reads it.
 struct PavanControlSurface { chord_fraction: f64; span_start: f64; span_end: f64; max_deflection_rad: f64; }
 
 # A trimmed state: the angle of attack and the elevator's deflection (rad), the lift coefficient, the drag coefficient
 # (0: not modelled), and the moment coefficient that the two rounded angles leave.
 struct PavanTrimSolution { alpha_rad: f64; elevator_rad: f64; cl: f64; cd: f64; cm_residual: f64; }
 
-# Neutral point x_ref − C_mα/C_Lα, C_mα being taken about x_ref. pavan_cm_alpha gives it about the centre of gravity, so
-# pass that position here: the result does not depend on it then. x_ref itself when C_Lα is 0.
+# Neutral point x_ref − C_mα/C_Lα; x_ref itself when C_Lα is 0. C_Lα is the whole aircraft's,
+# a_w + η_t (S_t/S_w) a_t (1 − dε/dα), a_w the wing's slope and a_t the tail's, and C_mα is about x_ref.
+# pavan_cm_alpha gives it about the centre of gravity, so pass that position here. With V_H measured from the same
+# centre of gravity the result does not depend on it. The textbook form, the wing's slope and a fixed V_H, gives
+# x_ac,w + η_t V_H (a_t/a_w)(1 − dε/dα), which does not either, but is an approximation.
 #must_use
 #pure
 fn pavan_neutral_point(cl_alpha: f64, cm_alpha: f64, x_ref: f64): f64 {
     if (cl_alpha == 0.0) { return x_ref; }
-    return x_ref - cm_alpha / cl_alpha;
+    var off: f64 = cm_alpha / cl_alpha;
+    if (_pavan_is_finite(off) == 0) {                              # its difference from x_ref may be finite
+        return 2.0 * (0.5 * x_ref - 0.5 * cm_alpha / cl_alpha);
+    }
+    return x_ref - off;
 }
 
 # Static margin x_np − x_cg. Positive is stable.
@@ -44,6 +51,7 @@ fn pavan_longitudinal_stability_new(out: *PavanLongitudinalStability, cl_alpha: 
 
 # Puts at `out` a control surface. PAVAN_ERR_INVALID_GEOMETRY unless 0 < chord fraction ≤ 1 and 0 ≤ start < end ≤ 1, and
 # PAVAN_ERR_INVALID_ANGLE unless the greatest deflection is in [0, π/2]; a NaN fails each.
+#must_use
 fn pavan_control_surface_new(out: *PavanControlSurface, chord_fraction: f64, span_start: f64, span_end: f64,
   max_deflection_rad: f64, err: *PavanError): i64 {
     if (!(chord_fraction > 0.0 && chord_fraction <= 1.0)) {
@@ -68,41 +76,97 @@ fn pavan_control_surface_new(out: *PavanControlSurface, chord_fraction: f64, spa
 
 # C_mα about the centre of gravity of a wing and a horizontal tail:
 # C_Lα,w (x_cg − x_ac,w) − η_t V_H C_Lα,t (1 − dε/dα), V_H = S_t l_t/(S_w MAC) the tail volume, η_t the tail's dynamic
-# pressure ratio (0.9 as a rule) and dε/dα its downwash gradient (0.3 to 0.5).
+# pressure ratio (0.9 as a rule) and dε/dα its downwash gradient (0.3 to 0.5). l_t is the distance from the centre of
+# gravity to the tail's aerodynamic centre, so V_H changes with x_cg.
 #must_use
 fn pavan_cm_alpha(cl_alpha_wing: f64, x_ac_wing: f64, x_cg: f64, tail_volume: f64, cl_alpha_tail: f64,
   tail_efficiency: f64, downwash_gradient: f64): f64 {
-    var tail: f64 = tail_efficiency * tail_volume * cl_alpha_tail;
-    return _pavan_dot2(cl_alpha_wing, x_cg - x_ac_wing, -tail, 1.0 - downwash_gradient);
+    var part: f64 = tail_efficiency * tail_volume;
+    var tail: f64 = part * cl_alpha_tail;
+    var arm: f64 = x_cg - x_ac_wing;
+    var left: f64 = 1.0 - downwash_gradient;
+    var cm: f64 = _pavan_dot2(cl_alpha_wing, arm, -tail, left);
+    if (_pavan_is_normal(part) & _pavan_is_normal(tail) & _pavan_is_finite(cm)) { return cm; }
+    var half: f64 = 0.5 * x_cg - 0.5 * x_ac_wing;                  # the arm itself may be past the f64s
+    var wm, we = _pavan_split(cl_alpha_wing);
+    if (_pavan_is_finite(arm)) {
+        wm, we = _pavan_times(wm, we, arm);
+    } else {
+        wm, we = _pavan_times(wm, we + 1, half);
+    }
+    var tm, te = _pavan_split(-tail_efficiency);
+    tm, te = _pavan_times(tm, te, tail_volume);
+    tm, te = _pavan_times(tm, te, cl_alpha_tail);
+    tm, te = _pavan_times(tm, te, left);
+    wm, we = _pavan_plus(wm, we, tm, te);
+    if (wm == 0.0) { return 0.0; }                                 # not −0
+    return _pavan_scaled(wm, we);
 }
 
-# A plain flap's effectiveness τ = 1 − (θ_f − sin θ_f)/π by thin-airfoil theory, θ_f = arccos(2 c_f/c − 1) its hinge's
-# Glauert angle and c_f/c its chord fraction, held to [0, 1]. Taken as (δ + sin δ)/π, δ = π − θ_f = 2 arcsin √(c_f/c),
-# which keeps its digits for a small flap.
+# A plain flap's effectiveness τ = 1 − (θ_f − sin θ_f)/π by thin-airfoil theory, θ_f = arccos(2 c_f/c − 1)
+# its hinge's Glauert angle and c_f/c its chord fraction, held to [0, 1]. Up to a half it is taken as (δ + sin δ)/π,
+# δ = π − θ_f = 2 arcsin √(c_f/c), which keeps the digits of a small flap; above, as it stands, which is never
+# more than 1.
 #must_use
 fn pavan_flap_effectiveness(chord_fraction: f64): f64 {
     var cf: f64 = _pavan_clamp(chord_fraction, 0.0, 1.0);
-    if (cf == 1.0) { return 1.0; }
     var s: f64 = f64_sqrt(cf);
     var c: f64 = f64_sqrt(1.0 - cf);
+    if (cf > 0.5) {
+        var hinge: f64 = _pavan_atan2(c, s);                       # θ_f/2, with s c = ½ sin θ_f
+        return 1.0 - (hinge - s * c) / _PAVAN_HALF_PI;
+    }
     var half: f64 = _pavan_atan2(s, c);
     return (half + s * c) / _PAVAN_HALF_PI;
 }
 
-# The elevator's moment slope dC_m/dδ_e = −η_t V_H C_Lα,t τ(c_f/c): negative, for a trailing edge down pitches the nose
-# down.
+# The elevator's moment slope dC_m/dδ_e = −η_t V_H C_Lα,t τ(c_f/c), V_H as for pavan_cm_alpha: negative, for a
+# trailing edge down pitches the nose down.
 #must_use
 fn pavan_elevator_effectiveness(cl_alpha_tail: f64, elevator_chord_fraction: f64, tail_volume: f64,
   tail_efficiency: f64): f64 {
     var tau: f64 = pavan_flap_effectiveness(elevator_chord_fraction);
-    return -tail_efficiency * tail_volume * cl_alpha_tail * tau;
+    return _pavan_product(-tail_efficiency, tail_volume, cl_alpha_tail, tau, 1.0, 1.0, 1.0);
 }
 
-# Puts at `out` the trim for a lift coefficient: α = C_L/C_Lα and δ_e = −(C_m0 + C_mα α)/C_mδe. α is from the zero-lift
-# line, and the elevator's own lift is left out (docs/development/roadmap.md). PAVAN_ERR_COMPUTATION for an input that
-# is not finite, a C_Lα or C_mδe of 0, or a result that is not finite.
-fn pavan_trim(out: *PavanTrimSolution, cl_required: f64, cm_0: f64, cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64,
-  err: *PavanError): i64 {
+# C_m0 + C_mα α + C_mδe δ_e, rounded once: the sum of five f64s that are exactly it. The large parts cancel first,
+# and what they leave is added to the small ones in pairs.
+#must_use
+fn _pavan_moment_left(cm_0: f64, cm_alpha: f64, alpha: f64, cm_delta_e: f64, elevator: f64): f64 {
+    var ah, al = _pavan_two_prod(cm_alpha, alpha);
+    var eh, el = _pavan_two_prod(cm_delta_e, elevator);
+    var t, te = _pavan_two_sum(ah, cm_0);
+    var u, ue = _pavan_two_sum(t, eh);
+    var sh, sl = _pavan_dd_add(u, ue, te, 0.0);
+    sh, sl = _pavan_dd_add(sh, sl, al, 0.0);
+    sh, sl = _pavan_dd_add(sh, sl, el, 0.0);
+    return sh + sl;
+}
+
+# (α, δ_e) for C_L = c 2^k, where C_L, α or the moment is too small for all its digits and the elevator's angle need
+# not be: the same operations on mantissas, with the exponents beside them.
+#must_use
+fn _pavan_trim_by_parts(c: f64, k, cm_0: f64, cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64): (f64, f64) {
+    var m, e = _pavan_split(c);
+    e = e + k;
+    var sm, se = _pavan_split(cl_alpha);
+    var am, ae = _pavan_split(cm_alpha);
+    var zm, ze = _pavan_split(cm_0);
+    var dm, de = _pavan_split(cm_delta_e);
+    var alpha: f64 = m / sm;
+    var moment: f64 = zm;                                          # in units of 2^top
+    var top = ze;
+    if (am != 0.0 && m != 0.0) {
+        var turn = e - se + ae;                                    # C_mα α's exponent
+        if (zm == 0.0 || turn > ze) { top = turn; }
+        moment = f64_fma(_pavan_scaled(am, turn - top), alpha, _pavan_scaled(zm, ze - top));
+    }
+    return (_pavan_scaled(alpha, e - se), _pavan_scaled(-moment / dm, top - de));
+}
+
+# pavan_trim, for a lift coefficient that is also given as c 2^k, which holds one too small for an f64 as well.
+fn _pavan_trim_put(out: *PavanTrimSolution, cl_required: f64, c: f64, k, cm_0: f64, cm_alpha: f64, cm_delta_e: f64,
+  cl_alpha: f64, err: *PavanError): i64 {
     if (_pavan_is_finite(cl_required) == 0 || _pavan_is_finite(cm_0) == 0 || _pavan_is_finite(cm_alpha) == 0
       || _pavan_is_finite(cm_delta_e) == 0 || _pavan_is_finite(cl_alpha) == 0) {
         return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "trim inputs must be finite");
@@ -116,67 +180,105 @@ fn pavan_trim(out: *PavanTrimSolution, cl_required: f64, cm_0: f64, cm_alpha: f6
     var alpha: f64 = cl_required / cl_alpha;
     var moment: f64 = f64_fma(cm_alpha, alpha, cm_0);
     var elevator: f64 = -moment / cm_delta_e;
-    if (_pavan_is_finite(alpha) == 0 || _pavan_is_finite(elevator) == 0) {
-        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the trim angles are past the finite numbers");
+    if (f64_abs(alpha) < _pavan_full() || f64_abs(moment) < _pavan_full() || f64_abs(cl_required) < _pavan_full()) {
+        alpha, elevator = _pavan_trim_by_parts(c, k, cm_0, cm_alpha, cm_delta_e, cl_alpha);
     }
-    # C_m0 + C_mα α + C_mδe δ_e of these two, without the noise of adding it up.
-    var ah, al = _pavan_two_prod(cm_alpha, alpha);
-    var eh, el = _pavan_two_prod(cm_delta_e, elevator);
-    var sh, sl = _pavan_dd_add(ah, al, cm_0, 0.0);
-    sh, sl = _pavan_dd_add(sh, sl, eh, el);
+    if (_pavan_is_finite(alpha) == 0 || _pavan_is_finite(elevator) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the moment or the trim angles are past the finite numbers");
+    }
+    # The moment is finite when the elevator's angle is, so C_mα α is below twice the greatest f64: a quarter of each
+    # part cannot overflow, and what is left of them is finite.
+    var left: f64 = _pavan_moment_left(cm_0, cm_alpha, alpha, cm_delta_e, elevator);
+    if (_pavan_is_finite(left) == 0) {
+        left = 4.0 * _pavan_moment_left(0.25 * cm_0, cm_alpha, 0.25 * alpha, cm_delta_e, 0.25 * elevator);
+    }
     out.alpha_rad = alpha;
     out.elevator_rad = elevator;
     out.cl = cl_required;
     out.cd = 0.0;
-    out.cm_residual = sh + sl;
+    out.cm_residual = left;
     return PAVAN_ERR_NONE;
 }
 
-# The same for a weight (N) at a speed (m/s), a geopotential altitude (m) and a wing area (m²): C_L = W/(q S).
-# PAVAN_ERR_INVALID_VELOCITY or PAVAN_ERR_INVALID_GEOMETRY for a speed or an area that is not positive.
+# Puts at `out` the trim for a lift coefficient: α = C_L/C_Lα and δ_e = −(C_m0 + C_mα α)/C_mδe. α is from the
+# zero-lift line, and the elevator's own lift is left out (docs/development/roadmap.md). It is linear in α:
+# pavan_aero_body_compute_forces, with sin α, carries the same C_L at arcsin(C_L/C_Lα). PAVAN_ERR_COMPUTATION for an
+# input that is not finite, a C_Lα or C_mδe of 0, or a moment C_m0 + C_mα α or an angle that is not finite.
+#must_use
+fn pavan_trim(out: *PavanTrimSolution, cl_required: f64, cm_0: f64, cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64,
+  err: *PavanError): i64 {
+    return _pavan_trim_put(out, cl_required, cl_required, 0, cm_0, cm_alpha, cm_delta_e, cl_alpha, err);
+}
+
+# The same for a weight (N) at a speed (m/s), a geopotential altitude (m) and a wing area (m²): C_L = W/(q S). The air
+# is the standard atmosphere's: in other air pass its density altitude, not its pressure altitude, or give pavan_trim
+# C_L = W/(q S).
+#
+# PAVAN_ERR_INVALID_VELOCITY or PAVAN_ERR_INVALID_GEOMETRY for a speed or an area that is not positive;
+# PAVAN_ERR_COMPUTATION for a weight, speed, altitude or area that is not finite, a NaN among them, for a density or a
+# dynamic pressure that is below 2^−1022 (the density is from about 3900 km up) or past the finite numbers, for a C_L
+# past them, and where pavan_trim gives it.
+#must_use
 fn pavan_trim_at_speed(out: *PavanTrimSolution, weight_n: f64, velocity: f64, altitude: f64, wing_area: f64, cm_0: f64,
   cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64, err: *PavanError): i64 {
     if (velocity <= 0.0) { return _pavan_refuse(err, PAVAN_ERR_INVALID_VELOCITY, "velocity must be positive"); }
     if (wing_area <= 0.0) { return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "wing area must be positive"); }
-    if (_pavan_is_finite(weight_n) == 0 || _pavan_is_finite(velocity) == 0 || _pavan_is_finite(altitude) == 0) {
-        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "weight, velocity and altitude must be finite");
+    if (_pavan_is_finite(weight_n) == 0 || _pavan_is_finite(velocity) == 0 || _pavan_is_finite(altitude) == 0
+      || _pavan_is_finite(wing_area) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "weight, velocity, altitude and wing area must be finite");
     }
     var rho: f64 = pavan_standard_density(altitude);
     var q: f64 = pavan_dynamic_pressure(rho, velocity);
-    if (!(q > 0.0 && _pavan_is_finite(q) == 1)) {
-        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "zero dynamic pressure");
+    if (_pavan_is_normal(rho) == 0 || _pavan_is_normal(q) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION,
+          "the dynamic pressure is too small or past the finite numbers");
     }
-    return pavan_trim(out, weight_n / (q * wing_area), cm_0, cm_alpha, cm_delta_e, cl_alpha, err);
+    var wm, we = _pavan_split(weight_n);                           # q S, and C_L itself, may leave the f64s
+    var qm, qe = _pavan_split(q);
+    var am, ae = _pavan_split(wing_area);
+    var c: f64 = wm / (qm * am);
+    var k = we - qe - ae;
+    var cl: f64 = _pavan_scaled(c, k);
+    if (_pavan_is_finite(cl) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the lift coefficient W/(q S) is past the finite numbers");
+    }
+    return _pavan_trim_put(out, cl, c, k, cm_0, cm_alpha, cm_delta_e, cl_alpha, err);
 }
 
 # ── JSON, as serde_json writes 1.1.1's types ────────────────────────────────────────────────────────────────────────
 
 # Appends a stability's JSON.
+#must_use
 fn pavan_longitudinal_stability_to_json(s: *PavanLongitudinalStability, out: *PavanBuf): i64 {
     return _pavan_json_put_record(out, s, "neutral_point\0static_margin\0cm_alpha\0cl_alpha\0");
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_longitudinal_stability_from_json(s: *PavanLongitudinalStability, p, n, err: *PavanError): i64 {
     return _pavan_json_read_record(s, "neutral_point\0static_margin\0cm_alpha\0cl_alpha\0", p, n, err);
 }
 
 # Appends a control surface's JSON.
+#must_use
 fn pavan_control_surface_to_json(s: *PavanControlSurface, out: *PavanBuf): i64 {
     return _pavan_json_put_record(out, s, "chord_fraction\0span_start\0span_end\0max_deflection_rad\0");
 }
 
 # Reads one from the `n` bytes at `p`. As serde does, it takes the numbers as they are.
+#must_use
 fn pavan_control_surface_from_json(s: *PavanControlSurface, p, n, err: *PavanError): i64 {
     return _pavan_json_read_record(s, "chord_fraction\0span_start\0span_end\0max_deflection_rad\0", p, n, err);
 }
 
 # Appends a trim's JSON.
+#must_use
 fn pavan_trim_solution_to_json(s: *PavanTrimSolution, out: *PavanBuf): i64 {
     return _pavan_json_put_record(out, s, "alpha_rad\0elevator_rad\0cl\0cd\0cm_residual\0");
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_trim_solution_from_json(s: *PavanTrimSolution, p, n, err: *PavanError): i64 {
     return _pavan_json_read_record(s, "alpha_rad\0elevator_rad\0cl\0cd\0cm_residual\0", p, n, err);
 }

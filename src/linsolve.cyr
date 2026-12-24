@@ -1,11 +1,27 @@
 # linsolve.cyr — the dense linear systems of the panel method and the vortex lattice.
 #
-# ganita factors the matrix with partial pivoting. A solution is then refined: its residual, summed in pairs of f64s, is
-# solved for again until it changes no component by more than its last bit. What is left is the matrix's own rounding.
+# The matrix is factored with partial pivoting, a row at a time with the packed operations that round each element once,
+# so the factors are ganita_mat_lu's to the bit on every target. A solution is then refined: its residual, summed in
+# pairs of f64s, is solved for again until the next step could no longer be seen: what is left is the rounding of the
+# matrix's entries. The panel method's matrix and solution are pairs, and next to nothing is. So are the lattice's: it
+# takes the residuals itself (src/vlm.cyr), and solves for each step here.
 
-# A system of n unknowns. `a` and `lu` are ganita matrices, the entries of `a` from `cells` on, row by row. `block` is
-# the one allocation that holds everything, with the caller's `spare` bytes at `extra`.
-struct PavanSystem { n; block; a; cells: *f64; lu; piv; rest: *f64; step: *f64; extra: *f64; }
+# A system of n unknowns. `a` and `lu` are ganita matrices, whose entries, row by row, are `cells` and `factors`; `piv`,
+# also `order`, is the rows' order. `block` is the one allocation that holds everything, with the caller's `spare` bytes
+# at `extra`.
+struct PavanSystem {
+    n;
+    block;
+    a;
+    cells: *f64;
+    lu;
+    factors: *f64;
+    piv;
+    order: *i64;
+    rest: *f64;
+    step: *f64;
+    extra: *f64;
+}
 
 # Makes `s` a system of `n` unknowns, its entries for the caller to set, and `spare` bytes for the caller.
 # PAVAN_ERR_OUT_OF_MEMORY when they cannot be had; pavan's limits on n keep the sizes far from overflow.
@@ -19,6 +35,8 @@ fn _pavan_system_init(s: *PavanSystem, n, spare): i64 {
     s.lu = s.block + square;
     s.piv = s.lu + square;
     s.cells = s.a + 16;
+    s.factors = s.lu + 16;
+    s.order = s.piv;
     s.rest = s.piv + 8 * n;
     s.step = s.piv + 16 * n;
     s.extra = s.piv + 24 * n;
@@ -36,23 +54,86 @@ fn _pavan_system_drop(s: *PavanSystem): i64 {
     return 0;
 }
 
-# Factors the matrix. Returns 1, or 0 when it is singular or has an entry that is not finite.
+# Factors the matrix, with ganita's pivots and its limit: a pivot of 1e-12 of the greatest entry or less is a singular
+# matrix. ganita also watches for entries near 2^1023 that overflow on the way, which no system here comes near.
+# Returns 1, or 0 when the matrix is singular or has an entry that is not finite.
 #must_use
 fn _pavan_system_factor(s: *PavanSystem): i64 {
-    return ganita_mat_lu(s.a, s.lu, s.piv) != 0;
+    var n = s.n;
+    var a: *f64 = s.cells;
+    var lu: *f64 = s.factors;
+    var piv: *i64 = s.order;
+    var row: *f64 = s.rest;                    # scratch until there is a residual
+    var most: f64 = 0.0;
+    var i = 0;
+    while (i < n * n) {
+        var x: f64 = a[i];
+        if (_pavan_is_finite(x) == 0) { return 0; }
+        most = _pavan_max(most, f64_abs(x));
+        lu[i] = x;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        piv[i] = i;
+        i = i + 1;
+    }
+    var k = 0;
+    while (k < n) {
+        var top: *f64 = lu + n * k;
+        var size: f64 = 0.0;
+        var best = k;
+        i = k;
+        while (i < n) {
+            var x: f64 = f64_abs(lu[i * n + k]);
+            if (x > size) {
+                size = x;
+                best = i;
+            }
+            i = i + 1;
+        }
+        if (!(size > 0.000000000001 * most)) { return 0; }
+        if (best != k) {
+            memcpy(row, top, 8 * n);
+            memcpy(top, lu + n * best, 8 * n);
+            memcpy(lu + n * best, row, 8 * n);
+            var p = piv[k];
+            piv[k] = piv[best];
+            piv[best] = p;
+        }
+        i = k + 1;
+        while (i < n) {
+            var under: *f64 = lu + n * i;
+            var share: f64 = under[k] / top[k];
+            under[k] = share;
+            f64v_scale(row, top + k + 1, share, n - k - 1);
+            f64v_sub(under + k + 1, under + k + 1, row, n - k - 1);
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return 1;
 }
 
-# Puts the solution of A x = b at `x`; b must not overlap it. Returns 1, or 0 when it is not finite.
+# Puts the solution of A x = b at `x`; b must not overlap it. The steps end when one changes no unknown by more than its
+# last bit, or when the next, taken to be as much smaller as this one is than the last, would be below 2^-60 of every
+# unknown. Returns 1, or 0 when the solution is not finite.
 #must_use
 fn _pavan_system_solve(s: *PavanSystem, b: *f64, x: *f64): i64 {
     var n = s.n;
     var rest: *f64 = s.rest;
     var step: *f64 = s.step;
     if (ganita_mat_lu_solve(s.lu, s.piv, b, x) != 0) { return 0; }
+    var last: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        last = _pavan_max(last, f64_abs(x[i]));
+        i = i + 1;
+    }
     var round = 0;
     while (round < 10) {
         var row: *f64 = s.cells;
-        var i = 0;
+        i = 0;
         while (i < n) {
             var hi: f64 = b[i];
             var lo: f64 = 0.0;
@@ -70,20 +151,92 @@ fn _pavan_system_solve(s: *PavanSystem, b: *f64, x: *f64): i64 {
         }
         if (ganita_mat_lu_solve(s.lu, s.piv, rest, step) != 0) { return 0; }
         var still = 1;
+        var moved: f64 = 0.0;
+        var least: f64 = _pavan_inf();
         i = 0;
         while (i < n) {
             var next: f64 = x[i] + step[i];
             if (f64_abs(step[i]) > 0.0000000000000002220446049250313 * f64_abs(next)) { still = 0; }
+            moved = _pavan_max(moved, f64_abs(step[i]));
+            least = _pavan_min(least, f64_abs(next));
             x[i] = next;
             i = i + 1;
         }
-        if (still == 1) { break; }
+        if (still == 1 || moved * (moved / last) <= 0.0000000000000000008673617379884035 * least) { break; }
+        last = moved;
         round = round + 1;
     }
+    return _pavan_all_finite(x, n);
+}
+
+# 1 when none of the n f64s at `x` is infinite or a NaN.
+#must_use
+fn _pavan_all_finite(x: *f64, n): i64 {
     var k = 0;
     while (k < n) {
         if (_pavan_is_finite(x[k]) == 0) { return 0; }
         k = k + 1;
     }
     return 1;
+}
+
+# The same for a system of pairs of f64s: `low`, `bl` and `xl` are the low halves of the matrix, whose high ones were
+# factored, of b and of x. Each step is smaller than the last by the same factor, and they end when the next would be
+# below 2^-90 of x, or when one is below 2^-50 and what follows it only the pairs' own rounding. Returns 1, or 0 when
+# the solution is not finite, or when a step is more than 2^-12 of the one before: the matrix is then so near a singular
+# one that its factors say little about it.
+#must_use
+fn _pavan_system_solve_pairs(s: *PavanSystem, low: *f64, b: *f64, bl: *f64, x: *f64, xl: *f64): i64 {
+    var n = s.n;
+    var rest: *f64 = s.rest;
+    var step: *f64 = s.step;
+    if (ganita_mat_lu_solve(s.lu, s.piv, b, x) != 0) { return 0; }
+    var last: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        last = _pavan_max(last, f64_abs(x[i]));
+        xl[i] = 0.0;
+        i = i + 1;
+    }
+    var moved: f64 = last;
+    var most: f64 = 0.0;
+    while (moved > 0.0000000000000008881784197001252 * most
+      && moved * (moved / last) > 0.0000000000000000000000000008077935669463161 * most) {
+        if (most > 0.0) { last = moved; }
+        var row: *f64 = s.cells;
+        var under: *f64 = low;
+        i = 0;
+        while (i < n) {
+            var hi: f64 = b[i];
+            var lo: f64 = bl[i];
+            var j = 0;
+            while (j < n) {
+                var p: f64 = row[j] * x[j];
+                lo = lo - (f64_fma(row[j], x[j], -p) + (row[j] * xl[j] + under[j] * x[j]));
+                var t, e = _pavan_two_sum(hi, -p);
+                hi = t;
+                lo = lo + e;
+                j = j + 1;
+            }
+            rest[i] = hi + lo;
+            row = row + n;
+            under = under + n;
+            i = i + 1;
+        }
+        if (ganita_mat_lu_solve(s.lu, s.piv, rest, step) != 0) { return 0; }
+        most = 0.0;
+        moved = 0.0;
+        i = 0;
+        while (i < n) {
+            moved = _pavan_max(moved, f64_abs(step[i]));
+            var h, l = _pavan_two_sum(x[i], step[i]);
+            var g, m = _pavan_two_sum(h, l + xl[i]);
+            x[i] = g;
+            xl[i] = m;
+            most = _pavan_max(most, f64_abs(g));
+            i = i + 1;
+        }
+        if (!(moved <= 0.000244140625 * last)) { return 0; }
+    }
+    return _pavan_all_finite(x, n);
 }

@@ -2,17 +2,27 @@
 # error's message.
 #
 # A PavanBuf holds bytes or records; the code that owns it knows the element size and passes it. It records the
-# Allocator its block came from, so growing, dropping and cloning go back to the same one. With no Allocator named, that
-# is the freelist (lib/freelist.cyr), whose blocks are freed one by one. A refused allocation is
-# PAVAN_ERR_OUT_OF_MEMORY with the buffer as it was, where Rust aborts the process. (brahmanda 2.1.0's
-# src/owned.cyr.)
+# Allocator its block came from, so growing and dropping go back to the same one. With no Allocator named, that is the
+# freelist (lib/freelist.cyr), whose blocks are freed one by one. A refused allocation is PAVAN_ERR_OUT_OF_MEMORY with
+# the buffer as it was, where Rust aborts the process. (brahmanda 2.1.0's src/owned.cyr.)
+#
+# A record that owns buffers has no copy function. One copied with memcpy shares them, and only one of the two may be
+# filled or dropped after that.
+#
+# A call may read from the buffer that it fills only where it makes its result first and then puts that in the place of
+# the old one: the angles of pavan_panel_solve_multi and pavan_vlm_solve_multi may lie in the solutions that they
+# replace, and the document of a `_from_json` in the record that it is read into. Of the records of numbers alone, the
+# point or an end of pavan_biot_savart_segment, the engine of pavan_compute_thrust and the body of
+# pavan_aero_body_compute_forces may be what the call fills. A function that adds to a buffer or fills it in place takes
+# nothing from that buffer, unless its comment says so.
 
 # `ptr` is 0 while nothing is allocated; `len` counts elements, and `cap` the bytes of the block, since a buffer may be
-# used for one kind of element after another; `owner` is an Allocator, or 0 for the freelist. Call pavan_buf_init on
-# a new record before anything else: a struct local starts with whatever the stack held.
+# used for one kind of element after another; `owner` is an Allocator, or 0 for the freelist. Only a list of solutions,
+# whose elements own lists, goes through pavan_panel_solutions_drop or pavan_vlm_solutions_drop before another use. Call
+# pavan_buf_init on a new record before anything else: a struct local starts with whatever the stack held.
 struct PavanBuf { ptr; len; cap; owner; }
 
-# The most bytes one buffer may hold: past any path or message, and small enough that no size computed here overflows.
+# The most bytes one buffer may hold: past any list or message, and small enough that no size computed here overflows.
 const _PAVAN_BUF_MAX = 1099511627776;
 
 # Makes `b` empty, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing: use it on a new
@@ -63,17 +73,34 @@ fn _pavan_buf_reserve(b: *PavanBuf, need, esize): i64 {
     return PAVAN_ERR_NONE;
 }
 
-# Appends the `n` elements of `esize` bytes at `src`, which must not lie in `b` itself: growing frees the old block.
-# PAVAN_ERR_OUT_OF_MEMORY leaves `b` as it was.
+# Appends the `n` elements of `esize` bytes at `src`, which may lie in `b` itself only where there is room for them
+# already: growing frees the old block. PAVAN_ERR_OUT_OF_MEMORY leaves `b` as it was.
 #must_use
 fn _pavan_buf_append(b: *PavanBuf, src, n, esize): i64 {
     if (n <= 0) { return PAVAN_ERR_NONE; }
     if (n > _PAVAN_BUF_MAX) { return PAVAN_ERR_OUT_OF_MEMORY; }
     var e = _pavan_buf_reserve(b, b.len + n, esize);
     if (e != PAVAN_ERR_NONE) { return e; }
-    memcpy(b.ptr + b.len * esize, src, n * esize);
+    memmove(b.ptr + b.len * esize, src, n * esize);
     b.len = b.len + n;
     return PAVAN_ERR_NONE;
+}
+
+# Appends the number x to a list of f64s. A buffer holds one kind of element at a time. PAVAN_ERR_OUT_OF_MEMORY leaves
+# `b` as it was.
+#must_use
+fn pavan_buf_add_f64(b: *PavanBuf, x: f64): i64 {
+    return _pavan_buf_append(b, &x, 1, 8);
+}
+
+# Appends the point (x, y) to a list of PavanPoints, as a surface of one's own is for pavan_panels_from_surface.
+# PAVAN_ERR_OUT_OF_MEMORY leaves `b` as it was.
+#must_use
+fn pavan_buf_add_point(b: *PavanBuf, x: f64, y: f64): i64 {
+    var at: f64[2];
+    at[0] = x;
+    at[1] = y;
+    return _pavan_buf_append(b, &at, 1, 16);
 }
 
 # Appends the C string `s`, without its NUL.
@@ -89,8 +116,8 @@ fn _pavan_buf_display(b: *PavanBuf, x: f64): i64 {
     return _pavan_buf_append(b, &text, _pavan_display(x, &text), 1);
 }
 
-# Appends x as Rust's `{:?}` writes an f64, which tracing writes for an f64 field: as `{}` with a point, and an exponent
-# below 1e-4 and from 1e16.
+# Appends x as Rust's `{:?}` writes an f64: as `{}` with a point, and an exponent below 1e-4 and from 1e16. It is here
+# for the suites, whose tests/lib.cyr writes numbers with it.
 #must_use
 fn _pavan_buf_debug(b: *PavanBuf, x: f64): i64 {
     var text[_PAVAN_F64_TEXT];
@@ -109,19 +136,6 @@ fn _pavan_buf_fixed(b: *PavanBuf, x: f64, decimals): i64 {
 fn _pavan_buf_int(b: *PavanBuf, n): i64 {
     var text[24];
     return _pavan_buf_append(b, &text, fmt_int_buf(n, &text), 1);
-}
-
-# Appends one f64.
-#must_use
-fn _pavan_buf_f64(b: *PavanBuf, x: f64): i64 {
-    return _pavan_buf_append(b, &x, 1, 8);
-}
-
-# Makes `to`, which holds nothing of its own, a copy of `from`'s elements of `esize` bytes. On a failure `to` is empty.
-#must_use
-fn _pavan_buf_copy(to: *PavanBuf, from: *PavanBuf, esize): i64 {
-    pavan_buf_init(to, from.owner);
-    return _pavan_buf_append(to, from.ptr, from.len, esize);
 }
 
 # Scratch memory given back all at once: blocks of the freelist, handed out in pieces. Its first five words are an

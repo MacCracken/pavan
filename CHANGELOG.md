@@ -2,6 +2,177 @@
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-23
+
+Repairs and hardening, and no new features. Results that differed from the accurate ones have changed: [each, with both
+values](docs/development/conflicts.md). [The audit](docs/audit/2026-12-23-audit.md) says what was looked at, and what is open.
+
+### Breaking
+No public function's name or arguments change, and no JSON document. What a program written for 2.0.0 can meet:
+- **Ordinary results change.** Stored 2.0.0 results have to be made again. The first three were the conflicts that 2.0.0 left open:
+  - **atmosphere**: the density at sea level is exactly 1.225 kg/m³ (was 1.225000018). `PAVAN_GAS_CONSTANT_AIR` is p₀/(ρ₀T₀) = 287.052874247… J/(kg·K),
+    where it was the rounded 287.05287. From −5 to 84.852 km pressures change by up to 1.9e-7 of themselves, densities by 1.7e-7, the speed of sound by 7.4e-9.
+  - **cfd**: the flow comes from a laminar solver of pavan's own ([ADR 003](docs/adr/003-a-laminar-solver-for-the-cfd.md)), held to published solutions. NACA
+    0012 on the default grid, settled, 2.0.0 → 2.0.1:
+
+    | Re | α | C_l | published | C_d | published |
+    |---:|---:|---|---|---|---|
+    | 100 | 0° | −0.001 → 0.000 | 0 | 0.343 → 0.415 | 0.412 to 0.416 |
+    | 100 | 5° | 0.374 → 0.268 | 0.265 to 0.272 | 0.366 → 0.425 | 0.422 to 0.423 |
+    | 500 | 0° | −0.001 → 0.000 | 0 | 0.174 → 0.172 | 0.170 to 0.178 |
+    | 500 | 5° | 0.365 → 0.268 | 0.256 to 0.268 | 0.209 → 0.181 | 0.178 |
+    | 500 | 10° | 0.570 → 0.420 | 0.408 to 0.431 | 0.294 → 0.207 | 0.200 to 0.203 |
+    | 1000 | 0° | −0.001 → 0.000 | 0 | 0.142 → 0.119 | 0.119 to 0.120 |
+    | 1000 | 5° | 0.352 → 0.245 | 0.231 to 0.248 | 0.179 → 0.127 | 0.128 |
+    | 1000 | 10°, mean | 0.497 → 0.409 | 0.397 to 0.421 | 0.268 → 0.169 | 0.165 to 0.167 |
+
+    At 20 m/s and 5°, Re 1.4 million, C_l settles at 0.50 (was 0.32) and C_d at 0.011 (was 0.14). There is no turbulence model: these are no design numbers.
+    A flat plate at Re 20 and 60°: C_l 1.557 → 0.826 (published 0.817) and C_d 2.877 → 1.904 (1.891).
+  - **citations**: each was looked up, and the wrong ones are corrected (Documentation, below). No result changes for it.
+  - **panel**: C_l and C_m of every section. NACA 0012 at 5° with 100 panels: C_l 0.6004 → 0.6087, C_m −0.0074 → −0.0063.
+  - **vlm**: C_m of every wing, and C_L and C_Di of a twisted one; other wings' change in the last bits.
+  - **propulsion**: the thrust of a weak engine's propeller at rest. 30 kW, η_max 0.8, on 1.9 m: 1842.193 N → 1515.789 N.
+- **cfd**: these settings are refused, and the message has the limit. Take a shorter timestep, a smaller grid or another section:
+  - a timestep in which the stream crosses more than 128 cells, or longer than 64 dx²/ν (`PAVAN_ERR_COMPUTATION`);
+  - `pressure_iterations` over 100,000 (`PAVAN_ERR_COMPUTATION`);
+  - a grid of more than 2^24 cells, or one for which the solver needs more than 2^22 of its own, as 6000 × 100 (`PAVAN_ERR_INVALID_GEOMETRY`);
+  - a section with a NaN or an infinity, or one that goes more than 10 chords from its chord line (`PAVAN_ERR_INVALID_GEOMETRY`);
+  - an altitude where the standard atmosphere has no air left (`PAVAN_ERR_INVALID_ALTITUDE`).
+- **cfd**: the fields of `PavanAirfoilCfd` are others. `s.config.dt` is `s.dt`, and `s.grid.pressure` is never written. Read a simulation through
+  `pavan_airfoil_cfd_snapshot` and the field functions, `pavan_airfoil_cfd_pressure_field` for the pressure. A snapshot is the state after the last step; 2.0.0
+  worked C_l, C_d and C_m out of the fields when it was asked. The first column of the picture is no longer exactly the stream.
+- **vlm**: panels have to be what `pavan_vlm_generate_panels` makes of the same wing, number for number (`PAVAN_ERR_INVALID_GEOMETRY`). Generate those that
+  2.0.0 made again. Also refused: a twist of 90° or more, and with `PAVAN_ERR_COMPUTATION` a span of more than some 2^500 chords, and a wing so slender for its
+  panels that a circulation is lost in the rounding, such as an aspect ratio below about 1e-4 with 256 panels a chord.
+- **vlm**, **linsolve**: in the solvers' inner records `PavanWingCut.sin_twist` is `twist` now, the angle itself, and `PavanSystem` has two more fields.
+- **panel**: panels that cross, also once the trailing edge is closed, that run back over the one before or have no length, or a middle on another panel's end
+  (`PAVAN_ERR_INVALID_GEOMETRY`). 2.0.0 gave such a body numbers. Correct the outline: the message names the panels. A perimeter below 2^-400 or above 2^400
+  is refused too; scale the chord to 1.
+  So is a point too many behind the trailing edge, where the gap then runs back over half or more of a last panel: end each surface at its own last point.
+- **stability**: `pavan_trim_at_speed` refuses an infinite wing area, and a density or dynamic pressure below 2^-1022, from about 3900 km up
+  (`PAVAN_ERR_COMPUTATION`).
+- **Codes that change**, for a program that compares them:
+  - a panel with a number that is not finite is `PAVAN_ERR_INVALID_GEOMETRY`; it was `PAVAN_ERR_COMPUTATION` in a middle, normal or tangent;
+  - memory that is refused in the CFD is `PAVAN_ERR_OUT_OF_MEMORY` everywhere; it was `PAVAN_ERR_COMPUTATION` inside pravash.
+- **Messages** of the solvers, the thrust, the trims and the JSON readers change where they were not true for the input. Compare codes, not texts.
+- **Compiler warnings**: 67 more functions are `#must_use`, the solvers, the simulation's `_new`, `_step` and `_run`, and every `_to_json` and `_from_json`
+  among them. A call that drops the code warns: test it, or keep it in a variable.
+- **logging**: `pavan_log_init` sets the level of pavan's own events only. It set sakshi's, the whole process's: call `sakshi_set_level` for that.
+
+### Added
+- **owned**: `pavan_buf_add_point(b, x, y)` and `pavan_buf_add_f64(b, x)`, to fill a list such as measured points for `pavan_panels_from_surface`.
+- **Accuracy gate**: 101 functions (were 83) and 101,432 values (were 30,941), of any size, solvers included. The worst is at 3.81 of 16 (was 11.0). A public
+  function without an exact value fails, unless a reason is written down.
+- **tests**: `memory`, `drawing`, `solver_parts` and `cfd_parts` are new. The suites have 4,894 checks.
+- **gates**: the steps `modules` (every source file is in a bundle), `version` (the documents name this one), `results` (a public function whose result says
+  something is `#must_use`) and `fuzz-reach` (the harness calls every function).
+
+### Changed
+- **cfd**: the caller's timestep is split into up to 256 steps of the solver's. The automatic timestep has no floor of 1e-12 s any more.
+- **cfd**: `pressure_iterations` is the least limit on a solve that ends at its tolerance, and `use_multigrid` 0 is slower and gives the same flow.
+- **cfd**: the air goes on for 5 chords ahead of, over and under the section and 8 behind it, whatever the grid shows; for 40 on every side where the stream is
+  steeper than some 20° or comes from behind; and for 40/Re, up to 1000, below Re 8. pravash's grid only holds the picture.
+- **cfd**: a cell of the picture is solid when its middle is in the section. It was when the section covers all of it.
+- **cfd**: `pavan_airfoil_cfd_init_from_panel` shows the panels' pressure until the next step, and no longer changes the flow.
+- **panel**: C_l comes from the circulation and C_m from the strengths, not from the pressures at the panels' middles. C_d stays the pressures' sum. An open
+  trailing edge is closed inside the solve. `cp` still has one value for each panel given.
+- **vlm**: half the wing is solved, so each circulation is its mirror's to the bit. The largest lattice's matrices take 101 MB (were 270).
+- **json**: a refusal says what is wrong with the document. For a count of −1, 2.5 or 2^63: `expected a whole number from 0 to 2^63 - 1, in digits alone`.
+- **gates**: coverage has to be 100 % (was 80 %). A program without an end is stopped after `GATES_LIMIT` seconds, 1200 unless it is set.
+- **bench-history.sh** writes the least of five runs (was of one), and the machine's load.
+
+### Fixed
+- **Numbers of any size.** A product or quotient that leaves the f64s on the way to an ordinary answer no longer spoils it, in **coefficients**, **forces**,
+  **boundary**, **wind**, **vehicle**, **propulsion**, **stability**, **bridge**, **compressible**, **airfoil**, **panel** and **vlm**.
+  `pavan_lift(1e200, 1e200, 1e-300)` was ∞ and is 1e100.
+- **atmosphere**: a layer's boundary belongs to the layer above. The temperature at 11 km is 216.65 K (was 216.64999999999998).
+- **compressible**: a large γ no longer costs digits or an answer. ν(2, γ = 1e6) 6.141848316339e-7 → 6.141848316374e-7; past 2.8e5 area ratios were refused.
+- **compressible**: M = ∞ and γ = 1 have their limits where they gave a NaN. `pavan_oblique_shock_angle` answers above Mach 1.3e154 (was refused).
+- **compressible**: next to Mach 1, A/A* is never below 1 and Rayleigh's T₀/T₀* never above it. Both missed by an ulp or two.
+- **compressible**: `pavan_oblique_shock_mach` was wrong where β − θ is next to a multiple of π: with M = 9.407816352551285, β = 3.1407020669259706, θ =
+  1.386868872078896e-6 and γ = 1.4 it gave 9.393188783767911, and gives 9.393188783769068. Beside a multiple far from 0 it had nothing right (M = 2, β =
+  8029622703.971658, θ = −3.909921011839251e-7: 2 → −5.844446960843606e26). It was 0 where M₁ sin β is below the f64s (M = β = 1e-200, θ = 0: now 1e-200) and
+  a NaN where β − θ is past them, and it dropped a part of angles of very different sizes (M = 2, β = 0.7, θ = 1e20: 1.2273 → 0.8034). The shocks of a real
+  flow were within the limit.
+- **propulsion**: a propeller's thrust no longer jumps as it moves off: at rest too it is the smaller of the ideal and ηP/V, here its limit.
+- **propulsion**: a jet has its thrust above about 3900 km. 50 kN at 5000 km: 0 → 9.22e-273 N. An engine without thrust gives 0 everywhere.
+- **stability**: the moment `pavan_trim` leaves over is exact (one ordinary trim in 10,000 was past the limit). `pavan_flap_effectiveness` is never above 1.
+- **bridge**: `pavan_flow_to_aeroacoustic_power_db` was 3 dB off in one case (404.76 for 401.76), and −∞ at an infinite sound speed, now 0.
+- **bridge**: `pavan_mach_to_shock_noise_db` at Mach 0.8001: 0.0028571428571425423 → 0.0028571428571438112. No lift is 0, not −0, in
+  `pavan_cp_to_lift_per_span`.
+- **forces**, **wind**: infinite inputs that have an answer give it, not a NaN: an infinite wind has a chill of −∞.
+- **airfoil**: a station on the camber's position is on the right one of the two parabolas. It was the rounding that chose.
+- **panel**: more panels no longer make the lift worse; the flow went through the gap at the trailing edge. NACA 0012 at 5°, 800 panels: C_l 0.5870 → 0.6043
+  (limit 0.6038). Over 1,350 NACA sections with as many points above as below, at five angles, the error's root mean square goes from 0.240 to 0.051 in C_l and
+  from 0.091 to 0.017 in C_m. C_l is worse at 744 of the 6,750 points.
+  With 80 points above and 40 below, NACA 0012's C_l at 0° goes from 0.0113 to 0.0074, and with 400 and 200 from 0.0044 to 0.0013; it should be 0.
+- **panel**: a tail that is thin beside its trailing edge no longer spoils the lift. With a neck an eighth as high as the edge, C_l at 0.1 rad was 3.148 and is
+  0.702 (limit 0.694).
+- **panel**: thin sections and small angles are within the error limit (figures were up to 5 million of 16). NACA 4401 at 5°, 100 panels: C_l 0.8704 → 1.0135
+  (limit 1.0110).
+- **panel**: two points at the trailing edge that differ by rounding alone change nothing. A C_l of 0.567 became 0.358 or 0.777.
+- **panel**: `pavan_panels_from_surface` may write over one of its own surfaces (it gave no panels and no error), and keeps its list when memory is refused.
+- **vlm**: a twisted wing's result converges; its trailing legs left the sheet. 8 × 1 m, 5° of washout, at 1°, 160 strips a side: C_Di 0.0019860 → 0.0011889.
+  The twist is the angle given (was the arctangent of its sine).
+- **vlm**: C_m is the moment of the lift, its height and the angle's cosine included. Aspect ratio 6: −0.08858 → −0.08824; 8 with 30° of dihedral: −0.09176 →
+  −0.12425.
+- **vlm**: no vortex core takes influences away on slender or strongly swept wings: at an aspect ratio of 0.001 the lift was 3,334 times too large. Every
+  lattice is within the error limit (ordinary ones had figures up to 192 of 16), and a coefficient past the f64s is `PAVAN_ERR_COMPUTATION`, not a success.
+- **vlm**: a wing so small that a panel's area is 0 as an f64, such as one of 2^-560 m, is solved, and its panels are no "degenerate" ones. It was refused as
+  singular, and with dihedral its panels had no lean.
+- **cfd**: mirror images have exactly mirrored forces. On 100 × 50 cells, after 100 steps, 2.0.0 gave C_l 0.3164 and −0.3186 at ±5°, and −0.0013 at 0°.
+- **cfd**: lift grows evenly with camber and thickness; the body grew a cell at a time. NACA 2412 at 0° and 20 m/s, after 600 steps: C_l −0.044 → 0.256.
+- **cfd**: air is conserved (70 % of the divergence was left), and the drag is the force on the surface (it depended on the box it was summed on).
+- **cfd**: a success has finite numbers, and after a step that failed every later one is refused.
+- **cfd**: a dropped simulation is refused by `pavan_airfoil_cfd_init_from_panel` and has a snapshot of zeros. Both ended the process.
+- **cfd**: `pavan_bl_mesh_params` gives the same at −50 m/s as at 50 (gave no layer), and NaN for a NaN altitude (gave sea level's).
+- **soorat**: the camber line comes from its own equation. NACA 2412, 1000 points, point 998: 1.6482241222250463e-7 → 1.6482241222258883e-7.
+- **soorat**: `cp_min` and `cp_max` pass over a NaN wherever it is, and `pavan_flow_field_uniform` gives an empty field whichever allocation is refused.
+- **json**: `pavan_flow_field_to_json` and `pavan_airfoil_profile_to_json` into the record's own name never ended. They do now.
+- **logging**: a boundary layer without memory warns, as in 1.1.1.
+- **gates**: a lint warning, a build's first warning, a NaN figure, a step that was killed and an unknown step's name fail. They passed.
+
+### Security
+- **soorat**, **error**: `pavan_vortex_set_add` of one of the set's own filaments, and `pavan_error_display` into the error's own message, read freed memory.
+- **cfd**: a settings document of 200 bytes could keep a step busy for years or ask for any amount of memory. The limits above end that.
+- **fuzz**: the harness missed 39 of 199 public functions and never solved a section. It calls all but `pavan_log_init`, refuses memory at every allocation,
+  and sees leaks and memory that nobody wrote.
+- **CI**, **release**: the Cyrius installer is fetched at the pinned version's tag (was `main`), and checkouts keep no credentials.
+
+### Performance
+x86-64, 2.0.0 → 2.0.1, the least of five runs. [All benches](docs/benchmarks.md).
+- Faster, for half of the wing is solved: `vlm/rect_10x2_solve`, `rect_20x2_solve`, `rect_40x2_solve`, `tapered_20x2_solve`, `solve_multi_5_alphas_20x2`:
+  123 → 89.4 µs (−27 %), 500 → 306 µs (−39 %), 2.13 → 1.13 ms (−47 %), 501 → 306 µs (−39 %), 777 → 477 µs (−39 %).
+- Faster: `airfoil/naca2412_surface_100pts`, `coefficients/finite_wing_lift_slope`, `wind/wind_chill`, `boundary/skin_friction_turbulent`,
+  `propulsion/jet_thrust_at_altitude`, `propulsion/compute_thrust_jet`, `compressible/mach_from_area_ratio`: 28.3 → 17.2 µs (−39 %), 121 → 57 ns (−53 %), 372
+  → 283 ns (−24 %), 217 → 159 ns (−27 %), 227 → 128 ns (−44 %), 248 → 154 ns (−38 %), 1.5 → 1.3 µs (−9 %).
+- Faster, a settled step with the default settings: `cfd/step_default_200x100` 46.6 → 30.7 ms (−34 %).
+- Slower, for pairs of f64s and the search for panels that cross: `panel/naca0012_solve_50panels`, `_100panels`, `_200panels`, `solve_multi_5_alphas_100p`:
+  1.15 → 2.02 ms (+76 %), 5.33 → 8.68 ms (+63 %), 25.4 → 35.7 ms (+40 %), 8.41 → 10.9 ms (+30 %).
+- Slower, for numbers of any size: `forces/lift`, `forces/reynolds_number`, `coefficients/max_ld_ratio`, `stability/trim`, `stability/trim_at_speed`: 7 → 21
+  ns (+200 %), 9 → 22 ns (+144 %), 12 → 39 ns (+225 %), 86 → 134 ns (+56 %), 160 → 238 ns (+49 %). One segment of a vortex, `vlm/biot_savart_segment`: 164 →
+  363 ns (+121 %).
+- Slower at angles that no shock has: `pavan_oblique_shock_mach`, which has no bench, with β and θ 2 rad or more apart, 199 → 580 ns. An ordinary shock takes
+  201 → 217 ns, the least of 15 windows on a busy machine.
+- Slower, for a solve that reaches its tolerance, and the cut cells: `cfd/step_100x50`, `cfd/airfoil_new_100x50`:
+  10.7 → 33.0 ms (+209 %), 354 µs → 3.58 ms (+911 %).
+- Slower on small grids: a step costs what the solver's own grid does, however few cells the caller's has. CPU time a step, 2.0.0 → 2.0.1, on a nearly idle
+  machine: 20 × 10 cells 0.19 → 13.0 ms, 60 × 30 2.7 → 13.2 ms, 100 × 50 10.1 → 13.4 ms, and 200 × 100 52 → 35 ms. Without multigrid 60 × 30 2.3 → 36.5 ms and
+  100 × 50 9.1 → 35.7 ms. On grids of up to 200 × 100 a stream steeper than some
+  20° takes 1.6 to 1.8 times as long as a level one.
+
+### Documentation
+- Citations corrected: Blasius's constants are Majdalani and Xuan's (2020), not Boyd's; Fanno and Rayleigh flow are Çengel and Cimbala's tables A-15 and A-16,
+  not NACA Report 1135's; ν is its eq. 171c, not 171a; the power lapse is Gagg and Farrar's, not Ferrar's; the open sea's roughness length is 0.0002 m, not
+  0.001; the link for 0.027/Re^(1/7) was dead.
+- Comments say what a function assumes: the standard atmosphere's air, no stall, the axes, the way a wind blows, γ of at least 1, and which buffers a call may
+  read as it fills them.
+- **SECURITY.md** says what is fuzzed, what fuzzing does not find, and how memory and time grow with the counts passed. A deeply nested JSON document takes up
+  to 130 KB of stack to read, on Windows (116 KB was given, which is x86-64's on Linux).
+- The same bits on every target are promised but for the sign and payload of a NaN: the sign of one that the processor makes, as of ∞ · 0, is set on x86-64
+  and Windows and clear on aarch64. So it was in 2.0.0, and no text shows it.
+- The tests' values of NACA 0012 and 2412 were pavan's own with 100 to 200 panels. They are the converged ones now, from another method.
+
 ## [2.0.0] - 2026-12-22
 
 pavan is now a Cyrius library ([ADR 001](docs/adr/001-cyrius-port.md)), for Cyrius 6.7.24. Every feature of 1.1.1 is carried over, and its results are

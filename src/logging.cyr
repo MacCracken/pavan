@@ -1,24 +1,24 @@
 # logging.cyr — pavan's log level and its warnings, on lib/sakshi.cyr. The whole file is compiled only with
 # `-D PAVAN_LOGGING`, 1.1.1's `logging` feature.
 #
-# Levels are Rust's numbers, which are sakshi's: 0 off, 1 error, 2 warn, 3 info, 4 debug, 5 trace. The level is
-# sakshi's, so it is the whole process's, as Rust's subscriber is. pavan's events, all of them warnings, wait for
-# pavan_log_init, as 1.1.1's wait for a subscriber. A consumer that defines PAVAN_LOGGING adds `sakshi` to its own
-# stdlib leaves. Without the flag pavan has no state at all, and any number of threads may call it. (brahmanda 2.1.0's
-# src/logging.cyr.)
+# Levels are Rust's numbers, which are sakshi's: 0 off, 1 error, 2 warn, 3 info, 4 debug, 5 trace. pavan's level is of
+# its own events, which are all warnings and wait for pavan_log_init, as 1.1.1's wait for a subscriber. sakshi's level,
+# the whole process's, is the application's: pavan never sets it, and a warning needs both levels at warn or above. A
+# consumer that defines PAVAN_LOGGING adds `sakshi` to its own stdlib leaves. Without the flag pavan has no state at
+# all, and any number of threads may call it. (brahmanda 2.1.0's src/logging.cyr.)
 
 #ifdef PAVAN_LOGGING
-# The level already set by pavan_log_init, or -1.
+# The level of pavan's events, or -1 until pavan_log_init sets it.
 var _pavan_log_level = -1;
 
-# Sets the log level from the environment variable PAVAN_LOG, or to warn when it is unset or not understood. The first
-# call decides; a later one changes nothing. Returns the level in force.
+# Sets the level of pavan's events from the environment variable PAVAN_LOG, or to warn when it is unset or not
+# understood. The first call decides; a later one changes nothing. Returns that level.
 #
 # PAVAN_LOG is a comma-separated list. An item is a level, `trace` `debug` `info` `warn` `error` `off` in any case or 5
 # to 0, or `pavan=<level>`, where `pavan` alone means trace. The last `pavan` item wins, then the last level; a list
 # with no item is off. Anything else, such as one module's level or another library's, is refused with a warning.
 #
-# Call it before starting threads: it sets a level the whole process shares.
+# Call it before starting threads: they share the level.
 fn pavan_log_init(): i64 {
     if (_pavan_log_level >= 0) { return _pavan_log_level; }
     var text = getenv("PAVAN_LOG");
@@ -27,7 +27,6 @@ fn pavan_log_init(): i64 {
     var refused = text != 0 && level < 0;
     if (level < 0) { level = SK_WARN; }
     _pavan_log_level = level;
-    sakshi_set_level(level);
     if (refused) {
         var said = "pavan::logging: PAVAN_LOG not understood, using the default";
         sakshi_warn(said, strlen(said));
@@ -115,13 +114,16 @@ fn _pavan_log_name(level): cstring {
 }
 
 # A warning, once pavan_log_init has been called: `text` with its placeholders replaced by a and b, as
-# _pavan_buf_format does. Text that memory refuses is left out.
+# _pavan_buf_format does, or as it stands when there is no memory for that.
 fn _pavan_warn(text: cstring, a, b): i64 {
     if (_pavan_log_level < SK_WARN || sakshi_get_level() < SK_WARN) { return 0; }
     var ev: PavanBuf;
     pavan_buf_init(&ev, 0);
-    if (_pavan_buf_format(&ev, text, a, b, 0, 0) != PAVAN_ERR_NONE) { ev.len = 0; }
-    sakshi_warn(ev.ptr, ev.len);
+    if (_pavan_buf_format(&ev, text, a, b, 0, 0) == PAVAN_ERR_NONE) {
+        sakshi_warn(ev.ptr, ev.len);
+    } else {
+        sakshi_warn(text, strlen(text));
+    }
     return pavan_buf_drop(&ev);
 }
 #endif

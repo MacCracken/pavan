@@ -17,11 +17,20 @@ const _PAVAN_HALF_PI = 1.5707963267948966;
 # π/4.
 const _PAVAN_QUARTER_PI = 0.7853981633974483;
 
-# 1/(2π).
-const _PAVAN_INV_TAU = 0.15915494309189535;
-
 # 1/(4π).
 const _PAVAN_INV_4PI = 0.07957747154594767;
+
+# 1/π in base 2^32, from the digit of 2^-32 on.
+var _PAVAN_INV_PI_DIGITS: i64[40] = {
+    0x517CC1B7, 0x27220A94, 0xFE13ABE8, 0xFA9A6EE0, 0x6DB14ACC, 0x9E21C820, 0xFF28B1D5, 0xEF5DE2B0,
+    0xDB92371D, 0x2126E970, 0x03249775, 0x04E8C90E, 0x7F0EF58E, 0x5894D39F, 0x74411AFA, 0x975DA242,
+    0x74CE3813, 0x5A2FBF20, 0x9CC8EB1C, 0xC1A99CFA, 0x4E422FC5, 0xDEFC941D, 0x8FFC4BFF, 0xEF02CC07,
+    0xF79788C5, 0xAD05368F, 0xB69B3F67, 0x93E584DB, 0xA7A31FB3, 0x4F2FF516, 0xBA93DD63, 0xF5F2F8BD,
+    0x9E839CFB, 0xC5294975, 0x35FDAFD8, 0x8FC6AE84, 0x2B019823, 0x7E3DB5D5, 0xF867DE10, 0x4D7A1B0E
+};
+
+# lg 2, the logarithm to the base 10.
+const _PAVAN_LG_2 = 0.3010299956639812;
 
 # 1/(2k + 3), k = 0 to 27: the series of t − atan t and of y − ln(1 + y) (src/mathx.cyr).
 var _PAVAN_INV_ODD: f64[28] = {
@@ -41,14 +50,15 @@ const PAVAN_SEA_LEVEL_TEMPERATURE = 288.15;
 # Sea-level pressure (Pa). US76, table 2: P0.
 const PAVAN_SEA_LEVEL_PRESSURE = 101325.0;
 
-# Sea-level density (kg/m³). US76, table 10: ρ0.
+# Sea-level density (kg/m³). ICAO Doc 7488/3, table A, a primary constant: ρ0.
 const PAVAN_SEA_LEVEL_DENSITY = 1.225;
 
 # The troposphere's temperature lapse rate (K/m). US76, table 4: L0, its size per metre.
 const PAVAN_LAPSE_RATE = 0.0065;
 
-# Specific gas constant of dry air (J/(kg·K)). ICAO Doc 7488: R.
-const PAVAN_GAS_CONSTANT_AIR = 287.05287;
+# Specific gas constant of dry air (J/(kg·K)). ICAO Doc 7488/3, eq. 3 at sea level: R = P0/(ρ0 T0), printed as
+# 287.05287.
+const PAVAN_GAS_CONSTANT_AIR = 287.052874247044;
 
 # Ratio of specific heats of air. US76, table 2: γ.
 const PAVAN_GAMMA = 1.4;
@@ -62,15 +72,15 @@ const PAVAN_TROPOPAUSE = 11000.0;
 # The tropopause's temperature (K). US76, tables 2 and 4: T0 + L0 H1.
 const PAVAN_TROPOPAUSE_TEMPERATURE = 216.65;
 
-# The Earth radius r₀ (m) that relates geometric and geopotential altitude. US76, table 2 (in km there, by its
-# erratum): r0.
+# The Earth radius r₀ (m) that relates geometric and geopotential altitude. ICAO Doc 7488/3, 2.3, and US76, pp. 4
+# and 8: r0.
 const PAVAN_EARTH_RADIUS = 6356766.0;
 
 # γR (m²/(s²·K)), the square of the speed of sound per kelvin.
-const _PAVAN_GAMMA_R = 401.874018;
+const _PAVAN_GAMMA_R = 401.87402394586155;
 
 # The seven layers of US76 table 4 and the 84 852 m top, held isothermal above. p and ρ at each base are the
-# hydrostatic equation integrated from sea level with ICAO's R (US76 eqs. 33a, 33b and 42).
+# hydrostatic equation integrated from sea level (ICAO Doc 7488/3 eqs. 12 to 14; US76's 33a, 33b and 42).
 
 # Base geopotential altitude (m).
 var _PAVAN_ISA_H: f64[8] = {
@@ -86,13 +96,13 @@ var _PAVAN_ISA_L: f64[8] = {
 };
 # Base pressure (Pa).
 var _PAVAN_ISA_P: f64[8] = {
-    101325.0, 22632.0400950078, 5474.877424281046, 868.0157766202134, 110.90577336730986, 66.93852812117963,
-    3.956392160396599, 0.37338030188214993
+    101325.0, 22632.040596934745, 5474.877660660026, 868.0158377493641, 110.90578455391442, 66.93853537303896,
+    3.95639275458286, 0.3733803709978753
 };
 # Base density (kg/m³).
 var _PAVAN_ISA_RHO: f64[8] = {
-    1.225000018124288, 0.36391764810160343, 0.08803468478868635, 0.013224964644819119, 0.0014275266667897381,
-    0.0008616010783511165, 0.00006421057314412153, 0.000006957822285571981
+    1.225, 0.3639176507881812, 0.08803468728709944, 0.013224965380506328, 0.0014275267896576818,
+    0.0008616011589459409, 0.0000642105818374963, 0.000006957823470578034
 };
 # L/T_b (1/m).
 var _PAVAN_ISA_X: f64[8] = {
@@ -101,18 +111,22 @@ var _PAVAN_ISA_X: f64[8] = {
 };
 # The pressure's exponent −g/(R L) of T/T_b; in an isothermal layer its rate −g/(R T_b) (1/m).
 var _PAVAN_ISA_EP: f64[8] = {
-    5.255879812716677, -0.00015768852426798247, -34.1632187826584, -12.201149565235143, -0.00012622656117738186,
-    12.201149565235143, 17.0816093913292, -0.00018274378046418966
+    5.255879734954165, -0.00015768852193492764, -34.16321827720207, -12.201149384715025, -0.00012622655930981738,
+    12.201149384715025, 17.081609138601035, -0.00018274377776043388
 };
 # The density's: one less in a gradient layer, the same in an isothermal one.
 var _PAVAN_ISA_ED: f64[8] = {
-    4.255879812716677, -0.00015768852426798247, -35.1632187826584, -13.201149565235143, -0.00012622656117738186,
-    11.201149565235143, 16.0816093913292, -0.00018274378046418966
+    4.255879734954165, -0.00015768852193492764, -35.16321827720207, -13.201149384715025, -0.00012622655930981738,
+    11.201149384715025, 16.081609138601035, -0.00018274377776043388
 };
 # 1/EP: −R L/g, or −R T_b/g (m).
 var _PAVAN_ISA_IEP: f64[8] = {
-    0.19026310258854962, -6341.615565509119, -0.029271246552084556, -0.08195949034583676, -7922.2628793216845,
-    0.08195949034583676, 0.05854249310416911, -5472.142457925999
+    0.19026310540355634, -6341.615659335458, -0.02927124698516251, -0.08195949155845503, -7922.262996534234,
+    0.08195949155845503, 0.05854249397032502, -5472.142538888191
+};
+# What the f64s EP[0], ED[0] and IEP[0] lack of their exact values.
+var _PAVAN_ISA_LOW: f64[3] = {
+    -0.000000000000000266164267898756, -0.000000000000000266164267898756, -0.000000000000000013593616314545678
 };
 # T_b/L (m), 0 in an isothermal layer.
 var _PAVAN_ISA_IX: f64[8] = {
@@ -124,7 +138,7 @@ var _PAVAN_ISA_IX: f64[8] = {
 # β (kg/(s·m·K^½)). US76, eq. 51: β.
 const _PAVAN_SUTHERLAND_BETA = 0.000001458;
 
-# Sutherland's constant (K). US76, eq. 51: S.
+# Sutherland's constant (K). US76, eq. 51: S (its table 2 prints 110, which its errata sheet corrects).
 const _PAVAN_SUTHERLAND_S = 110.4;
 
 # The viscosity at 273.15 K (Pa·s), by that equation.

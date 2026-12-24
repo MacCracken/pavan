@@ -1,5 +1,6 @@
-# cfd.tcyr — the flow past a section on pravash's grid: 1.1.1's tests, what the method guarantees, the inputs it
-# refuses, and the same bits on every target.
+# cfd.tcyr — the flow past a section on pravash's grid: 1.1.1's tests, the coefficients beside published ones, what
+# the method guarantees, the inputs it refuses, refused memory, and the same bits on every target. The solver's parts by
+# themselves are in cfd_parts.tcyr.
 
 include "lib/thread.cyr"
 include "lib/pravash.cyr"
@@ -10,6 +11,9 @@ include "src/cfd.cyr"
 var FLOW: *PavanAirfoilCfd = 0;
 var SHOT = PavanCfdSnapshot { 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 var NACA = PavanNacaProfile { 0.0, 0.0, 0.12 };
+
+# The f64s at an address.
+fn f64s(p): *f64 { return p; }
 
 # 60 by 30 cells on 6 m by 3, a chord of 10 cells, in a stream of 50 m/s.
 fn small(c: *PavanAirfoilCfdConfig): i64 {
@@ -34,38 +38,51 @@ fn start(degrees: f64): i64 {
     return pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
 }
 
-# The mean lift and drag coefficients of the last 50 of 250 steps with the automatic timestep, four times through the
-# domain. FLOW is left as it was then.
-#must_use
-fn settle(degrees: f64): (f64, f64) {
+# Makes FLOW a simulation of the section NACA has now, on 100 by 50 cells, 10 to the chord, at a Reynolds number and an
+# angle in degrees, and lets it settle for as long as the stream takes over 12 chords, in so many timesteps of one
+# length, or of the automatic one, 120 of them, for 0: SHOT is the state then.
+fn settle(reynolds: f64, degrees: f64, steps): i64 {
     var c: PavanAirfoilCfdConfig;
-    small(&c);
-    c.dt = 0.0;
+    # US76: μ = 1.7894e-5 Pa·s and ρ = 1.2250 kg/m³ at sea level. The chord is 1 m.
+    pavan_airfoil_cfd_config_default_for(&c, reynolds * 0.000017894 / 1.225, 0.0);
+    c.grid_nx = 100;
+    c.grid_ny = 50;
     c.angle_of_attack_rad = rad(degrees);
+    if (steps > 0) { c.dt = 12.0 / c.freestream_velocity / f64_from(steps); }
+    else { steps = 120; }
     pavan_airfoil_cfd_drop(FLOW);
-    if (pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0) != 0) { return (NAN, NAN); }
-    var cl: f64 = 0.0;
-    var cd: f64 = 0.0;
+    var e = pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
     var i = 0;
-    while (i < 250) {
-        if (pavan_airfoil_cfd_step(FLOW, &SHOT, 0) != 0) { return (NAN, NAN); }
-        if (i >= 200) {
-            cl = cl + SHOT.cl / 50.0;
-            cd = cd + SHOT.cd / 50.0;
-        }
+    while (e == 0 && i < steps) {
+        e = pavan_airfoil_cfd_step(FLOW, &SHOT, 0);
         i = i + 1;
     }
-    return (cl, cd);
+    return e;
+}
+
+# `got` is within 3 % of what is published, from `low` to `high`. That is what the scatter of the published values, up
+# to 5 % among themselves, and a grid of half the default's fineness leave; 2.0.0 was up to 44 % off.
+fn published(got: f64, low: f64, high: f64, name): i64 {
+    return near(got, 0.5 * (low + high), 0.5 * (high - low) + 0.03 * high, name);
 }
 
 # rust src/cfd.rs: what a new simulation holds
 fn test_new() {
     test_group("a new simulation");
     var c: PavanAirfoilCfdConfig;
-    pavan_airfoil_cfd_config_default_for(&c, 60.0, 0.0);
+    pavan_airfoil_cfd_config_default_for(&c, 60.0, 1500.0);
+    # rust src/cfd.rs: AirfoilCfdConfig::default_for
     assert_eq(c.grid_nx, 200, "200 columns by default");
     assert_eq(c.grid_ny, 100, "100 rows");
+    same(c.domain_width, 10.0, "10 m");
+    same(c.domain_height, 5.0, "by 5");
+    same(c.dt, 0.0, "the automatic timestep");
+    same(c.angle_of_attack_rad, 0.0, "no angle");
+    assert_eq(c.pressure_iterations, 40, "40 iterations");
+    assert_eq(c.use_multigrid, 1, "of multigrid");
+    assert_eq(c.surface_points, 80, "80 points a surface");
     same(c.freestream_velocity, 60.0, "at the speed asked");
+    same(c.altitude, 1500.0, "and the altitude");
     assert_eq(start(5.0), 0, "a small one");
     var nx, ny = pavan_airfoil_cfd_grid_size(FLOW);
     assert_eq(nx, 60, "its columns");
@@ -87,6 +104,77 @@ fn test_new() {
         i = i + 2;
     }
     assert_eq(outward, 1, "the upper one facing up and the lower one down");
+    pavan_airfoil_cfd_snapshot(FLOW, &SHOT);
+    assert_eq(SHOT.step, 0, "at step 0");
+    assert(SHOT.time == 0.0 && SHOT.cl == 0.0 && SHOT.cd == 0.0 && SHOT.cm == 0.0, "and time 0, without forces yet");
+    near(SHOT.max_speed, 50.0, 0.00000000001, "the air has the stream's speed");
+    # ½ρV² = ½ × 1.225 × 2500 J/m³ on each cell of 0.01 m² that is not solid
+    var solid: *i64 = _pavan_cfd_whole(FLOW.solid.ptr);
+    var fluid = 0;
+    i = 0;
+    while (i < 1800) {
+        fluid = fluid + 1 - solid[i];
+        i = i + 1;
+    }
+    near(SHOT.kinetic_energy / f64_from(fluid), 15.3125, 0.002, "and its energy, but for the body");
+    return 0;
+}
+
+# The settings' width, speed and altitude, by what must come out of them.
+fn test_units() {
+    test_group("a chord that is not 1 m");
+    var c: PavanAirfoilCfdConfig;
+    var half: PavanCfdSnapshot;
+    var one: PavanCfdSnapshot;
+    # Half the size at twice the speed is the same Reynolds number, and a quarter of the timestep the same flow.
+    small(&c);
+    c.angle_of_attack_rad = 0.1;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    done(pavan_airfoil_cfd_step(FLOW, 0, 0));
+    done(pavan_airfoil_cfd_step(FLOW, &one, 0));
+    c.domain_width = 3.0;
+    c.domain_height = 1.5;
+    c.freestream_velocity = 100.0;
+    c.dt = 0.00025;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    done(pavan_airfoil_cfd_step(FLOW, 0, 0));
+    done(pavan_airfoil_cfd_step(FLOW, &half, 0));
+    assert(one.cl > 0.05 && one.cd > 0.001 && f64_abs(one.cm) > 0.0001, "the forces are");
+    near(half.cl / one.cl, 1.0, 0.0000000001, "the lift coefficient is the same");
+    near(half.cd / one.cd, 1.0, 0.0000000001, "the drag's");
+    near(half.cm / one.cm, 1.0, 0.0000000001, "and the moment's");
+    near(half.max_speed / one.max_speed, 2.0, 0.0000000001, "at twice the speed");
+    near(half.kinetic_energy / one.kinetic_energy, 1.0, 0.0000000001, "four times the energy on a quarter of the area");
+    near(half.time / one.time, 0.25, 0.0000000000000001, "in a quarter of the time");
+    test_group("a grid that shows less than the section");
+    var whole = NACA;
+    NACA.max_thickness = 1.5;                                      # 15 of the caller's cells
+    small(&c);
+    c.angle_of_attack_rad = 0.1;
+    c.use_multigrid = 1;
+    c.dt = 0.0;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    done(pavan_airfoil_cfd_step(FLOW, &one, 0));
+    c.grid_nx = 20;                                                # half a chord ahead and behind, and 10 rows
+    c.grid_ny = 10;
+    c.domain_width = 2.0;
+    c.angle_of_attack_rad = 0.1;
+    pavan_airfoil_cfd_drop(FLOW);
+    assert_eq(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0), 0, "is taken");
+    done(pavan_airfoil_cfd_step(FLOW, &half, 0));
+    NACA = whole;
+    assert(half.cl == one.cl && half.cd == one.cd && half.cm == one.cm, "and has the same forces as in a larger one");
+    test_group("an altitude");
+    small(&c);
+    c.altitude = 2000.0;
+    pavan_airfoil_cfd_drop(FLOW);
+    assert_eq(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0), 0, "of 2000 m");
+    # US76, table II: ρ = 1.0065 kg/m³ and ν = 1.7148e-5 m²/s
+    near(load64(FLOW.grid.density.data), 1.0065, 0.0001, "gives the air there");
+    near(50.0 / (1.0 / FLOW.viscosity), 0.000017148, 0.000000001, "with its viscosity");
     return 0;
 }
 
@@ -109,11 +197,12 @@ fn test_steps() {
         var u: f64 = load64(vx + 8 * i);
         var v: f64 = load64(vy + 8 * i);
         if (load64(FLOW.solid.ptr + 8 * i) == 1) { still = still & (u == 0.0) & (v == 0.0); }
-        if (i % 60 == 0) { inflow = inflow & (f64_abs(u - 50.0) < 0.0000000001); }
+        # 1.5 chords ahead the section's displacement, some 0.08 m² there, is felt as 0.08/(4π) of the speed.
+        if (i % 60 == 0) { inflow = inflow & (f64_abs(u - 50.0) < 0.5); }
         i = i + 1;
     }
     assert_eq(still, 1, "the air stands still in the body");
-    assert_eq(inflow, 1, "and comes in as the stream");
+    assert_eq(inflow, 1, "and comes in within 1 % of the stream");
     var history: PavanBuf;
     pavan_buf_init(&history, 0);
     start(0.0);
@@ -146,83 +235,345 @@ fn test_auto_step() {
     small(&c);
     c.dt = 0.0;
     pavan_airfoil_cfd_drop(FLOW);
-    pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
-    pavan_airfoil_cfd_step(FLOW, &SHOT, 0);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    done(pavan_airfoil_cfd_step(FLOW, &SHOT, 0));
     near(SHOT.time, 0.002, 0.000000000000000001, "the stream crosses a cell of 0.1 m at 50 m/s");
+    c.dt = 0.0 - 0.001;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    near(FLOW.dt, 0.002, 0.000000000000000001, "a timestep below 0 asks for it too");
+    c.freestream_velocity = 1000.0;
+    c.domain_width = 0.00000006;
+    pavan_airfoil_cfd_drop(FLOW);
+    assert_eq(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0), 0, "a section of 10 nm at 1000 m/s has one");
+    # US76: ν = 1.4607e-5 m²/s, and 1e-18 m²/(4ν) is less than the 1e-12 s that crossing a cell of 1 nm takes.
+    near(FLOW.dt * 1000000000000.0, 0.017115, 0.000002, "of 0.017 ps, viscosity's");
+    assert_eq(FLOW.parts, 1, "which is one of the solver's");
+    c.domain_width = 6.0;
+    c.freestream_velocity = 0.0005;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    # US76: ν = 1.4607e-5 m²/s; 0.01 m²/(4ν)
+    near(FLOW.dt, 171.15, 0.02, "at 0.5 mm/s it is dx²/(4ν), less than the 200 s that crossing one takes");
+
+    # Eight cells in one step of 16 of the solver's, or in eight of two.
+    test_group("a longer timestep");
+    var one: PavanCfdSnapshot;
+    small(&c);
+    c.angle_of_attack_rad = 0.1;
+    c.dt = 0.016;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    done(pavan_airfoil_cfd_step(FLOW, &one, 0));
+    c.dt = 0.002;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+    while (FLOW.steps < 8) { done(pavan_airfoil_cfd_step(FLOW, &SHOT, 0)); }
+    near(one.cl, SHOT.cl, 0.0000000001, "leads to the same lift");
+    near(one.cd, SHOT.cd, 0.0000000001, "and drag");
+    near(one.max_speed, SHOT.max_speed, 0.00000001, "and flow");
+
+    # 256 of the solver's steps at the most: the stream crosses half a cell in one, or it takes dx²/(4ν).
+    test_group("the longest timestep");
+    longest(50.0, 0.256, "timestep too long: at most 0.256");
+    longest(0.0001, 43814.0, "timestep too long: at most 43814.");
     return 0;
+}
+
+# The longest timestep on the small grid at a speed (m/s) is `most` (s), and one a little longer is refused, with a
+# message that starts with `words`.
+fn longest(speed: f64, most: f64, words): i64 {
+    var c: PavanAirfoilCfdConfig;
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    small(&c);
+    c.freestream_velocity = speed;
+    c.dt = 0.9999 * most;
+    pavan_airfoil_cfd_drop(FLOW);
+    assert_eq(pavan_airfoil_cfd_new(FLOW, &NACA, &c, &err), 0, "is taken");
+    assert_eq(FLOW.parts, 256, "in 256 of the solver's steps");
+    c.dt = 1.0003 * most;
+    assert_eq(pavan_airfoil_cfd_new(FLOW, &NACA, &c, &err), PAVAN_ERR_COMPUTATION, "and one that needs more is not");
+    var said: *PavanBuf = _pavan_error_msg(&err);
+    assert_eq(memeq(said.ptr, words, strlen(words)), 1, "the error says how long it may be");
+    return pavan_error_drop(&err);
 }
 
 # rust src/cfd.rs: the start from a panel solution
 fn test_seeding() {
-    test_group("a start from the panel method");
+    test_group("a panel solution's pressure");
     var panels: PavanBuf;
     var flow: PavanPanelSolution;
     inviscid(&panels, &flow, 60, 0.05);
     start(0.0);
     assert_eq(pavan_airfoil_cfd_init_from_panel(FLOW, &flow, &panels, 0), 0, "is taken");
     var p: *f64 = pavan_airfoil_cfd_pressure_field(FLOW);
+    var cp: *f64 = _pavan_buf_cells(_pavan_solution_cp(&flow));
     var seeded = 0;
     var inside = 0;
+    var known = 1;
     var i = 0;
     while (i < 1800) {
         if (p[i] != 0.0) {
             seeded = seeded + 1;
             inside = inside + load64(FLOW.solid.ptr + 8 * i);
+            # C_p ½V² dt = 1.25 C_p, of a panel no more than four cells away, which is as far as it is looked for,
+            # whose outer side the cell is on, but for the rounding to a cell
+            var own = 0;
+            var k = 0;
+            while (k < panels.len) {
+                var one: *PavanPanel = pavan_panel_at(&panels, k);
+                var dx: f64 = f64_from(i % 60 - 15) - 10.0 * one.center.x;
+                var dy: f64 = f64_from(i / 60 - 15) - 10.0 * one.center.y;
+                if (f64_abs(p[i] - 1.25 * cp[k]) < 0.00000000000001 && dx * dx + dy * dy < 18.0) {
+                    own = own | (dx * one.normal.x + dy * one.normal.y > 0.0 - 0.71);
+                }
+                k = k + 1;
+            }
+            known = known & own;
         }
         i = i + 1;
     }
     assert(seeded > 10, "into the cells about the section");
     assert_eq(inside, 0, "and none in it");
+    assert_eq(known, 1, "each with that of a panel beside it");
     assert_eq(pavan_airfoil_cfd_step(FLOW, &SHOT, 0), 0, "and it steps");
-    assert(SHOT.max_speed > 0.0, "and moves");
+    var now: PavanCfdSnapshot;
+    start(0.0);
+    done(pavan_airfoil_cfd_step(FLOW, &now, 0));
+    assert_eq(memeq(&now, &SHOT, sizeof(PavanCfdSnapshot)), 1, "to what it would have without it");
+    start(0.0);
+    assert_eq(pavan_airfoil_cfd_init_from_panel(FLOW, &flow, &panels, 0), 0, "with panels that are no numbers");
+    var one: *PavanPanel = pavan_panel_at(&panels, 5);
+    one.center.x = NAN;
+    one = pavan_panel_at(&panels, 6);
+    one.center.y = f64_parse("1e21");
+    assert_eq(pavan_airfoil_cfd_init_from_panel(FLOW, &flow, &panels, 0), 0, "or far away it is as well");
     panels.len = 0;
     assert_eq(pavan_airfoil_cfd_init_from_panel(FLOW, &flow, &panels, 0), PAVAN_ERR_INVALID_GEOMETRY, "no panels");
     pavan_panel_solution_drop(&flow);
     pavan_buf_drop(&panels);
-    test_group("the sign of the lift");
-    start(0.0);
-    p = pavan_airfoil_cfd_pressure_field(FLOW);
-    i = 0;
-    while (i < pavan_airfoil_cfd_surface_cell_count(FLOW)) {
-        var top: *PavanSurfaceCell = _pavan_cfd_surface_at(FLOW, i);
-        p[(top.cy + 1) * 60 + top.cx] = 0.001;
-        i = i + 2;
-    }
-    pavan_airfoil_cfd_snapshot(FLOW, &SHOT);
-    # Σ −2/(V²c) (p/dt) dx over the 10 columns: −2/2500
-    near(SHOT.cl, -0.0008, 0.000000000000000001, "1 m²/s² over the upper surface pushes down");
     return 0;
 }
 
-# rust src/cfd.rs: the settled flow
-fn test_settled() {
-    test_group("the settled flow at 5°");
-    var up, up_drag = settle(5.0);
+# The cells of FLOW's picture, after a step, that are neither in the body nor have a flow.
+#must_use
+fn blank(): i64 {
+    done(pavan_airfoil_cfd_step(FLOW, 0, 0));
     var vx, vy = pavan_airfoil_cfd_velocity_field(FLOW);
-    var flux: f64 = 0.0;
-    var y = 0;
-    while (y < 30) {
-        var u: f64 = load64(vx + 8 * (y * 60 + 30));
-        flux = flux + u / 30.0;
-        y = y + 1;
+    var u: *f64 = f64s(vx);
+    var v: *f64 = f64s(vy);
+    var p: *f64 = pavan_airfoil_cfd_pressure_field(FLOW);
+    var solid: *i64 = _pavan_cfd_whole(FLOW.solid.ptr);
+    var n = 0;
+    var i = 0;
+    while (i < FLOW.solid.len) {
+        n = n + (solid[i] == 0 && (u[i] == 0.0 || v[i] == 0.0 || p[i] == 0.0));
+        i = i + 1;
     }
-    near(flux / FLOW.stream_x, 1.0, 0.03, "carries the stream past the section");
-    assert(SHOT.max_speed < 75.0, "with no more than half of it added");
-    var panels: PavanBuf;
-    var flow: PavanPanelSolution;
-    inviscid(&panels, &flow, 100, rad(5.0));
-    var ratio: f64 = up / flow.cl;
-    assert(ratio > 0.4 && ratio < 0.8, "has a low Reynolds number's part of the inviscid lift");
-    assert(up_drag > 0.0 && up_drag < 0.3, "and drag");
-    pavan_panel_solution_drop(&flow);
-    pavan_buf_drop(&panels);
-    test_group("the settled flow at −5° and 0°");
-    var down, down_drag = settle(-5.0);
-    near(down / up, -1.0, 0.02, "lift is odd in the angle");
-    near(down_drag / up_drag, 1.0, 0.02, "and drag even");
-    var level, level_drag = settle(0.0);
-    near(level, 0.0, 0.01, "no lift at 0°");
-    assert(level_drag > 0.0 && level_drag < up_drag, "and less drag");
+    return n;
+}
+
+# What is air in the picture has a speed and a pressure there, beside sections as thick as three cells and five.
+fn test_picture() {
+    test_group("the picture beside the section");
+    var c: PavanAirfoilCfdConfig;
+    pavan_airfoil_cfd_config_default_for(&c, 1.0, 0.0);
+    c.angle_of_attack_rad = 0.1;
+    var naca: PavanNacaProfile;
+    pavan_naca2412(&naca);
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &naca, &c, 0));
+    assert_eq(blank(), 0, "NACA 2412 has air at its surface, not nothing");
+    pavan_naca_from_digits(&naca, 0, 0, 2, 4);
+    c.angle_of_attack_rad = -0.1;
+    pavan_airfoil_cfd_drop(FLOW);
+    done(pavan_airfoil_cfd_new(FLOW, &naca, &c, 0));
+    assert_eq(blank(), 0, "and NACA 0024, in a stream from above");
+    return 0;
+}
+
+# The settled coefficients of NACA 0012 beside those of others' solutions of the same equations in free air: [1] Zhdanko
+# and Kolomenskiy, arXiv 2605.19468, figure 5; [2] Srinath and Mittal, Int. J. Numer. Methods Fluids 61 (2009) 355, as
+# plotted there; [3] Lockard, Luo and Singer, NASA/CR-2000-210550, table 5.1; [4] Di Ilio et al., arXiv 2006.10487,
+# figures 10 and 11, with others' points; [5] Kurtulus, Int. J. Micro Air Vehicles 7 (2015) 301; [7] Cui et al., arXiv
+# 1901.08766, section 3.5. The points of [2] for the lift start from 0.01 to 0.015 at 0°, where it is 0. Less that, and
+# with [1], the lift at Re 100 and 5° is 0.265 to 0.272.
+#
+# A timestep of 120 cells, near the longest there is, is as good as 120 of one: each is as many of the solver's.
+fn test_published() {
+    test_group("NACA 0012 beside published solutions");
+    assert_eq(settle(100.0, 5.0, 1), 0, "Re 100 at 5°, in one timestep");
+    published(SHOT.cl, 0.265, 0.272, "its lift [1, 2]");
+    published(SHOT.cd, 0.422, 0.423, "and drag");
+    assert_eq(settle(500.0, 5.0, 1), 0, "Re 500 at 5°, in one too");
+    published(SHOT.cl, 0.256, 0.268, "its lift [1, 2]");
+    published(SHOT.cd, 0.178, 0.178, "and drag");
+    balance();
+    assert_eq(settle(1000.0, 5.0, 0), 0, "Re 1000 at 5°, in 120 automatic ones");
+    published(SHOT.cl, 0.231, 0.248, "its lift [4, 5]");
+    published(SHOT.cd, 0.128, 0.128, "and drag");
+    assert_eq(settle(500.0, 0.0, 1), 0, "Re 500 at 0°");
+    published(SHOT.cd, 0.170, 0.178, "its drag [1, 2, 3, 7]");
+    near(SHOT.cl, 0.0, 0.00005, "and no lift");
+    near(SHOT.cm, 0.0, 0.00005, "or moment");
+
+    # McLachlan, Phys. Fluids A 3 (1991) 341, table I: at Re 100 the friction of a plate is 1.3373 times Blasius' law,
+    # both sides of which are 8 × 0.33206/√Re.
+    test_group("a flat plate");
+    NACA.max_thickness = 0.0;
+    assert_eq(settle(100.0, 0.0, 1), 0, "at Re 100");
+    NACA.max_thickness = 0.12;
+    near(SHOT.cd / 0.35525, 1.0, 0.01, "has McLachlan's drag, a third more than Blasius' boundary layer");
+    return 0;
+}
+
+# The lift at Re 500 and 5° when the stream has gone over half a chord, on the small grid, in so many equal timesteps.
+fn started(steps): f64 {
+    var c: PavanAirfoilCfdConfig;
+    small(&c);
+    c.freestream_velocity = 500.0 * 0.000017894 / 1.225;
+    c.angle_of_attack_rad = rad(5.0);
+    c.use_multigrid = 1;
+    c.dt = 0.5 / c.freestream_velocity / f64_from(steps);
+    pavan_airfoil_cfd_drop(FLOW);
+    var e = pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
+    while (e == 0 && FLOW.steps < steps) { e = pavan_airfoil_cfd_step(FLOW, &SHOT, 0); }
+    if (e != 0) { return NAN; }
+    return SHOT.cl;
+}
+
+# An error of the second order in the timestep is a quarter for half of it, and so is each change of the result from one
+# halving to the next. With what is explicit from the present speeds alone, the first order, a change is a third.
+fn test_order() {
+    test_group("a flow that has just started, in shorter and shorter timesteps");
+    var first: f64 = started(20);
+    var second: f64 = started(40);
+    var third: f64 = started(80);
+    assert_eq(FLOW.parts, 1, "of one of the solver's each");
+    assert(second - first > 0.001, "its lift depends on them");
+    near((second - first) / (third - second), 4.0, 0.4, "with an error of the second order");
+    return 0;
+}
+
+# The force on what is in a box half a chord about the section in FLOW, from the picture alone: what goes through its
+# sides with the air, and the pressure and the friction on them. It is what the surface feels, in SHOT.
+fn balance(): i64 {
+    var vx, vy = pavan_airfoil_cfd_velocity_field(FLOW);
+    var u: *f64 = f64s(vx);
+    var v: *f64 = f64s(vy);
+    var p: *f64 = pavan_airfoil_cfd_pressure_field(FLOW);
+    var fx: f64 = 0.0;
+    var fy: f64 = 0.0;
+    # Columns 20 to 40 and rows 20 to 30, of 0.1 m; ν = 1.4607e-5 m²/s.
+    var side = 0;
+    while (side < 4) {
+        var n = 10;
+        if (side > 1) { n = 20; }
+        var k = 0;
+        while (k <= n) {
+            var i = 20 * 100 + 20 + 20 * side + 100 * k;
+            if (side > 1) { i = (20 + 10 * (side - 2)) * 100 + 20 + k; }
+            var out: f64 = 1.0;
+            if (side % 2 == 0) { out = 0.0 - 1.0; }
+            var ds: f64 = 0.1 * out;
+            if (k == 0 || k == n) { ds = 0.5 * ds; }
+            var push: f64 = p[i] / FLOW.dt;
+            var shear: f64 = 0.000014607 * (u[i + 100] - u[i - 100] + v[i + 1] - v[i - 1]) / 0.2;
+            if (side < 2) {
+                fx = fx - ds * (u[i] * u[i] + push - 0.000014607 * (u[i + 1] - u[i - 1]) / 0.1);
+                fy = fy - ds * (u[i] * v[i] - shear);
+            } else {
+                fx = fx - ds * (u[i] * v[i] - shear);
+                fy = fy - ds * (v[i] * v[i] + push - 0.000014607 * (v[i + 100] - v[i - 100]) / 0.1);
+            }
+            k = k + 1;
+        }
+        side = side + 1;
+    }
+    var q: f64 = 0.5 * FLOW.speed * FLOW.speed;
+    var cos_a: f64 = FLOW.stream_x / FLOW.speed;
+    var sin_a: f64 = FLOW.stream_y / FLOW.speed;
+    near((fy * cos_a - fx * sin_a) / q / SHOT.cl, 1.0, 0.01, "the stream loses the lift that the section gets");
+    return near((fx * cos_a + fy * sin_a) / q / SHOT.cd, 1.0, 0.03, "and its drag");
+}
+
+# Ten steps of the section with this camber, at an angle: FLOW, and the last state at `out`.
+fn ten(camber: f64, angle: f64, rows, out: *PavanCfdSnapshot): i64 {
+    var c: PavanAirfoilCfdConfig;
+    small(&c);
+    c.dt = 0.0;
+    c.grid_ny = rows;
+    c.use_multigrid = 1;
+    c.surface_points = 81;
+    c.angle_of_attack_rad = angle;
+    NACA.max_camber = camber;
+    NACA.camber_position = 0.5;
+    pavan_airfoil_cfd_drop(FLOW);
+    var e = pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
+    var i = 0;
+    while (i < 10) {
+        e = e | pavan_airfoil_cfd_step(FLOW, out, 0);
+        i = i + 1;
+    }
+    NACA.max_camber = 0.0;
+    NACA.camber_position = 0.0;
+    return e;
+}
+
+# A section and a stream turned upside down give the same flow upside down, to the bit.
+fn test_mirror() {
+    test_group("the mirror image");
+    var c: PavanAirfoilCfdConfig;
+    var up: PavanCfdSnapshot;
+    var down: PavanCfdSnapshot;
+    var u: *f64 = f64s(alloc(8 * 60 * 31));
+    var v: *f64 = f64s(alloc(8 * 60 * 31));
+    # NACA 5512 at 10°: its mean line is half a cell up at the middle, half way between two rows of the caller's.
+    assert_eq(ten(0.05, 0.17453292519943295, 31, &up), 0, "of a cambered section");
+    memcpy(u, FLOW.grid.vx.data, 8 * 60 * 31);
+    memcpy(v, FLOW.grid.vy.data, 8 * 60 * 31);
+    assert_eq(ten(0.0 - 0.05, 0.0 - 0.17453292519943295, 31, &down), 0, "with its camber and stream turned over");
+    assert(up.cl > 0.1, "it lifts");
+    same(down.cl, 0.0 - up.cl, "as much as the other pushes down");
+    same(down.cd, up.cd, "with the same drag");
+    same(down.cm, 0.0 - up.cm, "and the opposite moment");
+    var alike = 1;
+    var i = 0;
+    while (i < 60 * 31) {
+        var k = (30 - i / 60) * 60 + i % 60;
+        var a: f64 = load64(FLOW.grid.vx.data + 8 * k);
+        var b: f64 = load64(FLOW.grid.vy.data + 8 * k);
+        alike = alike & (u[i] == a) & (v[i] == 0.0 - b);
+        i = i + 1;
+    }
+    assert_eq(alike, 1, "and the pictures are each other's image, row by row");
+    ten(0.0, 0.08, 30, &up);
+    ten(0.0, 0.0 - 0.08, 30, &down);
+    assert(up.cl == 0.0 - down.cl && up.cd == down.cd && up.cl > 0.05, "an even number of rows is as good");
+    # The mean line of a section that is not cambered is the chord line, and nothing lifts it.
+    ten(0.0, 0.0, 30, &up);
+    near(up.cl, 0.0, 0.0005, "at 0° there is no lift");
+    return 0;
+}
+
+# More camber gives more lift, and never a little less for a cell more or less.
+fn test_smooth() {
+    test_group("camber, in steps too small for the grid to show");
+    var shot: PavanCfdSnapshot;
+    var last: f64 = 0.0;
+    var least: f64 = 1.0;
+    var most: f64 = 0.0;
+    var i = 1;
+    while (i <= 6) {
+        ten(0.004 * f64_from(i), 0.0, 30, &shot);
+        least = _pavan_min(least, shot.cl - last);
+        most = _pavan_max(most, shot.cl - last);
+        last = shot.cl;
+        i = i + 1;
+    }
+    assert(least > 0.0, "adds to the lift each time");
+    assert(most < 1.35 * least, "and by much the same");
     return 0;
 }
 
@@ -234,6 +585,10 @@ fn code_of(c: *PavanAirfoilCfdConfig): i64 {
     pavan_error_init(&err, 0);
     var e = pavan_airfoil_cfd_new(&s, &NACA, c, &err);
     assert_eq(err.code, e, "the error has the code");
+    if (e != 0) {
+        assert(_pavan_error_msg(&err).len > 0, "and says why");
+        assert_eq(s.grid.vx.data + s.solid.ptr + s.cells.ptr, 0, "and nothing is held");
+    }
     pavan_error_drop(&err);
     if (e == 0) { pavan_airfoil_cfd_drop(&s); }
     small(c);
@@ -254,21 +609,303 @@ fn test_refused() {
     assert_eq(code_of(&c), PAVAN_ERR_INVALID_ANGLE, "an endless angle");
     c.altitude = NAN;
     assert_eq(code_of(&c), PAVAN_ERR_INVALID_ALTITUDE, "a NaN altitude");
+    c.altitude = 5000000.0;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_ALTITUDE, "one where the standard atmosphere has no air left");
     c.dt = NAN;
     assert_eq(code_of(&c), PAVAN_ERR_COMPUTATION, "a NaN timestep");
+    c.dt = 0.257;                                                  # 128.5 cells of 0.1 m at 50 m/s
+    assert_eq(code_of(&c), PAVAN_ERR_COMPUTATION, "one of more than 128 cells");
+    c.dt = 0.0;
+    c.domain_width = f64_parse("1.7e308");
+    assert_eq(code_of(&c), PAVAN_ERR_COMPUTATION, "a width whose energy is past the f64s");
     c.pressure_iterations = 0;
     assert_eq(code_of(&c), PAVAN_ERR_COMPUTATION, "no iterations");
+    c.pressure_iterations = 100001;
+    assert_eq(code_of(&c), PAVAN_ERR_COMPUTATION, "more than 100 000");
+    c.pressure_iterations = 100000;
+    assert_eq(code_of(&c), 0, "but not those");
     c.grid_nx = 5;
     c.grid_ny = 5;
     assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "a tiny grid");
+    c.grid_nx = 19;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "a column too few");
+    c.grid_ny = 9;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "a row too few");
+    c.grid_nx = 20;
+    c.grid_ny = 10;
+    assert_eq(code_of(&c), 0, "the least");
     c.grid_nx = TOO_MANY;
     assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "one past counting");
+    c.grid_nx = 4096;
+    c.grid_ny = 4097;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "more than 2^24 cells");
+    c.grid_nx = 20000;
+    c.grid_ny = 10;
+    c.dt = 0.0;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "a wide one, for which the solver needs too many");
     c.surface_points = 1;
     assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "one point a side");
-    c.surface_points = TOO_MANY;
+    c.surface_points = 2;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "or two");
+    c.surface_points = 100001;
     assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "too many");
     c.domain_width = 0.0;
     assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "no width");
+    c.domain_width = INFINITY;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "an endless one");
+
+    test_group("sections that are refused");
+    var whole = NACA;
+    NACA.max_thickness = NAN;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "a NaN thickness");
+    NACA.max_thickness = INFINITY;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "an endless one");
+    NACA.max_thickness = f64_parse("1e30");
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "one of 10^30 chords");
+    NACA.max_thickness = 21.0;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "and of 21");
+    NACA = whole;
+    NACA.max_camber = NAN;
+    NACA.camber_position = 0.4;
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "a NaN camber");
+    NACA.max_camber = f64_parse("1e30");
+    assert_eq(code_of(&c), PAVAN_ERR_INVALID_GEOMETRY, "a camber of 10^30");
+    NACA = whole;
+    return 0;
+}
+
+# A simulation of settings at the ends of the f64s is refused, or takes two steps, or a step says that it failed; and
+# whatever a call that succeeds gives is finite.
+fn test_finite() {
+    test_group("numbers at the ends of the f64s");
+    var c: PavanAirfoilCfdConfig;
+    var sizes: f64[11];
+    sizes[0] = f64_parse("5e-324");
+    sizes[1] = f64_parse("3.55e-321");
+    sizes[2] = f64_parse("1e-300");
+    sizes[3] = f64_parse("1e-160");
+    sizes[4] = f64_parse("1e-30");
+    sizes[5] = f64_parse("1e-9");
+    sizes[6] = f64_parse("1e9");
+    sizes[7] = f64_parse("1e30");
+    sizes[8] = f64_parse("1e100");
+    sizes[9] = f64_parse("1e160");
+    sizes[10] = f64_parse("1.7e308");
+    var bad = 0;
+    var made = 0;
+    var odd = 0;
+    var i = 0;
+    while (i < 66) {
+        small(&c);
+        c.grid_nx = 20;
+        c.grid_ny = 10;
+        c.dt = 0.0;
+        var x: f64 = sizes[i % 11];
+        var which = i / 11;
+        if (which == 0) { c.freestream_velocity = x; }
+        if (which == 1) { c.domain_width = x; }
+        if (which == 2) { c.altitude = x; }
+        if (which == 3) { c.altitude = 0.0 - x; }
+        if (which == 4) { c.dt = x; }
+        if (which == 5) {
+            c.dt = x;
+            c.freestream_velocity = f64_parse("1e-9");
+        }
+        pavan_airfoil_cfd_drop(FLOW);
+        var e = pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
+        if (e == 0) {
+            made = made + 1;
+            var n = 0;
+            while (n < 2 && e == 0) {
+                e = pavan_airfoil_cfd_step(FLOW, &SHOT, 0);
+                if (e == 0) {
+                    var words: *f64 = &SHOT;
+                    var k = 1;
+                    while (k < 7) {
+                        bad = bad + 1 - _pavan_is_finite(words[k]);
+                        k = k + 1;
+                    }
+                    k = 0;
+                    while (k < 200) {
+                        bad = bad + 3 - _pavan_is_finite(load64(FLOW.grid.vx.data + 8 * k))
+                        - _pavan_is_finite(load64(FLOW.grid.vy.data + 8 * k))
+                        - _pavan_is_finite(load64(FLOW.pressure.ptr + 8 * k));
+                        k = k + 1;
+                    }
+                }
+                n = n + 1;
+            }
+        }
+        odd = odd + (e != 0 && e != PAVAN_ERR_COMPUTATION && e != PAVAN_ERR_INVALID_ALTITUDE
+          && e != PAVAN_ERR_INVALID_GEOMETRY);
+        i = i + 1;
+    }
+    assert(made > 20, "of 66 settings some are taken");
+    assert_eq(bad, 0, "whose numbers are all finite as long as a step succeeds");
+    assert_eq(odd, 0, "and the others are refused for what they are");
+    small(&c);
+    c.dt = f64_parse("3.55e-321");
+    assert_eq(code_of(&c), PAVAN_ERR_COMPUTATION, "as the least timesteps are");
+    return 0;
+}
+
+# A step whose flow is no longer finite fails, and so does every later one.
+fn test_failed_step() {
+    test_group("a flow that is lost");
+    start(5.0);
+    done(pavan_airfoil_cfd_step(FLOW, &SHOT, 0));
+    var before = SHOT;
+    var u: *f64 = _pavan_cfd_speed(FLOW, 0, 0);
+    var k = (FLOW.level + 20) * FLOW.wide + FLOW.lead + 20;
+    var kept: f64 = u[k];
+    u[k] = INFINITY;
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    assert_eq(pavan_airfoil_cfd_step(FLOW, &SHOT, &err), PAVAN_ERR_COMPUTATION, "a step says so");
+    refused(&err, PAVAN_ERR_COMPUTATION, "the flow is not finite", "and why");
+    assert_eq(memeq(&before, &SHOT, sizeof(PavanCfdSnapshot)), 1, "and gives no state");
+    assert_eq(pavan_airfoil_cfd_step(FLOW, 0, &err), PAVAN_ERR_COMPUTATION, "nor does the next");
+    refused(&err, PAVAN_ERR_COMPUTATION, "an earlier step failed", "for the same reason");
+    var history: PavanBuf;
+    pavan_buf_init(&history, 0);
+    assert_eq(pavan_airfoil_cfd_run(FLOW, 5, &history, &err), PAVAN_ERR_COMPUTATION, "or a run");
+    assert_eq(history.len, 0, "which has no states");
+    start(5.0);
+    done(pavan_airfoil_cfd_step(FLOW, 0, 0));
+    u = _pavan_cfd_speed(FLOW, 0, 0);
+    u[k] = NAN;
+    assert_eq(pavan_airfoil_cfd_step(FLOW, 0, &err), PAVAN_ERR_COMPUTATION, "without a place for the state too");
+    pavan_buf_drop(&history);
+    pavan_error_drop(&err);
+    return 0;
+}
+
+# A simulation that holds nothing: a step of it, or a run, is refused, and all else finds nothing.
+fn nothing(s: *PavanAirfoilCfd, name): i64 {
+    var err: PavanError;
+    var shot: PavanCfdSnapshot;
+    var history: PavanBuf;
+    pavan_error_init(&err, 0);
+    pavan_buf_init(&history, 0);
+    assert_eq(pavan_airfoil_cfd_step(s, &shot, &err), PAVAN_ERR_COMPUTATION, name);
+    refused(&err, PAVAN_ERR_COMPUTATION, "the simulation holds nothing", "takes no step");
+    assert_eq(pavan_airfoil_cfd_run(s, 2, &history, 0), PAVAN_ERR_COMPUTATION, "and no run");
+    assert_eq(history.len, 0, "which has no states");
+    pavan_airfoil_cfd_snapshot(s, &shot);
+    assert(shot.step == 0 && shot.cl == 0.0 && shot.max_speed == 0.0, "its state is 0");
+    var nx, ny = pavan_airfoil_cfd_grid_size(s);
+    assert_eq(nx + ny + pavan_airfoil_cfd_surface_cell_count(s), 0, "and it has no cells");
+    var panels: PavanBuf;
+    var flow: PavanPanelSolution;
+    inviscid(&panels, &flow, 20, 0.05);
+    assert_eq(pavan_airfoil_cfd_init_from_panel(s, &flow, &panels, 0), PAVAN_ERR_COMPUTATION, "or place for one");
+    pavan_panel_solution_drop(&flow);
+    pavan_buf_drop(&panels);
+    pavan_buf_drop(&history);
+    return pavan_error_drop(&err);
+}
+
+fn test_nothing() {
+    test_group("a simulation that holds nothing");
+    var c: PavanAirfoilCfdConfig;
+    start(5.0);
+    done(pavan_airfoil_cfd_step(FLOW, 0, 0));
+    pavan_airfoil_cfd_drop(FLOW);
+    nothing(FLOW, "one that was dropped");
+    small(&c);
+    c.surface_points = 1;
+    assert_eq(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0), PAVAN_ERR_INVALID_GEOMETRY, "an outline of one point");
+    nothing(FLOW, "one whose settings were refused");
+    small(&c);
+    fl_fail_after(12);
+    assert_eq(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0), PAVAN_ERR_OUT_OF_MEMORY, "one without memory");
+    fl_fail_after(-1);
+    nothing(FLOW, "is none");
+    return 0;
+}
+
+# The coarser grids only make the pressure's solve shorter, and it goes on to its tolerance however few iterations are
+# asked for: the flow is the same but for what the tolerance leaves.
+fn test_iterations() {
+    test_group("the pressure's settings");
+    var c: PavanAirfoilCfdConfig;
+    var with: PavanCfdSnapshot;
+    var k = 0;
+    while (k < 2) {
+        small(&c);
+        c.dt = 0.0;
+        c.angle_of_attack_rad = 0.1;
+        c.use_multigrid = 1 - k;
+        if (k) { c.pressure_iterations = 1; }
+        pavan_airfoil_cfd_drop(FLOW);
+        done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
+        assert_eq(FLOW.levels.len > 1, 1 - k, "coarser grids, or none");
+        var i = 0;
+        while (i < 5) {
+            done(pavan_airfoil_cfd_step(FLOW, &SHOT, 0));
+            i = i + 1;
+        }
+        if (k == 0) { with = SHOT; }
+        k = k + 1;
+    }
+    near(SHOT.cl, with.cl, 0.000001, "the lift is the same");
+    near(SHOT.cd, with.cd, 0.000001, "and the drag");
+    return 0;
+}
+
+# Every allocation of a new simulation refused in turn, by both pressure solvers: each time PAVAN_ERR_OUT_OF_MEMORY,
+# with nothing held. Poison is on: a block that is freed is written over and has marked ends.
+fn test_memory() {
+    test_group("memory that is refused");
+    start(0.0);
+    var joins = FLOW.joins.len;
+    pavan_airfoil_cfd_drop(FLOW);
+    fl_poison_enable();
+    var c: PavanAirfoilCfdConfig;
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    var live = fl_live_count();
+    var solver = 0;
+    while (solver < 2) {
+        var odd = 0;
+        var left = 0;
+        var k = 0;
+        var e = 1;
+        while (e != 0 && k < 100) {
+            small(&c);
+            c.use_multigrid = solver;
+            fl_fail_after(k);
+            e = pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
+            fl_fail_after(-1);
+            if (e != 0) {
+                odd = odd + (e != PAVAN_ERR_OUT_OF_MEMORY);
+                left = left + fl_live_count() - live;
+            }
+            k = k + 1;
+        }
+        assert(k > 15 && k < 100, "at each of some twenty places");
+        assert_eq(odd, 0, "is what the error says");
+        assert_eq(left, 0, "and nothing is held then");
+        assert(fl_live_count() > live, "the simulation it ends with holds blocks");
+        assert(joins > 0 && FLOW.joins.len == joins, "and is as whole as one that was refused none");
+        fl_fail_after(0);
+        assert_eq(pavan_airfoil_cfd_step(FLOW, &SHOT, 0), 0, "a step asks for none");
+        var history: PavanBuf;
+        pavan_buf_init(&history, 0);
+        assert_eq(pavan_airfoil_cfd_run(FLOW, 2, &history, &err), PAVAN_ERR_OUT_OF_MEMORY, "a run does, for states");
+        fl_fail_after(-1);
+        assert_eq(history.len, 0, "and takes no step without it");
+        assert_eq(FLOW.steps, 1, "at all");
+        pavan_airfoil_cfd_drop(FLOW);
+        pavan_error_set(&err, PAVAN_ERR_NONE, 0, 0);
+        pavan_error_drop(&err);
+        assert_eq(fl_live_count(), live, "and dropping it frees them");
+        pavan_airfoil_cfd_drop(FLOW);
+        assert_eq(fl_live_count(), live, "once");
+        solver = solver + 1;
+    }
+    assert_eq(fl_poison_violations(), 0, "and nothing is written past its block");
+    fl_poison_disable();
     return 0;
 }
 
@@ -287,7 +924,34 @@ fn test_mesh() {
     near(other.first_cell_height / one.first_cell_height, 30.0, 0.00000000000002, "30 times that for y⁺ = 30");
     pavan_bl_mesh_params(&other, 1.0, 100.0, 0.0, 1.0, 1.2);
     assert(other.first_cell_height < one.first_cell_height, "less when faster");
+    pavan_bl_mesh_params(&other, 1.0, 0.0 - 50.0, 0.0, 1.0, 1.2);
+    assert_eq(memeq(&other, &one, sizeof(PavanBlMeshParams)), 1, "the same in a stream from behind");
+    # y = 30 ν/(V √(C_f/2)) = 11.6 mm in a layer of 8.4 mm: ln(1 + 0.2 δ/y)/ln 1.2 is 0.7
+    pavan_bl_mesh_params(&other, 0.1, 0.5, 0.0, 30.0, 1.2);
+    assert(other.first_cell_height > other.bl_thickness, "a first cell higher than the layer");
+    assert_eq(other.bl_cells, 5, "still has the 5 cells of the least layer");
+    # The same formulas at the ends of the f64s, where 0.2 δ/y or Re is past them: Re is 6.8e304 in the second.
+    pavan_bl_mesh_params(&other, 1.0, 50.0, 0.0, f64_parse("1e-310"), 1.2);
+    assert_eq(other.bl_cells, 3950, "3949.1 cells from y⁺ = 1e-310");
+    pavan_bl_mesh_params(&other, f64_parse("1e200"), f64_parse("1e100"), 0.0, 1.0, 1.2);
+    var layer: f64 = f64_parse("3.99130609786194085e138");
+    near(other.bl_thickness / layer, 1.0, 0.000000000000001, "a layer of 4e138 m");
+    var cell: f64 = f64_parse("7.47066401692235550e-83");
+    near(other.first_cell_height / cell, 1.0, 0.000000000000001, "from 7e-83 m");
+    assert_eq(other.bl_cells, 2779, "has 2778.8");
+    pavan_bl_mesh_params(&other, 1.0, 50.0, NAN, 1.0, 1.2);
+    is_nan(other.first_cell_height, "a NaN altitude gives a NaN");
+    is_nan(other.bl_thickness, "in both");
+    pavan_bl_mesh_params(&other, 1.0, NAN, 0.0, 1.0, 1.2);
+    is_nan(other.first_cell_height, "and so does a NaN speed");
+    is_nan(other.bl_thickness, "in both");
+    pavan_bl_mesh_params(&other, NAN, 50.0, 0.0, 1.0, 1.2);
+    is_nan(other.first_cell_height, "or chord");
+    pavan_bl_mesh_params(&other, 1.0, 50.0, 0.0, 0.0, 1.2);
+    same(other.first_cell_height, 0.0, "y⁺ = 0 is at the wall");
+    assert_eq(other.bl_cells, 10, "from which no number of cells gets away");
     pavan_bl_mesh_params(&other, 1.0, 0.0, 0.0, 1.0, 1.0);
+    same(other.bl_thickness, 0.0, "no layer and");
     same(other.first_cell_height, 0.00001, "10 µm without a stream");
     assert_eq(other.bl_cells, 10, "and 10 cells");
     same(other.growth_ratio, 1.01, "that grow by 1 % at the least");
@@ -311,6 +975,29 @@ fn test_json() {
     round_trip("{\"grid_nx\":200,\"grid_ny\":100,\"domain_size\":[10.0,5.0],\"dt\":0.0,\"freestream_velocity\":60.0,"
       + "\"altitude\":2000.0,\"angle_of_attack_rad\":0.0,\"pressure_iterations\":40,\"use_multigrid\":true,"
       + "\"surface_points\":80}", &pavan_airfoil_cfd_config_from_json, &pavan_airfoil_cfd_config_to_json);
+    var c: PavanAirfoilCfdConfig;
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    var text = "[200,100,[10,5],0,60,2000,0,40,1,80]";
+    assert_eq(pavan_airfoil_cfd_config_from_json(&c, text, strlen(text), &err), PAVAN_ERR_DESERIALIZE,
+      "a number for a boolean");
+    refused(&err, PAVAN_ERR_DESERIALIZE, "use_multigrid: expected true or false", "is refused");
+    pavan_error_drop(&err);
+    text = "[21,12,[6.5,3.25],0.125,60.5,2000.5,0.25,41,true,81]";
+    assert_eq(pavan_airfoil_cfd_config_from_json(&c, text, strlen(text), 0), 0, "an array has them in this order");
+    assert(c.grid_nx == 21 && c.grid_ny == 12 && c.domain_width == 6.5 && c.domain_height == 3.25, "the grid,");
+    assert(c.dt == 0.125 && c.freestream_velocity == 60.5 && c.altitude == 2000.5, "the stream,");
+    assert(c.angle_of_attack_rad == 0.25 && c.pressure_iterations == 41 && c.use_multigrid == 1, "how it is solved");
+    assert_eq(c.surface_points, 81, "and the points");
+    text = "[7,0.5,1.5,2.5,3.5,4.5,5.5]";
+    assert_eq(pavan_cfd_snapshot_from_json(&SHOT, text, strlen(text), 0), 0, "a state's too");
+    assert(SHOT.step == 7 && SHOT.time == 0.5 && SHOT.cl == 1.5 && SHOT.cd == 2.5 && SHOT.cm == 3.5, "the forces");
+    assert(SHOT.max_speed == 4.5 && SHOT.kinetic_energy == 5.5, "and the speed and the energy");
+    var mesh: PavanBlMeshParams;
+    text = "[0.5,9,1.25,2.5]";
+    assert_eq(pavan_bl_mesh_params_from_json(&mesh, text, strlen(text), 0), 0, "and a boundary layer's");
+    assert(mesh.first_cell_height == 0.5 && mesh.bl_cells == 9, "its cells,");
+    assert(mesh.growth_ratio == 1.25 && mesh.bl_thickness == 2.5, "their ratio and its thickness");
     round_trip("{\"step\":10,\"time\":0.01,\"cl\":0.5,\"cd\":0.03,\"cm\":-0.05,\"max_speed\":55.0,"
       + "\"kinetic_energy\":1000.0}", &pavan_cfd_snapshot_from_json, &pavan_cfd_snapshot_to_json);
     round_trip("{\"first_cell_height\":0.00001,\"bl_cells\":25,\"growth_ratio\":1.2,\"bl_thickness\":0.018}",
@@ -341,18 +1028,18 @@ fn test_same_bits() {
         c.angle_of_attack_rad = 0.1;
         c.use_multigrid = k;
         pavan_airfoil_cfd_drop(FLOW);
-        pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0);
+        done(pavan_airfoil_cfd_new(FLOW, &NACA, &c, 0));
         var i = 0;
         while (i < 10) {
-            pavan_airfoil_cfd_step(FLOW, &SHOT, 0);
+            done(pavan_airfoil_cfd_step(FLOW, &SHOT, 0));
             i = i + 1;
         }
         var h = hash(0xCBF29CE484222325, FLOW.grid.vx.data, 14400);
         h = hash(h, FLOW.grid.vy.data, 14400);
         h = hash(h, FLOW.pressure.ptr, 14400);
         h = hash(h, &SHOT, sizeof(PavanCfdSnapshot));
-        if (k == 0) { assert_eq(h, 2295403220630270309, "by conjugate gradients"); }
-        if (k == 1) { assert_eq(h, 5856388317204102483, "by multigrid"); }
+        if (k == 0) { assert_eq(h, 6953253085724749670, "by conjugate gradients"); }
+        if (k == 1) { assert_eq(h, 7658230359153084358, "by multigrid"); }
         k = k + 1;
     }
     return 0;
@@ -369,11 +1056,21 @@ fn main(): i64 {
     alloc_init();
     FLOW = simulation();
     test_new();
+    test_units();
     test_steps();
     test_auto_step();
     test_seeding();
-    test_settled();
+    test_picture();
+    test_published();
+    test_order();
+    test_iterations();
+    test_mirror();
+    test_smooth();
     test_refused();
+    test_finite();
+    test_failed_step();
+    test_nothing();
+    test_memory();
     test_mesh();
     test_json();
     test_same_bits();

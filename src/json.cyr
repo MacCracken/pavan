@@ -1,11 +1,18 @@
 # json.cyr — the parts every type's JSON codec is made of.
 #
-# A `_to_json` function appends what serde_json writes for the same value of 1.1.1's type, byte for byte. A `_from_json`
-# function reads what serde_json reads. Both return PAVAN_ERR_NONE or the code of what went wrong, and change their
-# output only when they succeed. (brahmanda 2.1.0's src/json.cyr.)
+# A `_to_json` function appends what serde_json writes for the same value of 1.1.1's type, byte for byte, to a buffer of
+# text. That may be a text of the record itself, such as a section's name, but never one of its lists of numbers or
+# records: they hold no text, and the call would write over what it reads. It returns PAVAN_ERR_OUT_OF_MEMORY when
+# memory runs out, and pavan_propulsion_to_json PAVAN_ERR_INVALID_GEOMETRY too, for a system of no kind.
+#
+# A `_from_json` function reads a type in the shapes that serde reads it from, a number as the nearest f64, and refuses
+# a little that serde_json passes over (docs/development/conflicts.md). It returns PAVAN_ERR_DESERIALIZE for a document
+# that is malformed or does not fit the type, and PAVAN_ERR_OUT_OF_MEMORY. The document may lie in a buffer of the
+# record that it is read into, or be the message of `err`. Both kinds change their output only when they succeed.
+# (brahmanda 2.1.0's src/json.cyr.)
 #
 # bayan reads a document with one call inside another for each level of nesting, 128 at the most, whatever the document
-# is of: that takes up to 116 KB of stack, which a thread that reads JSON from outside has to have.
+# is of: that takes up to 130 KB of stack, which a thread that reads JSON from outside has to have.
 
 # ── writing ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Each appends to `out` and returns PAVAN_ERR_NONE or PAVAN_ERR_OUT_OF_MEMORY, so a codec ORs the results. On a
@@ -25,18 +32,21 @@ fn _pavan_json_put_name(out: *PavanBuf, name: cstring): i64 {
     return _pavan_buf_cstr(out, "\"") | _pavan_buf_cstr(out, name) | _pavan_buf_cstr(out, "\"");
 }
 
-# Appends the bytes of the buffer `s` as a string, with serde_json's escapes.
+# Appends the first `n` bytes of the buffer `s`, which are UTF-8, as a string, with serde_json's escapes. `s` may be
+# `out` itself, its text as long as it was before anything was appended.
 #must_use
-fn _pavan_json_put_text(out: *PavanBuf, s: *PavanBuf): i64 {
+fn _pavan_json_put_text(out: *PavanBuf, s: *PavanBuf, n): i64 {
     var e = _pavan_buf_cstr(out, "\"");
     var from = 0;
     var i = 0;
-    while (i <= s.len) {
+    while (i <= n) {
         var c = 0;
-        if (i < s.len) { c = load8(s.ptr + i); }
-        if (i == s.len || c < 32 || c == 34 || c == 92) {
-            e = e | _pavan_buf_append(out, s.ptr + from, i - from, 1);
-            if (i < s.len) { e = e | _pavan_json_put_escape(out, c); }
+        if (i < n) { c = load8(s.ptr + i); }
+        if (i == n || c < 32 || c == 34 || c == 92) {
+            e = e | _pavan_buf_reserve(out, out.len + i - from, 1);          # before s.ptr is read: this may move `s`
+            if (e != PAVAN_ERR_NONE) { return e; }
+            e = _pavan_buf_append(out, s.ptr + from, i - from, 1);
+            if (i < n) { e = e | _pavan_json_put_escape(out, c); }
             from = i + 1;
         }
         i = i + 1;
@@ -114,18 +124,6 @@ fn _pavan_json_close(r: *PavanJson): i64 {
     return r.code;
 }
 
-# Makes `err`, which holds why a value that was read is not valid, the PAVAN_ERR_DESERIALIZE with that error's text
-# as its message, as serde gives it. `err` may be 0. Returns that code.
-fn _pavan_json_invalid(err: *PavanError): i64 {
-    if (err == 0) { return PAVAN_ERR_DESERIALIZE; }
-    var why: PavanBuf;
-    pavan_buf_init(&why, 0);
-    if (pavan_error_display(err, &why) != PAVAN_ERR_NONE) { why.len = 0; }
-    pavan_error_set(err, PAVAN_ERR_DESERIALIZE, why.ptr, why.len);
-    pavan_buf_drop(&why);
-    return PAVAN_ERR_DESERIALIZE;
-}
-
 # Fails the read, unless it has failed already: "<field>: <why>" goes to the caller's record. Returns 0.
 fn _pavan_json_refuse(r: *PavanJson, why: cstring): i64 {
     if (r.code != PAVAN_ERR_NONE) { return 0; }
@@ -134,6 +132,7 @@ fn _pavan_json_refuse(r: *PavanJson, why: cstring): i64 {
     pavan_error_set(r.err, r.code, r.name, strlen(r.name));
     if (r.err == 0) { return 0; }
     var m: *PavanBuf = _pavan_error_msg(r.err);
+    if (m.len < strlen(r.name)) { return 0; }          # no memory for the name, so none is asked for the rest
     var e = PAVAN_ERR_NONE;
     if (m.len > 0) { e = _pavan_buf_cstr(m, ": "); }
     e = e | _pavan_buf_cstr(m, why);
@@ -244,9 +243,7 @@ fn _pavan_json_put_f64s(out: *PavanBuf, p, n): i64 {
 
 # Puts the f64s of the node `v`, an array of just `n`, at `out`, which has room for them whatever the outcome.
 fn _pavan_json_f64s(r: *PavanJson, v, out, n): i64 {
-    if (r.code == PAVAN_ERR_NONE && !(bayan_json_v_is_arr(v) && bayan_json_v_arr_len(v) == n)) {
-        _pavan_json_not(r, v, "expected an array of another length");
-    }
+    if (_pavan_json_count(r, v) != n) { _pavan_json_refuse(r, "expected an array of another length"); }
     var k = 0;
     while (k < n) {
         var at = 0;
@@ -297,9 +294,10 @@ fn _pavan_json_rows(r: *PavanJson, v, out: *PavanBuf, width): i64 {
 #must_use
 fn _pavan_json_put_rows(out: *PavanBuf, rows: *PavanBuf, width): i64 {
     if (width == 1) { return _pavan_json_put_f64s(out, rows.ptr, rows.len); }
+    var n = rows.len;
     var e = _pavan_buf_cstr(out, "[");
     var k = 0;
-    while (k < rows.len) {
+    while (k < n) {
         if (k > 0) { e = e | _pavan_buf_cstr(out, ","); }
         e = e | _pavan_json_put_f64s(out, rows.ptr + 8 * width * k, width);
         k = k + 1;
@@ -307,13 +305,10 @@ fn _pavan_json_put_rows(out: *PavanBuf, rows: *PavanBuf, width): i64 {
     return e | _pavan_buf_cstr(out, "]");
 }
 
-# The node `v` as a count, Rust's usize: a whole number from 0, written without a point.
+# The node `v` as a count, Rust's usize: a whole number from 0, written without a point or an exponent.
 fn _pavan_json_usize(r: *PavanJson, v): i64 {
     if (bayan_json_v_is_int(v) && bayan_json_v_int(v) >= 0) { return bayan_json_v_int(v); }
-    if (bayan_json_v_is_int(v) || bayan_json_v_is_uint(v)) {
-        return _pavan_json_refuse(r, "a count must be from 0 to 2^63 - 1");
-    }
-    return _pavan_json_not(r, v, "expected a whole number");
+    return _pavan_json_not(r, v, "expected a whole number from 0 to 2^63 - 1, in digits alone");
 }
 
 # 1 when the Str `s` is the C string `name`.

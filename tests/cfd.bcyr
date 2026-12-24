@@ -1,4 +1,7 @@
-# cfd.bcyr — the twins of 1.1.1's criterion benches of the cfd feature: NACA 0012 on 100 by 50 cells.
+# cfd.bcyr — the twins of 1.1.1's criterion benches of the cfd feature, NACA 0012 on 100 by 50 cells, and a step of
+# the default 200 by 100 with the automatic timestep once the first ones are over. In the twins' step the stream crosses
+# half a cell, which is one of the solver's own steps, by conjugate gradients alone; the default's is two of them, with
+# multigrid.
 
 include "lib/thread.cyr"
 include "lib/pravash.cyr"
@@ -32,6 +35,29 @@ fn once(steps, b): i64 {
     return e;
 }
 
+# Times WINDOWS steps in a row of a simulation with the default settings, after the 20 in which the stream goes over the
+# first chord: a first step finds the starting flow too, and the pressure takes longer until it changes little.
+fn settled(): i64 {
+    var c: *PavanAirfoilCfdConfig = settings();
+    pavan_airfoil_cfd_config_default_for(c, 20.0, 0.0);
+    c.angle_of_attack_rad = 0.08726646259971647;                   # 5°
+    var p: PavanNacaProfile;
+    var s: PavanAirfoilCfd;
+    pavan_naca0012(&p);
+    var e = pavan_airfoil_cfd_new(&s, &p, c, 0);
+    var b = bench_new("cfd/step_default_200x100");
+    var i = 0;
+    while (i < 20 + WINDOWS && e == 0) {
+        if (i >= 20) { bench_batch_start(b); }
+        e = pavan_airfoil_cfd_step(&s, 0, 0);
+        if (i >= 20) { bench_batch_stop(b, 1); }
+        i = i + 1;
+    }
+    bench_report(b);
+    pavan_airfoil_cfd_drop(&s);
+    return e;
+}
+
 fn main(): i64 {
     alloc_init();
     var c: *PavanAirfoilCfdConfig = settings();
@@ -55,6 +81,7 @@ fn main(): i64 {
         w = w + 1;
     }
     bench_report(b);
+    e = e | settled();
     A[0] = &OUT;
     arg(1, 1.0);
     arg(2, 50.0);

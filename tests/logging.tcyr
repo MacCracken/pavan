@@ -48,23 +48,44 @@ fn asks(text, level): i64 {
 fn test_levels() {
     test_group("PAVAN_LOG");
     asks("trace", 5);
+    asks("TRACE", 5);
     asks("DEBUG", 4);
     asks("Info", 3);
     asks("warn", 2);
+    asks("WARN", 2);
     asks("error", 1);
     asks("off", 0);
+    asks("0", 0);
     asks("3", 3);
+    asks("5", 5);
     asks("", 0);
     asks("pavan", 5);
     asks("pavan=debug", 4);
     asks("info,pavan=error", 1);
     asks("pavan=error,info", 1);
     asks("warn,trace", 5);
+    asks("trace,off", 0);                                          # off is a level like the others
+    asks(",debug,,", 4);                                           # and nothing between two commas is none
+    asks("pavan=off,trace", 0);
+    asks("pavan=debug,pavan=off", 0);
+    asks("pavan=3", 3);
     asks("pavan=+4", 4);
     asks("6", -1);
+    asks("10", -1);
+    asks("50", -1);
+    asks("pavan=33", -1);
     asks("loud", -1);
+    asks("war", -1);                                               # a word is right in its length and every letter
+    asks("darn", -1);
+    asks("were", -1);
     asks("pavan::panel=debug", -1);
     asks("hyper=debug", -1);
+    asks("pavanx", -1);
+    asks("pavan:debug", -1);
+    asks("pavan=", 5);
+    asks("pavan=+", -1);
+    asks("+4", -1);
+    asks("184467440737095516165", -1);                             # 10 × 2^64 + 5
     return 0;
 }
 
@@ -74,19 +95,52 @@ fn test_init() {
     var points: PavanBuf;
     pavan_buf_init(&points, 0);
     pavan_naca0012(&p);
-    pavan_naca_surface_coordinates(&p, TOO_MANY, &points, &points);
+    assert_eq(pavan_naca_surface_coordinates(&p, TOO_MANY, &points, &points), PAVAN_ERR_OUT_OF_MEMORY,
+        "more points than memory has are refused");
     assert_eq(seen, 0, "no event before it");
     var want = SK_WARN;
+    var unread = 0;
     var text = getenv("PAVAN_LOG");
     if (text != 0) {
-        if (_pavan_log_list(text, strlen(text)) >= 0) { want = _pavan_log_list(text, strlen(text)); }
+        unread = _pavan_log_list(text, strlen(text)) < 0;
+        if (unread == 0) { want = _pavan_log_list(text, strlen(text)); }
     }
+    sakshi_set_level(SK_DEBUG);
     assert_eq(pavan_log_init(), want, "warnings, or what PAVAN_LOG asks for");
-    assert_eq(sakshi_get_level(), want, "is sakshi's level");
+    assert_eq(_pavan_log_level, want, "is the level of pavan's events");
+    assert_eq(sakshi_get_level(), SK_DEBUG, "and sakshi's level is as the application set it");
+    assert_eq(seen, unread, "with a warning when PAVAN_LOG is not understood");
+    if (unread == 1) {
+        test_group("a PAVAN_LOG that is not understood");          # scripts/gates.sh looks for this line
+        warned("pavan::logging: PAVAN_LOG not understood, using the default");
+    }
     sakshi_set_level(SK_WARN);
     assert_eq(pavan_log_init(), want, "a second call says the same");
     assert_eq(sakshi_get_level(), SK_WARN, "and changes nothing");
+    _pavan_log_level = 0;
+    assert_eq(pavan_log_init(), 0, "not even off, which is a level too");
+    _pavan_log_level = -1;
+    sakshi_set_level(SK_FATAL);
+    pavan_log_init();
+    assert_eq(sakshi_get_level(), SK_FATAL, "nor does the first one raise sakshi's level");
+    sakshi_set_level(SK_WARN);
+    _pavan_log_level = SK_WARN;                                    # what follows is the same whatever PAVAN_LOG says
     return forget();
+}
+
+# A simulation of NACA 0012 on a grid of 60 by 30 cells over a domain (m) returns `code`.
+fn simulates(width: f64, height: f64, code): i64 {
+    var p: PavanNacaProfile;
+    var c: PavanAirfoilCfdConfig;
+    var s: PavanAirfoilCfd;
+    pavan_naca0012(&p);
+    pavan_airfoil_cfd_config_default_for(&c, 50.0, 0.0);
+    c.grid_nx = 60;
+    c.grid_ny = 30;
+    c.domain_width = width;
+    c.domain_height = height;
+    assert_eq(pavan_airfoil_cfd_new(&s, &p, &c, 0), code, "a simulation on 60 by 30 cells");
+    return pavan_airfoil_cfd_drop(&s);                             # which holds nothing when it is refused
 }
 
 fn test_events() {
@@ -104,28 +158,55 @@ fn test_events() {
     assert_eq(pavan_flow_field_uniform(&f, TOO_MANY, 2, 0.0, 0.0, 1.0, 5.0, 0.0), PAVAN_ERR_OUT_OF_MEMORY, "a field");
     warned("flow field 4611686018427387904 × 2 is too large; returning an empty field");
     pavan_flow_field_drop(&f);
+    var b: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&b);
+    assert_eq(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, TOO_MANY), PAVAN_ERR_OUT_OF_MEMORY, "a flat plate");
+    warned("cannot allocate 4611686018427387904 boundary layer stations");
+    fl_fail_after(0);
+    var short = pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, 4);
+    fl_fail_after(-1);
+    assert_eq(short, PAVAN_ERR_OUT_OF_MEMORY, "a flat plate without any memory");
+    warned("cannot allocate {i} boundary layer stations");
     var w: PavanWingGeometry;
     pavan_wing_rectangular(&w, 6.0, 1.0, TOO_MANY, 2);
     assert_eq(pavan_vlm_generate_panels(&upper, &w), PAVAN_ERR_OUT_OF_MEMORY, "a lattice");
     warned("cannot allocate 9223372036854775807 VLM panels; no panels generated");
     pavan_wing_rectangular(&w, 0.0, 1.0, 1, 1);
-    pavan_vlm_generate_panels(&upper, &w);
+    done(pavan_vlm_generate_panels(&upper, &w));
     assert_eq(seen, 2, "a wing of no span warns for each panel");
     assert_streq(&seen_text, "degenerate VLM panel at span index 1, chord index 0: zero normal", "of its normal");
     forget();
-    var c: PavanAirfoilCfdConfig;
-    var s: PavanAirfoilCfd;
-    pavan_airfoil_cfd_config_default_for(&c, 50.0, 0.0);
-    c.grid_nx = 60;
-    c.grid_ny = 30;
-    c.domain_width = 6.0;
-    c.domain_height = 2.5;
-    assert_eq(pavan_airfoil_cfd_new(&s, &p, &c, 0), 0, "a domain of another shape than its grid");
+    var small: f64 = 0x1CF0000000000000;                           # 2^-560
+    pavan_wing_rectangular(&w, 6.0 * small, small, 1, 1);
+    w.dihedral_rad = 0.1;
+    done(pavan_vlm_generate_panels(&upper, &w));
+    assert_eq(seen, 0, "and one so small that its panels' areas are 0 as f64s does not");
+    simulates(6.0, 2.5, 0);
     warned("domain height 2.5 m differs from grid_ny·dx = 3 m, which is the height simulated");
-    pavan_airfoil_cfd_drop(&s);
+    simulates(6.0, 3.0, 0);
+    assert_eq(seen, 0, "a domain of its grid's shape is what is simulated");
+    simulates(6.0, 3.00000003, 0);
+    warned("domain height 3.00000003 m differs from grid_ny·dx = 3 m, which is the height simulated");
+    simulates(6000.0, 3000.0000003, 0);
+    assert_eq(seen, 0, "one part in 10^10 is the rounding of a height worked out");
+    simulates(-6.0, -2.5, PAVAN_ERR_INVALID_GEOMETRY);
+    assert_eq(seen, 0, "and settings that are refused warn of nothing");
+    var live = fl_live_count();
+    assert_eq(pavan_naca_surface_coordinates(&p, TOO_MANY, &upper, &lower), PAVAN_ERR_OUT_OF_MEMORY,
+        "more points than memory has are refused");
+    warned("cannot allocate 4611686018427387904 airfoil surface points");
+    assert_eq(fl_live_count(), live, "the text is freed");
     sakshi_set_level(SK_ERROR);
-    pavan_naca_surface_coordinates(&p, TOO_MANY, &upper, &lower);
+    assert_eq(pavan_naca_surface_coordinates(&p, TOO_MANY, &upper, &lower), PAVAN_ERR_OUT_OF_MEMORY,
+        "more points than memory has are refused");
     assert_eq(seen, 0, "and none below the level");
+    sakshi_set_level(SK_DEBUG);
+    _pavan_log_level = SK_ERROR;
+    assert_eq(pavan_naca_surface_coordinates(&p, TOO_MANY, &upper, &lower), PAVAN_ERR_OUT_OF_MEMORY,
+        "more points than memory has are refused");
+    assert_eq(seen, 0, "nor below pavan's own");
+    sakshi_warn("the application's", 17);
+    warned("the application's");
     pavan_buf_drop(&upper);
     pavan_buf_drop(&lower);
     return 0;
@@ -133,6 +214,7 @@ fn test_events() {
 
 fn main(): i64 {
     alloc_init();
+    fl_poison_enable();                                            # the blocks in use are counted
     assert_eq(sakshi_set_emit_hook(&on_event), 0, "the suite's own hook");
     forget();
     test_levels();

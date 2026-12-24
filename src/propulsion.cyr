@@ -35,12 +35,38 @@ fn pavan_propulsion_propeller(out: *PavanPropulsion, power: f64, eta_max: f64, d
 # ── jets ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # A jet's thrust at a geopotential altitude (m): T_sl σ^n, σ the density over sea level's, both the ISA's, with n about
-# 0.7 for a turbofan and 1 for a turbojet.
+# 0.7 for a turbofan and 1 for a turbojet. In the troposphere σ is itself a power, e^(d ln(1 + x)) (atmosphere.cyr),
+# and σ^n is taken as e^(n d ln(1 + x)): once rounded, not twice. σ^0 and 1^n are 1 whatever the other is, as in C99.
+# Where σ (from about 3900 km up) or σ^n is no f64 with all its digits, the thrust comes from their logarithm. 0 where
+# there is no air, whatever the exponent: σ is 0 at an altitude of +∞ alone, however small it is below that. An
+# engine without thrust at sea level has none at any altitude, −∞ too, where σ is infinite.
+#
+# The air is the standard atmosphere's. In other air pass its density altitude, where the standard has that density, not
+# its pressure altitude.
 #must_use
 fn pavan_jet_thrust_at_altitude(thrust_sl: f64, altitude: f64, lapse_exponent: f64): f64 {
+    if (altitude == _pavan_inf()) { return 0.0; }
+    if (altitude == 0.0) { return thrust_sl; }
+    if (altitude <= PAVAN_TROPOPAUSE && _pavan_is_finite(altitude) == 1) {
+        var x: f64 = _PAVAN_ISA_X[0] * altitude;
+        var rate: f64 = lapse_exponent * _PAVAN_ISA_ED[0];
+        var ln_grow: f64 = _pavan_log1p(x);
+        var power: f64 = rate * ln_grow;
+        if (_pavan_is_finite(rate) == 0) { power = lapse_exponent * (_PAVAN_ISA_ED[0] * ln_grow); }
+        if (_pavan_is_normal(x) == 0) {                            # ln(1 + x) is x, less some of its digits
+            power = _pavan_product(lapse_exponent, _PAVAN_ISA_ED[0], _PAVAN_ISA_X[0], altitude, 1.0, 1.0, 1.0);
+        }
+        return _pavan_times_exp(thrust_sl, power);
+    }
     var sigma: f64 = pavan_standard_density(altitude) / _PAVAN_ISA_RHO[0];
-    if (sigma <= 0.0) { return 0.0; }
     var lapse: f64 = _pavan_pow(sigma, lapse_exponent);
+    if (_pavan_is_finite(altitude) == 1 && (_pavan_is_normal(sigma) == 0 || _pavan_is_normal(lapse) == 0)) {
+        var ln_sigma: f64 = _pavan_ln(sigma);
+        var over: f64 = altitude - _PAVAN_ISA_H[7];
+        if (over > 0.0) { ln_sigma = _pavan_ln(_PAVAN_ISA_RHO[7] / _PAVAN_ISA_RHO[0]) + _PAVAN_ISA_ED[7] * over; }
+        return _pavan_times_exp(thrust_sl, lapse_exponent * ln_sigma);
+    }
+    if (thrust_sl == 0.0 && lapse == lapse) { return thrust_sl; }
     return thrust_sl * lapse;
 }
 
@@ -51,33 +77,51 @@ fn pavan_jet_fuel_flow(tsfc: f64, thrust: f64): f64 {
     return tsfc * thrust;
 }
 
-# A jet's specific range V/(TSFC · T) (m/kg); 0 for a fuel flow that is not positive.
+# A jet's specific range V/(TSFC · T) (m/kg); 0 for a fuel flow that is not positive. One that is, though it is too
+# small for an f64, still gives its range.
 #must_use
 #pure
 fn pavan_jet_specific_range(velocity: f64, tsfc: f64, thrust: f64): f64 {
     var flow: f64 = pavan_jet_fuel_flow(tsfc, thrust);
-    if (flow <= 0.0) { return 0.0; }
-    return velocity / flow;
+    var burns = (tsfc > 0.0 && thrust > 0.0) || (tsfc < 0.0 && thrust < 0.0);
+    if (flow <= 0.0 && !burns) { return 0.0; }
+    return _pavan_product(velocity, 1.0, 1.0, 1.0, tsfc, thrust, 1.0);
 }
 
 # ── piston engines ──────────────────────────────────────────────────────────────────────────────────────────────────
 
-# Gagg and Ferrar's power ratio P/P₀ = σ − (1 − σ)/7.55 (SAE 340096), 0 where that is not positive.
+# Gagg and Farrar's power ratio P/P₀ = σ − (1 − σ)/7.55, 0 where that is not positive: "Altitude Performance of
+# Aircraft Engines Equipped with Gear-Driven Superchargers" (SAE 340096, 1934), as NACA TM 895, p. 6, eq. (D), prints
+# it.
 #must_use
 #pure
-fn _pavan_gagg_ferrar(sigma: f64): f64 {
+fn _pavan_gagg_farrar(sigma: f64): f64 {
     var ratio: f64 = sigma - (1.0 - sigma) / 7.55;
     if (ratio <= 0.0) { return 0.0; }
     return ratio;
 }
 
-# The shaft power (W) of a naturally aspirated piston engine at a geopotential altitude (m), by Gagg and Ferrar: 70.4 %
+# pavan_piston_power_at_altitude, with that altitude's density at hand.
+#must_use
+fn _pavan_piston_power(power_sl: f64, altitude: f64, rho: f64): f64 {
+    var ratio: f64 = _pavan_gagg_farrar(rho / _PAVAN_ISA_RHO[0]);
+    if (power_sl == 0.0 && ratio == ratio) { return power_sl; }    # at −∞ m too
+    if (ratio == _pavan_inf()) {                                   # under −1e77 m: 8.55/7.55 σ
+        var m, e = _pavan_density_parts(altitude);
+        m, e = _pavan_times(m, e, power_sl);
+        return _pavan_scaled(m * 8.55 / 7.55 / _PAVAN_ISA_RHO[0], e);
+    }
+    return power_sl * ratio;
+}
+
+# The shaft power (W) of a naturally aspirated piston engine at a geopotential altitude (m), by Gagg and Farrar: 70.4 %
 # of its sea-level power at 3048 m, the usual "about 3 % per 1000 ft", and none from σ = 1/8.55 (16.9 km) up.
-# Supercharged and turbocharged engines are not modelled.
+# Supercharged and turbocharged engines are not modelled. The air is the standard atmosphere's: in other air pass its
+# density altitude, not its pressure altitude.
 #must_use
 fn pavan_piston_power_at_altitude(power_sl: f64, altitude: f64): f64 {
-    var sigma: f64 = pavan_standard_density(altitude) / _PAVAN_ISA_RHO[0];
-    return power_sl * _pavan_gagg_ferrar(sigma);
+    var rho: f64 = pavan_standard_density(altitude);
+    return _pavan_piston_power(power_sl, altitude, rho);
 }
 
 # ── propellers ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -86,16 +130,20 @@ fn pavan_piston_power_at_altitude(power_sl: f64, altitude: f64): f64 {
 #must_use
 #pure
 fn pavan_advance_ratio(velocity: f64, rps: f64, diameter: f64): f64 {
-    var nd: f64 = rps * diameter;
-    if (nd == 0.0) { return 0.0; }
-    return velocity / nd;
+    if ((rps == 0.0 || diameter == 0.0) && rps * diameter == 0.0) { return 0.0; }                # 0 · ∞ is a NaN
+    return _pavan_product(velocity, 1.0, 1.0, 1.0, rps, diameter, 1.0);
 }
 
 # A simple propeller efficiency, η_max (1 − e^(−kJ)): 0 at rest and η_max at cruise, k (4 to 6) saying how fast.
 #must_use
 fn pavan_propeller_efficiency(advance_ratio: f64, eta_max: f64, k: f64): f64 {
     if (advance_ratio <= 0.0) { return 0.0; }
-    var fall: f64 = _pavan_expm1(-k * advance_ratio);
+    var x: f64 = -k * advance_ratio;
+    var fall: f64 = _pavan_expm1(x);
+    if (fall == _pavan_inf()) { return _pavan_times_exp(-eta_max, x); }
+    if (_pavan_is_normal(x) == 0 && f64_abs(x) < 1.0) {            # e^x − 1 is x, whose digits η_max may bring back
+        return _pavan_product(eta_max, k, advance_ratio, 1.0, 1.0, 1.0, 1.0);
+    }
     return -eta_max * fall;
 }
 
@@ -104,7 +152,26 @@ fn pavan_propeller_efficiency(advance_ratio: f64, eta_max: f64, k: f64): f64 {
 #pure
 fn pavan_propeller_thrust(power: f64, efficiency: f64, velocity: f64): f64 {
     if (velocity <= 0.0) { return 0.0; }
-    return efficiency * power / velocity;
+    return _pavan_product(efficiency, power, 1.0, 1.0, velocity, 1.0, 1.0);
+}
+
+# pavan_ideal_propeller_thrust and its efficiency T V/P, where V³, P/(4ρA) or the thrust leaves the f64s: in units of
+# w = (P/(ρA))^⅓, the speed is s = V/w and x = u/w solves x³ − s x² − ½ = 0. T is then P/(w x) = P^⅔
+# (ρA)^⅓/x, and T V/P is s/x. The products are ordered so that none leaves the f64s before the thrust does.
+#must_use
+fn _pavan_ideal_scaled(power: f64, v: f64, disc_area: f64, density: f64): (f64, f64) {
+    var cp: f64 = _pavan_cbrt(power);
+    var ca: f64 = _pavan_cbrt(disc_area);
+    var cd: f64 = _pavan_cbrt(density);
+    var s: f64 = 0.0;
+    if (v != 0.0) { s = v * (cd / cp) * ca; }
+    var third: f64 = s / 3.0;
+    if (third > 1000000.0) { return (power / v, 1.0); }            # v_i is less than 1e-19 of V
+    var a: f64 = third * third * third;
+    var r: f64 = _pavan_cbrt(a + 0.25 + f64_sqrt(0.0625 + 0.5 * a));
+    var x: f64 = third + r + third * (third / r);
+    var thrust: f64 = cp * cd / x * (cp * ca);
+    return (thrust, s / x);
 }
 
 # The thrust (N) of an ideal actuator disc that absorbs a shaft power P (W) at an airspeed V (m/s), by momentum theory:
@@ -121,8 +188,12 @@ fn pavan_ideal_propeller_thrust(power: f64, velocity: f64, disc_area: f64, densi
     # nothing cancels: u = V/3 + r + (V/3)²/r.
     var third: f64 = v / 3.0;
     var a: f64 = third * third * third;
-    if (_pavan_is_finite(a) == 0) { return power / v; }            # V³ overflows, and v_i is nothing beside V
-    var b: f64 = power / (4.0 * density * disc_area);
+    var loaded: f64 = 4.0 * density * disc_area;
+    var b: f64 = power / loaded;
+    if (loaded < _pavan_full() || b < _pavan_full() || _pavan_is_finite(2.0 * (a + b)) == 0) {
+        var thrust, _ = _pavan_ideal_scaled(power, v, disc_area, density);
+        return thrust;
+    }
     var root: f64 = f64_sqrt(b) * f64_sqrt(b + 2.0 * a);
     var r: f64 = _pavan_cbrt(a + b + root);
     return power / (third + r + third * (third / r));
@@ -135,8 +206,20 @@ fn pavan_ideal_propeller_thrust(power: f64, velocity: f64, disc_area: f64, densi
 #pure
 fn pavan_froude_efficiency_at_density(thrust: f64, velocity: f64, disc_area: f64, density: f64): f64 {
     if (velocity <= 0.0 || disc_area <= 0.0 || density <= 0.0) { return 0.0; }
-    var load: f64 = thrust / (pavan_dynamic_pressure(density, velocity) * disc_area);
-    if (load < 0.0) { return 0.0; }
+    var q: f64 = pavan_dynamic_pressure(density, velocity);
+    var force: f64 = q * disc_area;
+    var load: f64 = thrust / force;
+    if (thrust < 0.0 && force >= 0.0) { return 0.0; }
+    if (q < _pavan_full() || force < _pavan_full() || force == _pavan_inf() || load == _pavan_inf()) {
+        # ½ρV²A or the load leaves the f64s: s = √(T/(½ρV²A)) from fourth roots, whose quotients do so only
+        # where the result does. s itself leaves them a little sooner than its inverse.
+        var fourth: f64 = f64_sqrt(f64_sqrt(thrust)) / f64_sqrt(f64_sqrt(density)) / f64_sqrt(f64_sqrt(disc_area));
+        fourth = fourth / f64_sqrt(velocity);
+        var s: f64 = 1.4142135623730951 * fourth * fourth;
+        if (s == _pavan_inf()) { return 1.4142135623730951 / fourth / fourth; }
+        var h: f64 = _pavan_hypot(1.0, s);
+        return 2.0 / (1.0 + h);
+    }
     var root: f64 = f64_sqrt(1.0 + load);
     return 2.0 / (1.0 + root);
 }
@@ -150,18 +233,41 @@ fn pavan_froude_efficiency(thrust: f64, velocity: f64, disc_area: f64): f64 {
 
 # ── together ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+# T_sl σ^(7/10) under _PAVAN_ISA_DEEP as (m, e), m 2^e. The exponent of 1 + x is 7/10 d, d the density's, and no f64.
+#must_use
+fn _pavan_jet_deep_parts(thrust_sl: f64, altitude: f64): (f64, i64) {
+    var n, low = _pavan_two_prod(0.7, _PAVAN_ISA_ED[0]);
+    low = low + 0.7 * _PAVAN_ISA_LOW[1] + f64_fma(-10.0, 0.7, 7.0) / 10.0 * _PAVAN_ISA_ED[0];
+    return _pavan_isa_deep_parts(altitude, thrust_sl, n, low);
+}
+
 # Puts a jet's result at `out`: T = T_sl σ^0.7, a turbofan's lapse, whatever the speed.
 fn _pavan_jet_result(out: *PavanThrustResult, p: *PavanPropulsion, altitude: f64, err: *PavanError): i64 {
     if (!(_pavan_is_finite(p.a) == 1 && p.a > 0.0)) {
-        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "sea-level thrust must be positive");
+        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "sea-level thrust must be positive and finite");
     }
     if (!(_pavan_is_finite(p.b) == 1 && p.b >= 0.0)) {
         return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "TSFC must be finite and non-negative");
     }
     var thrust: f64 = pavan_jet_thrust_at_altitude(p.a, altitude, 0.7);
     var flow: f64 = pavan_jet_fuel_flow(p.b, thrust);
+    if (_pavan_is_normal(thrust) == 0) {
+        # The thrust is too small for all its digits and the flow need not be: TSFC · T_sl σ^0.7 as the product of two
+        # numbers of about the size of its root.
+        var tm, te = _pavan_split(p.a);
+        var fm, fe = _pavan_split(p.b);
+        var half = (te + fe) / 2;
+        flow = pavan_jet_thrust_at_altitude(_pavan_scaled(tm * fm, half), altitude, 0.35);
+        flow = flow * pavan_jet_thrust_at_altitude(_pavan_scaled(1.0, te + fe - half), altitude, 0.35);
+    }
+    if (altitude < _PAVAN_ISA_DEEP && _pavan_is_finite(altitude) == 1) {
+        var m, e = _pavan_jet_deep_parts(p.a, altitude);
+        thrust = _pavan_scaled(m, e);
+        m, e = _pavan_times(m, e, p.b);
+        flow = _pavan_scaled(m, e);
+    }
     if (_pavan_is_finite(thrust) == 0 || _pavan_is_finite(flow) == 0) {
-        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the thrust is past the finite numbers");
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the thrust or the fuel flow is past the finite numbers");
     }
     out.thrust = thrust;
     out.fuel_flow = flow;
@@ -170,16 +276,19 @@ fn _pavan_jet_result(out: *PavanThrustResult, p: *PavanPropulsion, altitude: f64
 }
 
 # Puts at `out` the thrust, fuel flow and efficiency of a propulsion system at a speed (m/s) and a geopotential altitude
-# (m).
+# (m). The air is the standard atmosphere's: in other air pass its density altitude, not its pressure altitude.
 #
 # A jet has a turbofan's lapse, T = T_sl σ^0.7 at any speed, a fuel flow TSFC · T and the efficiency 1 (not modelled).
-# A propeller turns at 2500 rpm: η = η_max (1 − e^(−5J)) and T = ηP/V, at most pavan_ideal_propeller_thrust's, which is
-# also the thrust at rest. P is the sea-level power by Gagg and Ferrar's lapse, and the fuel flow 8.5e-8 kg/(W·s) of
-# it. A negative speed is taken as rest.
+# A propeller turns at 2500 rpm: η = η_max (1 − e^(−5J)), and T is ηP/V or pavan_ideal_propeller_thrust's,
+# whichever is less. At rest ηP/V is its limit, 0.12 η_max P/D (P in W, D in m), which a weak engine on a large disc
+# leaves below the ideal. P is the sea-level power by Gagg and Farrar's lapse, and the fuel flow 8.5e-8 kg/(W·s) of it.
+# A negative speed is taken as rest. Above the engine's ceiling all three are 0.
 #
-# PAVAN_ERR_INVALID_GEOMETRY for a thrust, power or diameter that is not positive and finite, a TSFC that is negative
-# or not finite, or an η_max outside (0, 1]; PAVAN_ERR_INVALID_ALTITUDE for a NaN altitude, and
-# PAVAN_ERR_INVALID_VELOCITY for a propeller's airspeed that is not finite.
+# PAVAN_ERR_INVALID_GEOMETRY for a kind there is not, a thrust, power or diameter that is not positive and finite, a
+# TSFC that is negative or not finite, or an η_max outside (0, 1]; PAVAN_ERR_INVALID_ALTITUDE for a NaN altitude;
+# PAVAN_ERR_INVALID_VELOCITY for a propeller's airspeed that is not finite; and PAVAN_ERR_COMPUTATION where the power,
+# the thrust or the fuel flow is past the finite numbers, as at an altitude of −∞.
+#must_use
 fn pavan_compute_thrust(out: *PavanThrustResult, p: *PavanPropulsion, velocity: f64, altitude: f64,
   err: *PavanError): i64 {
     if (altitude != altitude) { return _pavan_refuse(err, PAVAN_ERR_INVALID_ALTITUDE, "altitude is NaN"); }
@@ -188,10 +297,10 @@ fn pavan_compute_thrust(out: *PavanThrustResult, p: *PavanPropulsion, velocity: 
         return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY, "no propulsion system is of kind {i}", p.kind, 0, 0, 0);
     }
     if (!(_pavan_is_finite(p.a) == 1 && p.a > 0.0)) {
-        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "shaft power must be positive");
+        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "shaft power must be positive and finite");
     }
     if (!(_pavan_is_finite(p.c) == 1 && p.c > 0.0)) {
-        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "propeller diameter must be positive");
+        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "propeller diameter must be positive and finite");
     }
     if (!(p.b > 0.0 && p.b <= 1.0)) {
         var eta_max: f64 = p.b;
@@ -203,26 +312,65 @@ fn pavan_compute_thrust(out: *PavanThrustResult, p: *PavanPropulsion, velocity: 
           load64(&velocity), 0, 0, 0);
     }
     var rho: f64 = pavan_standard_density(altitude);
-    var power: f64 = p.a * _pavan_gagg_ferrar(rho / _PAVAN_ISA_RHO[0]);
-    if (power <= 0.0) {                                            # above a naturally aspirated engine's ceiling
+    var ratio: f64 = _pavan_gagg_farrar(rho / _PAVAN_ISA_RHO[0]);
+    if (ratio == 0.0) {                                            # above a naturally aspirated engine's ceiling
         out.thrust = 0.0;
         out.fuel_flow = 0.0;
         out.efficiency = 0.0;
         return PAVAN_ERR_NONE;
     }
+    var power: f64 = _pavan_piston_power(p.a, altitude, rho);
+    # A power that has not all its digits, for it is under 2^−1022, is taken 2^600 times as large, and the density
+    # with it: the speeds and the efficiency go by P/ρ, and the thrust and the fuel flow by P where P/ρ stays.
+    var up = 0;
+    if (power < 1.0 && _pavan_is_normal(power) == 0) {
+        up = 600;
+        power = _pavan_scaled(p.a, up) * ratio;
+        rho = _pavan_scaled(rho, up);
+    }
     var v: f64 = _pavan_max(velocity, 0.0);
-    var eta: f64 = pavan_propeller_efficiency(v * 60.0 / (2500.0 * p.c), p.b, 5.0);     # J at 2500 rpm
+    var j: f64 = _pavan_product(v, 60.0, 1.0, 1.0, 2500.0, p.c, 1.0);             # at 2500 rpm
+    var eta: f64 = pavan_propeller_efficiency(j, p.b, 5.0);
     var thrust: f64 = pavan_propeller_thrust(power, eta, v);
-    var ideal: f64 = pavan_ideal_propeller_thrust(power, v, _PAVAN_QUARTER_PI * p.c * p.c, rho);
-    if (!(v > 0.0 && thrust <= ideal)) {
-        thrust = ideal;
-        eta = ideal * v / power;
+    if (j < 0.00000000000000000001) { thrust = pavan_propeller_thrust(power, 0.12 * p.b, p.c); }     # ηP/V's limit
+    var area: f64 = _PAVAN_QUARTER_PI * p.c * p.c;
+    if (area < _pavan_full()) {                                    # only ρA counts; D · ρ(π/4)D does not underflow
+        area = p.c;
+        rho = _PAVAN_QUARTER_PI * p.c * rho;
+    }
+    if (rho == _pavan_inf()) {                                     # and under −1e77 m: both of the size of ρA's root
+        var m, e = _pavan_density_parts(altitude);
+        m, e = _pavan_times(m, e, _PAVAN_QUARTER_PI);
+        m, e = _pavan_times(m, e, p.c);
+        m, e = _pavan_times(m, e, p.c);
+        area = _pavan_scaled(m, e / 2);
+        rho = _pavan_scaled(1.0, e - e / 2);
+    }
+    # ηP/V is below the ideal where η³/(1 − η) ≤ V³ 2ρA/P, and so where η/(1 − η) is: in cruise that
+    # spares the ideal's cube root. A tie, which η near 1 can round to, and a 2ρA without all its digits or past the
+    # f64s are left to the ideal itself.
+    var v3: f64 = v * v * v;
+    var loaded: f64 = 2.0 * rho * area;
+    if (!(loaded >= _pavan_full() && _pavan_is_finite(loaded) == 1 && eta * (v3 + power / loaded) < v3)) {
+        var ideal: f64 = pavan_ideal_propeller_thrust(power, v, area, rho);
+        var work: f64 = ideal * v;
+        var most: f64 = work / power;
+        var less = thrust > ideal;
+        if (v > 0.0 && (_pavan_is_normal(ideal) == 0 || _pavan_is_normal(work) == 0)) {
+            var _, by_speeds = _pavan_ideal_scaled(power, v, area, rho);
+            most = by_speeds;
+            less = less || eta > most;                             # where both thrusts are 0 the efficiencies tell
+        }
+        if (less) {
+            thrust = ideal;
+            eta = most;
+        }
     }
     if (_pavan_is_finite(thrust) == 0 || _pavan_is_finite(power) == 0) {
-        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the thrust is past the finite numbers");
+        return _pavan_refuse(err, PAVAN_ERR_COMPUTATION, "the thrust or the power is past the finite numbers");
     }
-    out.thrust = thrust;
-    out.fuel_flow = 0.000000085 * power;
+    out.thrust = _pavan_scaled(thrust, -up);
+    out.fuel_flow = _pavan_scaled(0.000000085 * power, -up);
     out.efficiency = eta;
     return PAVAN_ERR_NONE;
 }
@@ -231,6 +379,7 @@ fn pavan_compute_thrust(out: *PavanThrustResult, p: *PavanPropulsion, velocity: 
 
 # Appends a propulsion system's JSON: {"Jet":{…}} or {"Propeller":{…}}. PAVAN_ERR_INVALID_GEOMETRY, and nothing
 # written, for a kind there is not.
+#must_use
 fn pavan_propulsion_to_json(p: *PavanPropulsion, out: *PavanBuf): i64 {
     var before = out.len;
     var numbers = p;
@@ -248,6 +397,7 @@ fn pavan_propulsion_to_json(p: *PavanPropulsion, out: *PavanBuf): i64 {
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_propulsion_from_json(system: *PavanPropulsion, p, n, err: *PavanError): i64 {
     var read: f64[3];
     read[2] = 0.0;
@@ -279,11 +429,13 @@ fn pavan_propulsion_from_json(system: *PavanPropulsion, p, n, err: *PavanError):
 }
 
 # Appends a thrust result's JSON.
+#must_use
 fn pavan_thrust_result_to_json(t: *PavanThrustResult, out: *PavanBuf): i64 {
     return _pavan_json_put_record(out, t, "thrust\0fuel_flow\0efficiency\0");
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_thrust_result_from_json(t: *PavanThrustResult, p, n, err: *PavanError): i64 {
     return _pavan_json_read_record(t, "thrust\0fuel_flow\0efficiency\0", p, n, err);
 }

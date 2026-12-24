@@ -78,9 +78,35 @@ fn _pavan_pow(x: f64, y: f64): f64 {
     return ganita_f64_pow_cr(x, y);
 }
 
-# √(x² + y²), correctly rounded, with no overflow on the way.
+# √(x² + y²), correctly rounded, with no overflow on the way. The root r of the rounded sum takes one Newton step,
+# d, by the squares' exact errors: r + d is within 2^-102 r of the answer. When r + d − 2^-100 r and r + d + 2^-100 r
+# round to one f64, that is it; ganita's exact path decides the rest. From 2^-480 to 2^480 the squares and their
+# errors are exact. Below, an error would fall between two subnormals, and a wrong last bit could pass the test.
 #must_use
 fn _pavan_hypot(x: f64, y: f64): f64 {
+    var most: f64 = 0x5DF0000000000000;                             # 2^480
+    var least: f64 = 0x21F0000000000000;                            # 2^-480
+    var narrow: f64 = 0x39B0000000000000;                           # 2^-100
+    var a: f64 = f64_abs(x);
+    var b: f64 = f64_abs(y);
+    if (b > a) {
+        var c: f64 = a;
+        a = b;
+        b = c;
+    }
+    if (a < most && b > least) {
+        var p: f64 = a * a;
+        var pe: f64 = f64_fma(a, a, -p);
+        var q: f64 = b * b;
+        var qe: f64 = f64_fma(b, b, -q);
+        var s: f64 = p + q;
+        var r: f64 = f64_sqrt(s);
+        var left: f64 = (q - (s - p)) + (pe + qe) - f64_fma(r, r, -s);
+        var d: f64 = left / (r + r);
+        var room: f64 = r * narrow;
+        var u: f64 = r + (d - room);
+        if (u == r + (d + room)) { return u; }
+    }
     return ganita_f64_hypot_cr(x, y);
 }
 
@@ -153,14 +179,16 @@ fn _pavan_two_prod(a: f64, b: f64): (f64, f64) {
     return (p, e);
 }
 
-# a b + c d, within 1½ units of its last place however much the two products cancel (Kahan; Jeannerod, Louvet and
-# Muller 2013).
+# a b + c d, within 1½ units of its last place however much the two products cancel, barring overflow and underflow
+# (Kahan; Jeannerod, Louvet and Muller 2013). An infinite product has no error to add: the plain sum, ±∞ or a NaN.
 #must_use
 fn _pavan_dot2(a: f64, b: f64, c: f64, d: f64): f64 {
     var w: f64 = c * d;
     var e: f64 = f64_fma(c, d, -w);
     var f: f64 = f64_fma(a, b, w);
-    return f + e;
+    var r: f64 = f + e;
+    if (r == r) { return r; }
+    return a * b + w;
 }
 
 # (ah + al)(bh + bl) as a sum of two f64s, to some 100 bits.
@@ -187,7 +215,8 @@ fn _pavan_dd_add(ah: f64, al: f64, bh: f64, bl: f64): (f64, f64) {
     return (hi, lo);
 }
 
-# x^n for a whole n ≥ 1 as a sum of two f64s.
+# x^n for a whole n ≥ 1 as a sum of two f64s, h + l. What each product loses is carried to first order, which gives
+# some 100 bits for the exponents here, at most 25; l is less than n units of h's last place.
 #must_use
 fn _pavan_dd_powi(x: f64, n): (f64, f64) {
     var h: f64 = x;
@@ -196,37 +225,233 @@ fn _pavan_dd_powi(x: f64, n): (f64, f64) {
     while (bit * 2 <= n) { bit = bit * 2; }
     bit = bit >> 1;
     while (bit > 0) {
-        h, l = _pavan_dd_mul(h, l, h, l);
-        if ((n & bit) != 0) { h, l = _pavan_dd_mul(h, l, x, 0.0); }
+        var p: f64 = h * h;
+        l = 2.0 * h * l + f64_fma(h, h, -p);
+        h = p;
+        if ((n & bit) != 0) {
+            p = h * x;
+            l = l * x + f64_fma(h, x, -p);
+            h = p;
+        }
         bit = bit >> 1;
     }
     return (h, l);
 }
 
+# x^(n + low) from h = x^n, x > 0, n being the f64 nearest the exponent n + low: h e^(low ln x). What the f64 lacks of
+# the exponent counts ln x times in the power, and ln x may be in the hundreds.
+#must_use
+fn _pavan_pow_low(h: f64, x: f64, low: f64): f64 {
+    if (h == 0.0 || _pavan_is_finite(h) == 0) { return h; }
+    var l: f64 = _pavan_ln(x);
+    return h + h * (low * l);
+}
+
 # x^(a/b), x > 0, as a sum of two f64s: an exponent such as 1/7 or 0.16 is no f64, and what is missing from the nearest
-# one grows with |ln x|. The power by that f64, h, is corrected by what h^b lacks of x^a. A power that h^b or x^a would
-# take out of the f64s is left as h.
+# one grows with |ln x|. The power by that f64, h, is corrected by what h^b lacks of x^a: they are so near each other
+# that their difference is exact. Where h^b or x^a is past the f64s, _pavan_pow_low corrects h.
 #must_use
 fn _pavan_pow_ratio(x: f64, a, b): (f64, f64) {
-    var h: f64 = _pavan_pow(x, f64_from(a) / f64_from(b));
+    var n: f64 = f64_from(a) / f64_from(b);
+    var h: f64 = _pavan_pow(x, n);
     var ph, pl = _pavan_dd_powi(h, b);
     var qh, ql = _pavan_dd_powi(x, a);
-    if (!(ph > 0.0 && qh > 0.0) || _pavan_is_finite(ph) == 0 || _pavan_is_finite(qh) == 0) { return (h, 0.0); }
-    var dh, dl = _pavan_dd_add(ph, pl, -qh, -ql);
-    var lo: f64 = -(h * (dh / qh)) / f64_from(b);
+    if (!(ph > 0.0 && qh > 0.0) || _pavan_is_finite(ph) == 0 || _pavan_is_finite(qh) == 0) {
+        var low: f64 = f64_fma(-n, f64_from(b), f64_from(a)) / f64_from(b);
+        h = _pavan_pow_low(h, x, low);
+        return (h, 0.0);
+    }
+    var lo: f64 = -(h * (((ph - qh) + (pl - ql)) / qh)) / f64_from(b);
     var hi: f64 = h + lo;
     var rest: f64 = lo - (hi - h);
     return (hi, rest);
 }
 
+# Adds sign x/π to `sum`, ten digits in base 2^32 that count 2^32, 1, 2^-32, …, 2^-256: to 2^-223, and without some
+# whole multiples of 2^32. x is finite, and of one below 2^-1022 nothing is left in them.
+fn _pavan_add_over_pi(sum: *i64, x: f64, sign): i64 {
+    var bits = load64(&x);
+    if (bits < 0) { sign = -sign; }
+    var m = (bits & 0x000FFFFFFFFFFFFF) | 0x0010000000000000;
+    var e = ((bits >> 52) & 2047) - 1075;                          # |x| = m 2^e
+    var low = (m & 0xFFFFFFFF) << (e & 31);
+    var high = ((m >> 32) << (e & 31)) + (low >> 32);
+    var part: i64[3];                                              # |x| is their sum, each times 2^(32 (j + (e >>> 5)))
+    part[0] = low & 0xFFFFFFFF;
+    part[1] = high & 0xFFFFFFFF;
+    part[2] = high >> 32;
+    var j = 0;
+    while (j < 3) {
+        var i = 1;
+        while (i < 10) {
+            var k = (e >>> 5) + j + i - 2;
+            if (k >= 0) {
+                var p = part[j] * _PAVAN_INV_PI_DIGITS[k];
+                sum[i - 1] = sum[i - 1] + sign * (p >> 32);
+                sum[i] = sum[i] + sign * (p & 0xFFFFFFFF);
+            }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# sin(a − b), also near its zeros, where what a − b rounded lacks may be as large as the sine itself. Below 2 rad
+# there is only the one at a = b, and a − b rounded will do. From there on it is the sine of π times what
+# a/π − b/π is off the nearest whole number, with that difference to 2^-222: that of two f64s, unless they are
+# equal, comes no nearer to a whole number than some 2^-125.
+#must_use
+fn _pavan_sin_diff(a: f64, b: f64): f64 {
+    var t: f64 = a - b;
+    if (f64_abs(t) < 2.0) { return _pavan_sin(t); }
+    if (_pavan_is_finite(a) == 0 || _pavan_is_finite(b) == 0) { return _pavan_nan(); }
+    var sum: i64[10];
+    memset(&sum, 0, 80);
+    _pavan_add_over_pi(&sum, a, 1);
+    _pavan_add_over_pi(&sum, b, -1);
+    var off: f64 = 0.0;
+    var i = 9;
+    while (i > 1) {
+        var carry = (sum[i] + 0x80000000) >>> 32;                  # leaves a digit from −2^31 to 2^31
+        off = (off + f64_from(sum[i] - (carry << 32))) * 0.00000000023283064365386963;       # 2^-32
+        sum[i - 1] = sum[i - 1] + carry;
+        i = i - 1;
+    }
+    var sine: f64 = _pavan_sin(off * _PAVAN_PI);
+    if ((sum[1] & 1) != 0) { return -sine; }
+    return sine;
+}
+
+# ── numbers of any size ─────────────────────────────────────────────────────────────────────────────────────────────
+#
+# A product may leave the f64s, or lose its digits under 2^−1022, on the way to an ordinary result. Where one does,
+# the same steps are taken on pairs (m, e), the number m 2^e: m stays near 1, and e is an integer. A 0, an infinity
+# and a NaN are their own m, with e = 0, and stay what they are.
+
+# 1 when x is finite and has all its digits: at least 2^−1022 in size.
+#must_use
+#pure
+fn _pavan_is_normal(x: f64): i64 {
+    var e = (load64(&x) >> 52) & 2047;
+    return e > 0 && e < 2047;
+}
+
+# 2^−968. In a number of this size or more, a term below 2^−1022, one that an f64 cannot hold in full, is less than
+# a last bit.
+#must_use
+#pure
+fn _pavan_full(): f64 {
+    var bits = 0x0370000000000000;
+    return load64(&bits);
+}
+
+# x as (m, e) with 1 ≤ |m| < 2.
+#must_use
+#pure
+fn _pavan_split(x: f64): (f64, i64) {
+    var y: f64 = x;
+    var low = 0;
+    if (_pavan_is_normal(y) == 0) {
+        if (y == 0.0 || _pavan_is_finite(y) == 0) { return (y, 0); }
+        y = y * 18446744073709551616.0;                            # 2^64
+        low = 64;
+    }
+    var bits = load64(&y);
+    var e = ((bits >> 52) & 2047) - 1023 - low;
+    bits = (bits & 0x800FFFFFFFFFFFFF) | 0x3FF0000000000000;
+    var m: f64 = load64(&bits);
+    return (m, e);
+}
+
+# m 2^e: exact where it is normal and |m| is not far from 1.
+#must_use
+#pure
+fn _pavan_scaled(m: f64, e): f64 {
+    var x: f64 = m;
+    var left = e;
+    while (left != 0) {
+        var step = left;
+        if (step > 1000) { step = 1000; }
+        if (step < -1000) { step = -1000; }
+        var bits = (step + 1023) << 52;
+        var by: f64 = load64(&bits);
+        x = x * by;
+        left = left - step;
+    }
+    return x;
+}
+
+# √(m 2^e), m ≥ 0.
+#must_use
+#pure
+fn _pavan_scaled_root(m: f64, e): f64 {
+    var odd = e & 1;
+    return _pavan_scaled(f64_sqrt(m * f64_from(1 + odd)), (e - odd) / 2);
+}
+
+# m 2^e times x, as such a pair.
+#must_use
+#pure
+fn _pavan_times(m: f64, e, x: f64): (f64, i64) {
+    var xm, xe = _pavan_split(x);
+    return (m * xm, e + xe);
+}
+
+# a 2^ae + b 2^be, as such a pair.
+#must_use
+#pure
+fn _pavan_plus(a: f64, ae, b: f64, be): (f64, i64) {
+    if (a == 0.0) { return (b, be); }                              # a 0 has no size to go by
+    if (b == 0.0) { return (a, ae); }
+    if (ae >= be) { return (a + _pavan_scaled(b, be - ae), ae); }
+    return (_pavan_scaled(a, ae - be) + b, be);
+}
+
+# a b c d/(p q r), its steps taken from left to right: the plain expression where each of them is finite and normal, to
+# the bit, and the pairs' otherwise.
+#must_use
+#pure
+fn _pavan_product(a: f64, b: f64, c: f64, d: f64, p: f64, q: f64, r: f64): f64 {
+    var ab: f64 = a * b;
+    var abc: f64 = ab * c;
+    var over: f64 = abc * d;
+    var pq: f64 = p * q;
+    var under: f64 = pq * r;
+    if (_pavan_is_normal(ab) & _pavan_is_normal(abc) & _pavan_is_normal(over) & _pavan_is_normal(pq)
+      & _pavan_is_normal(under)) { return over / under; }
+    var m, e = _pavan_split(a);
+    m, e = _pavan_times(m, e, b);
+    m, e = _pavan_times(m, e, c);
+    m, e = _pavan_times(m, e, d);
+    var n, f = _pavan_split(p);
+    n, f = _pavan_times(n, f, q);
+    n, f = _pavan_times(n, f, r);
+    return _pavan_scaled(m / n, e - f);
+}
+
+# t e^x, where e^x alone may leave the f64s; t itself for a t of 0.
+#must_use
+fn _pavan_times_exp(t: f64, x: f64): f64 {
+    if (f64_abs(x) <= 700.0) {
+        var whole: f64 = _pavan_exp(x);
+        return t * whole;
+    }
+    if (t == 0.0 && x == x) { return t; }
+    var part: f64 = _pavan_exp(0.25 * x);
+    return t * part * part * part * part;
+}
+
 # ── differences that cancel ─────────────────────────────────────────────────────────────────────────────────────────
 
-# ln(a/b), a and b > 0, accurate where a is near b: a − b is exact within a factor of 2.
+# ln(a/b), a and b > 0, accurate where a is near b: a − b is exact within a factor of 2. A quotient that is not a
+# normal f64 has lost digits, or all: there it is ln a − ln b.
 #must_use
 fn _pavan_ln_ratio(a: f64, b: f64): f64 {
     if (a >= 0.5 * b && a <= 2.0 * b) { return _pavan_log1p((a - b) / b); }
+    var least: f64 = 0x0010000000000000;                            # 2^-1022
     var r: f64 = a / b;
-    if (r > 0.0 && _pavan_is_finite(r) == 1) { return _pavan_ln(r); }
+    if (r >= least && _pavan_is_finite(r) == 1) { return _pavan_ln(r); }
     var la: f64 = _pavan_ln(a);
     var lb: f64 = _pavan_ln(b);
     return la - lb;

@@ -9,15 +9,22 @@ fn pavan_lift_coefficient_thin_airfoil(angle_of_attack_rad: f64): f64 {
 
 # Lift-curve slope of a finite wing (1/rad), by Helmbold's equation: a₀A/(a₀/π + √(A² + (a₀/π)²)), a₀ the section's
 # slope (2π for a thin airfoil) and A the aspect ratio. It is the unswept, incompressible form of DATCOM's relation: a₀
-# as A → ∞ and the slender wing's πA/2 as A → 0, where Prandtl's a₀/(1 + a₀/(πA)) is 25 % too high at A = 2.
+# as A → ∞ and the slender wing's πA/2 as A → 0, where Prandtl's a₀/(1 + a₀/(πA)) is 25 % too high for an
+# elliptic wing of A = 2.
 #
-# With a₀ = 2π it reads 2.5–4 % above lifting-surface theory for elliptic wings of A = 2 to 7.5, and 5–7 % for
-# rectangular ones. a₀ itself when the aspect ratio is not positive: no finite-span correction.
+# With a₀ = 2π it reads 2–4 % above lifting-surface theory for elliptic wings of A = 2 to 7.5, and 5–7.6 % for
+# rectangular ones (5.2 % at A = 2, by Hough's 2.474: NASA SP-405, p. 328). a₀ itself when the aspect ratio is not
+# positive: no finite-span correction.
 #must_use
 fn pavan_finite_wing_lift_slope(section_lift_slope: f64, aspect_ratio: f64): f64 {
     if (aspect_ratio <= 0.0) { return section_lift_slope; }
     # Divided through by A, so an infinite aspect ratio gives a₀. For k < 0, k + √(1 + k²) is 1/(√(1 + k²) − k).
-    var k: f64 = section_lift_slope / (_PAVAN_PI * aspect_ratio);
+    var k: f64 = _pavan_product(section_lift_slope, 1.0, 1.0, 1.0, _PAVAN_PI, aspect_ratio, 1.0);
+    var vast: f64 = 0x5F30000000000000;                            # 2^500: k² + 1 is k² past it; k may be infinite
+    if (k > vast) { return _PAVAN_HALF_PI * aspect_ratio; }
+    if (k < -vast) {
+        return _pavan_product(section_lift_slope, section_lift_slope, -2.0, 1.0, _PAVAN_PI, aspect_ratio, 1.0);
+    }
     var root: f64 = _pavan_hypot(1.0, k);
     if (k < 0.0) { return section_lift_slope * (root - k); }
     return section_lift_slope / (k + root);
@@ -29,7 +36,11 @@ fn pavan_finite_wing_lift_slope(section_lift_slope: f64, aspect_ratio: f64): f64
 #pure
 fn pavan_drag_coefficient(cd0: f64, cl: f64, aspect_ratio: f64, oswald_efficiency: f64): f64 {
     if (aspect_ratio <= 0.0 || oswald_efficiency <= 0.0) { return cd0; }
-    return cd0 + cl * cl / (_PAVAN_PI * oswald_efficiency * aspect_ratio);
+    var induced: f64 = _pavan_product(cl, cl, 1.0, 1.0, _PAVAN_PI, oswald_efficiency, aspect_ratio);
+    if (induced == _pavan_inf()) {                                 # its sum with a negative C_D0 may be finite
+        return 2.0 * (0.5 * cd0 + _pavan_product(cl, cl, 0.5, 1.0, _PAVAN_PI, oswald_efficiency, aspect_ratio));
+    }
+    return cd0 + induced;
 }
 
 # Lift-to-drag ratio C_L/C_D; 0 when C_D is 0.
@@ -40,13 +51,17 @@ fn pavan_lift_to_drag_ratio(cl: f64, cd: f64): f64 {
     return cl / cd;
 }
 
-# The greatest lift-to-drag ratio of a parabolic polar: ½√(π e A/C_D0); 0 when an argument is not positive.
+# The greatest lift-to-drag ratio of a parabolic polar: ½√(π e A/C_D0) = √(π e A/(4 C_D0)); 0 when an argument is
+# not positive.
 #must_use
 #pure
 fn pavan_max_lift_to_drag_ratio(cd0: f64, aspect_ratio: f64, oswald_efficiency: f64): f64 {
     if (cd0 <= 0.0 || aspect_ratio <= 0.0 || oswald_efficiency <= 0.0) { return 0.0; }
-    var root: f64 = f64_sqrt(_PAVAN_PI * oswald_efficiency * aspect_ratio / cd0);
-    return 0.5 * root;
+    var m, e = _pavan_split(_PAVAN_PI);
+    m, e = _pavan_times(m, e, oswald_efficiency);
+    m, e = _pavan_times(m, e, aspect_ratio);
+    var zm, ze = _pavan_split(cd0);
+    return _pavan_scaled_root(m / zm, e - ze - 2);
 }
 
 # The lift coefficient at that ratio: √(π e A C_D0); 0 when an argument is not positive.
@@ -54,6 +69,9 @@ fn pavan_max_lift_to_drag_ratio(cd0: f64, aspect_ratio: f64, oswald_efficiency: 
 #pure
 fn pavan_cl_at_max_ld(cd0: f64, aspect_ratio: f64, oswald_efficiency: f64): f64 {
     if (cd0 <= 0.0 || aspect_ratio <= 0.0 || oswald_efficiency <= 0.0) { return 0.0; }
-    var root: f64 = f64_sqrt(_PAVAN_PI * oswald_efficiency * aspect_ratio * cd0);
-    return root;
+    var m, e = _pavan_split(_PAVAN_PI);
+    m, e = _pavan_times(m, e, oswald_efficiency);
+    m, e = _pavan_times(m, e, aspect_ratio);
+    m, e = _pavan_times(m, e, cd0);
+    return _pavan_scaled_root(m, e);
 }

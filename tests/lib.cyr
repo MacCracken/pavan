@@ -1,6 +1,6 @@
 # lib.cyr — what the suites share: the sources of the core bundle, in its order, and checks of f64s and text.
 
-include "lib/assert.cyr"                        # `cyrius build`, which the gate uses for each target, adds no [test] leaf
+include "lib/assert.cyr"                        # `cyrius build`, which the gate uses, adds no [test] leaf
 include "src/constants_data.cyr"
 include "src/mathx.cyr"
 include "src/numtext.cyr"
@@ -94,6 +94,18 @@ fn refused(err: *PavanError, code, want, name): i64 {
     assert_eq(err.code, code, name);
     reads(_pavan_error_msg(err), want, name);
     return pavan_error_set(err, PAVAN_ERR_NONE, 0, 0);
+}
+
+# The call came back with no error: nothing is counted unless it did not.
+fn done(code): i64 {
+    if (code != PAVAN_ERR_NONE) { assert_eq(code, PAVAN_ERR_NONE, "a call that the suite builds on"); }
+    return code;
+}
+
+# The call returned the code that it left in its error record.
+fn told(code, err: *PavanError): i64 {
+    if (code != err.code) { assert_eq(code, err.code, "the code returned and the one in the record"); }
+    return code;
 }
 
 # What a suite ends with: its exit code, 1 for any failure.

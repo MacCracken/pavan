@@ -1,0 +1,443 @@
+# drawing.tcyr — the records for a renderer (rust src/integration/soorat.rs): every field of every one, what is made
+# of nothing, and what is left behind. Their JSON is in records.tcyr, and what refused memory leaves in memory.tcyr.
+
+include "tests/lib.cyr"
+
+# Point i of the list at `b` is (x, y).
+fn point(b, i, x: f64, y: f64, name): i64 {
+    var p: *PavanPoint = pavan_point_at(b, i);
+    same(p.x, x, name);
+    return same(p.y, y, name);
+}
+
+# ── sections ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The name of the section with these three numbers.
+fn named(camber: f64, position: f64, thickness: f64, want): i64 {
+    var p = PavanNacaProfile { camber, position, thickness };
+    var a: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&a);
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, 1), 0, "a section");
+    reads(&a + offsetof(PavanAirfoilProfile, designation), want, "has the name of its numbers");
+    return pavan_airfoil_profile_drop(&a);
+}
+
+fn test_sections() {
+    test_group("a section, drawn");
+    var p: PavanNacaProfile;
+    var a: PavanAirfoilProfile;
+    pavan_airfoil_profile_init(&a);
+    var camber = &a + offsetof(PavanAirfoilProfile, camber);
+    var name = &a + offsetof(PavanAirfoilProfile, designation);
+    pavan_naca0012(&p);
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, 20), 0, "NACA 0012");
+    assert_eq(a.upper.len, 20, "its points");
+    assert_eq(a.lower.len, 20, "below too");
+    assert_eq(a.camber.len, 20, "and along the camber line");
+    reads(name, "0012", "its name");
+    same(a.chord, 1.0, "its chord");
+    var flat = 1;
+    var i = 0;
+    while (i < 20) {
+        var c: *PavanPoint = pavan_point_at(camber, i);
+        flat = flat & (c.y == 0.0);
+        i = i + 1;
+    }
+    assert_eq(flat, 1, "and a flat camber line");
+    pavan_naca4415(&p);
+    done(pavan_airfoil_profile_from_naca(&a, &p, 40));
+    reads(name, "4415", "NACA 4415");
+    var mean = 1;
+    i = 1;
+    while (i < 40) {
+        var c: *PavanPoint = pavan_point_at(camber, i);
+        var line: f64 = 0.25 * (0.8 * c.x - c.x * c.x);                    # m/p² (2px − x²)
+        if (c.x < 0.4) { mean = mean & (f64_abs(c.y - line) < 0.00000000000000003); }
+        i = i + 1;
+    }
+    assert_eq(mean, 1, "has the four-digit mean line");
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, 3), 0, "at 0, a half and 1 of its chord");
+    assert_eq(a.camber.len, 3, "it has three points");
+    var half: *PavanPoint = pavan_point_at(camber, 1);
+    near(half.x, 0.5, 0.0000000000000002, "half way");
+    # m/(1 − p)² (1 − 2p + 2px − x²) = 0.04/0.36 · 0.35 for m = 0.04, p = 0.4 and x = 0.5 (Report 460)
+    near(half.y, 0.03888888888888889, 0.00000000000000002, "the camber behind its highest point");
+    test_surfaces(&a);
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, 2), 0, "two points");
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, TOO_MANY), PAVAN_ERR_OUT_OF_MEMORY, "too many");
+    assert_eq(a.upper.len, 2, "leave the last");
+    assert_eq(pavan_airfoil_profile_from_naca(&a, &p, 1), 0, "one point");
+    assert_eq(a.upper.len + a.lower.len + a.camber.len, 3, "on each line");
+    point(&a, 0, 0.0, 0.0, "is the leading edge");
+    point(camber, 0, 0.0, 0.0, "on the camber line too");
+    pavan_airfoil_profile_drop(&a);
+
+    # The digits are 100 m, 10 p and 100 t, each to the nearest whole number, a half away from 0, and t's are two.
+    test_group("a section's name");
+    named(0.02, 0.4, 0.12, "2412");
+    named(0.0, 0.0, 0.1, "0010");
+    named(0.0, 0.0, 0.09, "0009");
+    named(0.05, 0.4, 0.065, "5407");
+    named(0.005, 0.05, 0.005, "1101");
+    named(0.004, 0.04, 0.004, "0000");
+    named(0.5, 5.0, 0.5, "505050");
+    named(-0.02, -0.4, -0.12, "0000");                             # as Rust's `as u32`, 0 below 0 and for a NaN
+    named(NAN, NAN, NAN, "0000");
+    named(NAN, INFINITY, 0.5, "0429496729550");                    # and 2^32 − 1 at the most
+    named(43000000.0, 430000000.0, 43000000.0, "429496729542949672954294967295");
+    return 0;
+}
+
+# The surfaces and the camber line of a drawn section. The numbers are Report 460's equations at 400 bits
+# (scripts/oracle/exact.py's `section`), and the room K = 16 of ADR 002's units.
+fn test_surfaces(a: *PavanAirfoilProfile): i64 {
+    var p: PavanNacaProfile;
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    pavan_naca2412(&p);
+    done(pavan_airfoil_profile_from_naca(a, &p, 5));
+    var above = a;
+    var below = above + offsetof(PavanAirfoilProfile, lower);
+    var camber = above + offsetof(PavanAirfoilProfile, camber);
+    var u: *PavanPoint = pavan_point_at(above, 2);
+    var l: *PavanPoint = pavan_point_at(below, 2);
+    near(u.x, 0.5005881887154037, 0.000000000000001, "NACA 2412 at half its chord: above, x");
+    near(u.y, 0.07238142883077962, 0.0000000000000003, "and y");
+    near(l.x, 0.4994118112845963, 0.00000000000000089, "below, x");
+    near(l.y, -0.033492539941890734, 0.00000000000000019, "and y");
+    done(pavan_airfoil_profile_from_naca(a, &p, 1000));
+    done(pavan_naca_surface_coordinates(&p, 1000, &upper, &lower));
+    assert_eq(memeq(a.upper.ptr, upper.ptr, 16000), 1, "the upper surface's points");
+    assert_eq(memeq(a.lower.ptr, lower.ptr, 16000), 1, "and the lower one's");
+    var c: *PavanPoint = pavan_point_at(camber, 998);
+    near(c.x, 0.999997527658723, 0.000000000000001, "the camber line one point from the trailing edge");
+    near(c.y, 0.00000016482241222258885, 0.00000000000000000000077, "keeps its digits");
+    done(pavan_airfoil_profile_from_naca(a, &p, 200));
+    c = pavan_point_at(camber, 1);
+    near(c.y, 0.000006230038874250983, 0.000000000000000000029, "and one point from the leading edge");
+    c = pavan_point_at(camber, 199);
+    same(c.x, 1.0, "it ends at the trailing edge");
+    same(c.y, 0.0, "on the chord");
+    pavan_buf_drop(&upper);
+    return pavan_buf_drop(&lower);
+}
+
+# ── panels ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# 1 when point i of the mesh is (x, y).
+#must_use
+fn at_point(m: *PavanPanelMesh, i, x: f64, y: f64): i64 {
+    var p: *PavanPoint = pavan_point_at(_pavan_field(m, 0), i);
+    return (p.x == x) & (p.y == y);
+}
+
+# Makes `flow` one of these three pressures.
+fn pressures(flow: *PavanPanelSolution, a: f64, b: f64, c: f64): i64 {
+    flow.cp.len = 0;
+    var cp = _pavan_solution_cp(flow);
+    return assert_eq(pavan_buf_add_f64(cp, a) | pavan_buf_add_f64(cp, b) | pavan_buf_add_f64(cp, c), 0, "pressures");
+}
+
+# The mesh of three pressures spans `least` to `most`.
+fn spans(m: *PavanPanelMesh, panels: *PavanBuf, flow: *PavanPanelSolution, least: f64, most: f64, name): i64 {
+    assert_eq(pavan_panel_mesh_from_solution(m, panels, flow), 0, name);
+    same(m.cp_min, least, "the least of them");
+    return same(m.cp_max, most, "and the greatest");
+}
+
+fn test_meshes() {
+    test_group("panels, drawn");
+    var p: PavanNacaProfile;
+    var upper: PavanBuf;
+    var lower: PavanBuf;
+    var panels: PavanBuf;
+    var flow: PavanPanelSolution;
+    var m: PavanPanelMesh;
+    pavan_buf_init(&upper, 0);
+    pavan_buf_init(&lower, 0);
+    pavan_buf_init(&panels, 0);
+    pavan_panel_solution_init(&flow);
+    pavan_panel_mesh_init(&m);
+    pavan_naca0012(&p);
+    done(pavan_naca_surface_coordinates(&p, 20, &upper, &lower));
+    done(pavan_panels_from_surface(&panels, &upper, &lower));
+    done(pavan_panel_solve(&flow, &panels, 0.05, 0));
+    assert_eq(pavan_panel_mesh_from_solution(&m, &panels, &flow), 0, "a mesh");
+    assert_eq(m.points.len, 39, "a point more than its panels");
+    assert_eq(m.cp.len, 38, "and a pressure for each");
+    same(m.cl, flow.cl, "the lift");
+    same(m.cd, flow.cd, "the drag");
+    var joined = 1;
+    var i = 0;
+    while (i < 38) {
+        var side: *PavanPanel = pavan_panel_at(&panels, i);
+        joined = joined & at_point(&m, i, side.start.x, side.start.y) & at_point(&m, i + 1, side.end.x, side.end.y);
+        joined = joined & (load64(m.cp.ptr + 8 * i) == load64(flow.cp.ptr + 8 * i));
+        i = i + 1;
+    }
+    assert_eq(joined, 1, "each panel from a point to the next, with its pressure");
+    var least: f64 = INFINITY;
+    var most: f64 = NEG_INFINITY;
+    i = 0;
+    while (i < 38) {
+        var cp: f64 = load64(m.cp.ptr + 8 * i);
+        if (cp < least) { least = cp; }
+        if (cp > most) { most = cp; }
+        i = i + 1;
+    }
+    same(m.cp_min, least, "the least pressure");
+    same(m.cp_max, most, "and the greatest");
+
+    test_group("panels apart, and any pressures");
+    var side: PavanPanel;
+    memset(&side, 0, sizeof(PavanPanel));
+    panels.len = 0;
+    i = 1;
+    while (i < 4) {
+        side.start.x = f64_from(i);
+        side.start.y = f64_from(i) + 0.25;
+        side.end.x = f64_from(i) + 0.5;
+        side.end.y = f64_from(i) + 0.75;
+        assert_eq(_pavan_buf_append(&panels, &side, 1, sizeof(PavanPanel)), 0, "a panel on no other's end");
+        i = i + 1;
+    }
+    flow.cl = 0.5;
+    flow.cd = 0.25;
+    pressures(&flow, 3.0, 1.0, 2.0);
+    spans(&m, &panels, &flow, 1.0, 3.0, "pressures above 0");
+    same(m.cl, 0.5, "the lift is the flow's");
+    same(m.cd, 0.25, "and so is the drag");
+    assert_eq(m.points.len, 4, "three panels have four points");
+    point(&m, 0, 1.0, 1.25, "a panel's start");
+    point(&m, 1, 2.0, 2.25, "the next one's");
+    point(&m, 2, 3.0, 3.25, "the last one's");
+    point(&m, 3, 3.5, 3.75, "and its end");
+    pressures(&flow, -3.0, -1.0, -2.0);
+    spans(&m, &panels, &flow, -3.0, -1.0, "pressures below 0");
+    pressures(&flow, NAN, -1.0, 0.5);
+    spans(&m, &panels, &flow, -1.0, 0.5, "a NaN first is passed over");
+    pressures(&flow, -1.0, NAN, 0.5);
+    spans(&m, &panels, &flow, -1.0, 0.5, "between them");
+    pressures(&flow, 0.5, -1.0, NAN);
+    spans(&m, &panels, &flow, -1.0, 0.5, "or last");
+    flow.cp.len = 1;
+    spans(&m, &panels, &flow, 0.5, 0.5, "one pressure is both");
+    store64(flow.cp.ptr, NAN);
+    spans(&m, &panels, &flow, INFINITY, NEG_INFINITY, "no number: the least of none is ∞, as in 1.1.1");
+    flow.cp.len = 0;
+    spans(&m, &panels, &flow, 0.0, 0.0, "no pressure");
+    panels.len = 1;
+    done(pavan_panel_mesh_from_solution(&m, &panels, &flow));
+    assert_eq(m.points.len, 2, "one panel has both its ends");
+    point(&m, 1, 1.5, 1.75, "the second");
+    panels.len = 0;
+    done(pavan_panel_mesh_from_solution(&m, &panels, &flow));
+    assert_eq(m.points.len, 0, "no panels, no points");
+    pavan_panel_mesh_drop(&m);
+    pavan_panel_solution_drop(&flow);
+    pavan_buf_drop(&panels);
+    pavan_buf_drop(&lower);
+    return pavan_buf_drop(&upper);
+}
+
+# ── flow fields ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn test_fields() {
+    test_group("a uniform stream, drawn");
+    var f: PavanFlowField2D;
+    pavan_flow_field_init(&f);
+    assert_eq(pavan_flow_field_uniform(&f, 5, 4, 7.0, -1.0, 0.1, 3.0, -4.0), 0, "5 by 4");
+    assert_eq(f.nx, 5, "5 columns");
+    assert_eq(f.ny, 4, "4 rows");
+    assert_eq(f.velocities.len, 20, "20 velocities");
+    assert_eq(f.scalar.len, 20, "20 speeds");
+    same(f.origin.x, 7.0, "x of the first point");
+    same(f.origin.y, -1.0, "and y");
+    same(f.spacing, 0.1, "the spacing");
+    same(f.max_speed, 5.0, "√(3² + 4²) = 5 m/s at the most");
+    reads(&f + offsetof(PavanFlowField2D, scalar_name), "speed", "the scalar's name");
+    var even = 1;
+    var i = 0;
+    while (i < 20) {
+        var at: *PavanPoint = pavan_point_at(_pavan_field(&f, 0), i);
+        var speed: f64 = load64(f.scalar.ptr + 8 * i);
+        even = even & (at.x == 3.0) & (at.y == -4.0) & (speed == 5.0);
+        i = i + 1;
+    }
+    assert_eq(even, 1, "3 m/s along x and 4 against y everywhere");
+    sized(&f, 1, 1, 0, 1, 1, 1);
+    sized(&f, 1, 4, 0, 1, 4, 4);
+    sized(&f, 5, 0, 0, 5, 0, 0);
+    sized(&f, -3, 4, 0, 0, 4, 0);
+    sized(&f, -5, -4, 0, 0, 0, 0);                                 # and not twenty points
+    # The bits of 1e200 and √2 1e200, then of 1e-200 and √2 1e-200, each to 2 ulps.
+    done(pavan_flow_field_uniform(&f, 1, 1, 0.0, 0.0, 1.0, 0x6974E718D7D7625A, 0x6974E718D7D7625A));
+    near(f.max_speed, 0x697D8F9811335B57, 0x6640000000000000, "a speed whose square is past the f64s");
+    same(load64(f.scalar.ptr), f.max_speed, "at its point too");
+    done(pavan_flow_field_uniform(&f, 1, 1, 0.0, 0.0, 1.0, 0x16687E92154EF7AC, 0x16687E92154EF7AC));
+    near(f.max_speed, 0x167151F68876F410, 0x1340000000000000, "and one whose square is below them");
+    sized(&f, TOO_MANY, 2, PAVAN_ERR_OUT_OF_MEMORY, 0, 0, 0);
+    sized(&f, 4294967296, 4294967296, PAVAN_ERR_OUT_OF_MEMORY, 0, 0, 0);           # 2^64 points, 0 in 64 bits
+    sized(&f, 4398046511104, 4194304, PAVAN_ERR_OUT_OF_MEMORY, 0, 0, 0);           # by 2^42 columns too
+    reads(&f + offsetof(PavanFlowField2D, scalar_name), "speed", "a field of no points has its name");
+    return pavan_flow_field_drop(&f);
+}
+
+# A field of nx by ny returns `code` and has `columns` by `rows`, and `count` points.
+fn sized(f: *PavanFlowField2D, nx, ny, code, columns, rows, count): i64 {
+    assert_eq(pavan_flow_field_uniform(f, nx, ny, 0.0, 0.0, 1.0, 5.0, 0.0), code, "a field of another size");
+    assert_eq(f.nx, columns, "its columns");
+    assert_eq(f.ny, rows, "its rows");
+    assert_eq(f.velocities.len, count, "its velocities");
+    return assert_eq(f.scalar.len, count, "and its speeds");
+}
+
+# ── boundary layers ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn test_plates() {
+    test_group("a flat plate, drawn");
+    var b: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&b);
+    assert_eq(pavan_boundary_layer_flat_plate(&b, 2.0, 1000000.0, 10), 0, "ten stations of a plate of 2 m");
+    assert_eq(b.x_stations.len + b.thickness.len + b.is_laminar.len + b.cf.len, 40, "in every list");
+    var right = 1;
+    var i = 0;
+    while (i < 10) {
+        var share: f64 = f64_from(2 * i + 1) / 20.0;
+        var re: f64 = 1000000.0 * share;
+        var x: f64 = 2.0 * share;
+        var thick: f64 = pavan_blasius_thickness(x, re);
+        var cf: f64 = pavan_skin_friction_laminar(re);
+        if (i >= 5) {
+            thick = pavan_turbulent_thickness(x, re);
+            cf = pavan_skin_friction_turbulent(re);
+        }
+        var its_x: f64 = load64(b.x_stations.ptr + 8 * i);
+        var its_thick: f64 = load64(b.thickness.ptr + 8 * i);
+        var its_cf: f64 = load64(b.cf.ptr + 8 * i);
+        right = right & (its_x == x) & (its_thick == thick) & (its_cf == cf);
+        right = right & (load64(b.is_laminar.ptr + 8 * i) == (i < 5));
+        i = i + 1;
+    }
+    assert_eq(right, 1, "x, δ and c_f at the middle of each tenth, laminar for five");
+    # At 0.5 m and Re = 250 000, and at 1.5 m and 750 000, from boundary.cyr's four formulas at 400 bits
+    # (scripts/oracle/exact.py); the room is K = 16 of ADR 002's units.
+    assert_eq(pavan_boundary_layer_flat_plate(&b, 2.0, 1000000.0, 2), 0, "two stations");
+    same(load64(b.x_stations.ptr), 0.5, "the middle of the first half");
+    same(load64(b.x_stations.ptr + 8), 1.5, "and of the second");
+    assert_eq(load64(b.is_laminar.ptr), 1, "laminar");
+    assert_eq(load64(b.is_laminar.ptr + 8), 0, "and turbulent");
+    near(load64(b.thickness.ptr), 0.004909989513295335, 0.00000000000000002, "Blasius's thickness");
+    near(load64(b.cf.ptr), 0.0013282293448607851, 0.000000000000000004, "and friction");
+    near(load64(b.thickness.ptr + 8), 0.03709204093868392, 0.0000000000000001, "Prandtl's thickness");
+    near(load64(b.cf.ptr + 8), 0.00390903265080832, 0.00000000000000001, "and White's friction");
+    done(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, 7));
+    assert_eq(b.cf.len, 7, "seven stations");
+    done(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, 3));
+    assert_eq(b.cf.len, 3, "three");
+    done(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, -3));
+    assert_eq(b.cf.len, 2, "two for a negative count");
+    done(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, 1));
+    assert_eq(b.cf.len, 2, "two at the fewest");
+    assert_eq(pavan_boundary_layer_flat_plate(&b, 1.0, 1000000.0, TOO_MANY), PAVAN_ERR_OUT_OF_MEMORY, "too many");
+    assert_eq(b.cf.len, 2, "leave the last");
+    pavan_boundary_layer_drop(&b);
+
+    # x or Re_x below 2^-1022, and a thickness and a friction that are not. The numbers are Blasius's formulas at 400
+    # bits, by the bits of the nearest f64s, and the room K = 16 of ADR 002's units (scripts/oracle/exact.py, truth.py).
+    test_group("a plate whose stations are below 2^-1022");
+    thin(0x0031FA182C40C60D, 0x3379B604AAACA626, 100000, 0x0603EDE50E7584F6, 0x030BF825D322C128, 0x46AD495CB0FEA15E,
+      0x43A48E67AC045EB0, "1e-307 m at Re = 1e-60");
+    thin(0x3FF0000000000000, 0x0031FA182C40C60D, 1000, 0x5F9A84178206889A, 0x5CA19439264D7D45, 0x601C04FD8B190EDA,
+      0x5D163C0B188EA402, "1 m at 1e-307");
+    return thin(0x009C16C5C5253575, 0x009C16C5C5253575, 100000, 0x1FDDCAD0F8F07380, 0x1CDCBA48B94AD0EE,
+      0x601C04FD8B190EDA, 0x5D13FD77BDCBEE15, "1e-305 m at 1e-305");
+}
+
+# The first of `n` stations of a plate is laminar and has this thickness and this friction, each to its room.
+fn thin(chord: f64, re_chord: f64, n, thickness: f64, room: f64, cf: f64, cf_room: f64, name): i64 {
+    var b: PavanBoundaryLayerProfile;
+    pavan_boundary_layer_init(&b);
+    assert_eq(pavan_boundary_layer_flat_plate(&b, chord, re_chord, n), 0, name);
+    assert_eq(load64(b.is_laminar.ptr), 1, "its first station is laminar");
+    near(load64(b.thickness.ptr), thickness, room, "as thick as Blasius's layer");
+    near(load64(b.cf.ptr), cf, cf_room, "with its friction");
+    return pavan_boundary_layer_drop(&b);
+}
+
+# ── vortices ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn test_vortices() {
+    test_group("vortices, drawn");
+    var v: PavanVortexSet;
+    var one: PavanVortexFilament;
+    pavan_vortex_set_init(&v);
+    memset(&one, 0, sizeof(PavanVortexFilament));
+    one.gamma = 5.0;
+    assert_eq(pavan_vortex_set_add(&v, &one), 0, "one");
+    one.gamma = -2.0;
+    assert_eq(pavan_vortex_set_add(&v, &one), 0, "two");
+    var last: *PavanVortexFilament = pavan_vortex_filament_at(&v, 1);
+    same(last.gamma, -2.0, "are kept in order");
+    var kept = 1;
+    var i = 0;
+    while (i < 40) {
+        kept = kept & (pavan_vortex_set_add(&v, pavan_vortex_filament_at(&v, i)) == 0);
+        i = i + 1;
+    }
+    while (i >= 0) {
+        last = pavan_vortex_filament_at(&v, i);
+        kept = kept & (last.gamma == 5.0 - 7.0 * f64_from(i & 1)) & (last.start.x == 0.0) & (last.end.z == 0.0);
+        i = i - 1;
+    }
+    assert_eq(v.filaments.len, 42, "40 of the set's own");
+    assert_eq(kept, 1, "are the filaments they are copies of, though the set moves as it grows");
+    return pavan_vortex_set_drop(&v);
+}
+
+# ── records of nothing ──────────────────────────────────────────────────────────────────────────────────────────────
+
+const ROOM = 256;                               # bytes, past the size of every record
+
+# A record of `size` bytes that `init` makes, out of whatever the stack held, has 0 in every field but the owners of its
+# lists, which are 0 as well: the freelist. Neither it nor `drop` writes past the record.
+fn nothing(init, drop, size, name): i64 {
+    var room[ROOM];
+    var want[ROOM];
+    memset(&room, 90, ROOM);
+    memset(&want, 90, ROOM);
+    memset(&want, 0, size);
+    fncall1(init, &room);
+    assert_eq(memeq(&room, &want, ROOM), 1, name);
+    fncall1(drop, &room);
+    return assert_eq(memeq(&room, &want, ROOM), 1, "and dropped, it is the same");
+}
+
+fn test_nothing() {
+    test_group("records of nothing");
+    nothing(&pavan_panel_mesh_init, &pavan_panel_mesh_drop, sizeof(PavanPanelMesh), "a mesh");
+    nothing(&pavan_airfoil_profile_init, &pavan_airfoil_profile_drop, sizeof(PavanAirfoilProfile), "a section");
+    nothing(&pavan_flow_field_init, &pavan_flow_field_drop, sizeof(PavanFlowField2D), "a flow field");
+    nothing(&pavan_boundary_layer_init, &pavan_boundary_layer_drop, sizeof(PavanBoundaryLayerProfile), "a plate");
+    return nothing(&pavan_vortex_set_init, &pavan_vortex_set_drop, sizeof(PavanVortexSet), "no vortices");
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();                         # what is freed is written over, and the blocks in use are counted
+    test_sections();
+    test_meshes();
+    test_fields();
+    test_plates();
+    test_vortices();
+    test_nothing();
+    test_group("in all of it");
+    assert_eq(fl_live_count(), 0, "every block is freed");
+    assert_eq(fl_poison_violations(), 0, "nothing is written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = verdict(main());
+sys_exit_group(exit_code);

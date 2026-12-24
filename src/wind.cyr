@@ -1,9 +1,10 @@
 # wind.cyr — wind vectors, wind profiles and wind chill (wind.rs).
 
-# A uniform wind: its velocity (m/s) along x, y and z.
+# A uniform wind: its velocity (m/s) along x and y, which are horizontal, and z, up.
 struct PavanWindField { x: f64; y: f64; z: f64; }
 
-# Puts at `out` the wind of a speed (m/s) and a direction (rad): 0 blows along +x, π/2 along +y. Returns PAVAN_ERR_NONE.
+# Puts at `out` the wind of a speed (m/s) and a direction (rad): 0 blows along +x, π/2 along +y. It is the way the wind
+# blows to, not the compass direction it comes from. Returns PAVAN_ERR_NONE.
 fn pavan_wind_from_speed_direction(out: *PavanWindField, speed: f64, direction_rad: f64): i64 {
     var s, c = _pavan_sin_cos(direction_rad);
     out.x = speed * c;
@@ -19,8 +20,9 @@ fn pavan_wind_speed(w: *PavanWindField): f64 {
     return _pavan_hypot(level, w.z);
 }
 
-# Logarithmic wind profile: V_ref ln(z/z₀)/ln(z_ref/z₀) at height z, z₀ the roughness length (m): 0.03 for grass, 1 for
-# a town, 0.001 for the sea. 0 at or below z₀, and for heights or a roughness the law does not have.
+# Logarithmic wind profile: V_ref ln(z/z₀)/ln(z_ref/z₀) at height z, z₀ the roughness length (m): 0.0002 for the
+# open sea, 0.03 for grass, 1 for a suburb or a forest (WMO, codes.wmo.int/wmdr/SurfaceRoughnessDavenport). 0 at or
+# below z₀, and for heights or a roughness the law does not have.
 #must_use
 fn pavan_log_wind_profile(v_ref: f64, z: f64, z_ref: f64, roughness_length: f64): f64 {
     if (z <= roughness_length || z_ref <= roughness_length || roughness_length <= 0.0) { return 0.0; }
@@ -35,12 +37,14 @@ fn pavan_log_wind_profile(v_ref: f64, z: f64, z_ref: f64, roughness_length: f64)
 fn pavan_power_law_wind_profile(v_ref: f64, z: f64, z_ref: f64, alpha: f64): f64 {
     if (z <= 0.0 || z_ref <= 0.0) { return 0.0; }
     var ln_ratio: f64 = _pavan_ln_ratio(z, z_ref);
-    var factor: f64 = _pavan_exp(alpha * ln_ratio);
-    return v_ref * factor;
+    if (alpha == 0.0 || ln_ratio == 0.0) { return v_ref; }          # x^0 and 1^α, whatever the other is
+    return _pavan_times_exp(v_ref, alpha * ln_ratio);
 }
 
 # Wind chill temperature (°C) by the 2001 JAG/TI formula, 13.12 + 0.6215T − 11.37V^0.16 + 0.3965TV^0.16, for T ≤ 10 °C
-# and V ≥ 4.8 km/h; outside them, T itself. The sum is taken in pairs of f64s, for its terms cancel.
+# (the US National Weather Service's 50 °F) and a wind V ≥ 4.8 km/h (Environment Canada's limit of calm) at 10 m
+# above the ground; outside them, T itself, so the result steps there: at −10 °C from −10 to −12.8 at 4.8 km/h.
+# The sum is taken in pairs of f64s, for its terms cancel.
 #must_use
 fn pavan_wind_chill(temp_celsius: f64, wind_speed_kmh: f64): f64 {
     if (temp_celsius > 10.0 || wind_speed_kmh < 4.8) { return temp_celsius; }
@@ -52,10 +56,14 @@ fn pavan_wind_chill(temp_celsius: f64, wind_speed_kmh: f64): f64 {
     ah, al = _pavan_dd_mul(ah, al, temp_celsius, 0.0);
     bh, bl = _pavan_dd_add(bh, bl, _PAVAN_WIND_CHILL[0], _PAVAN_WIND_CHILL[1]);
     ah, al = _pavan_dd_add(ah, al, bh, bl);
-    return ah + al;
+    var chill: f64 = ah + al;
+    # Past the f64s, where the pairs give a NaN: V^0.16's coefficient, 0.3965T − 11.37, is negative for every T here.
+    if (chill != chill && temp_celsius == temp_celsius && wind_speed_kmh == wind_speed_kmh) { return -_pavan_inf(); }
+    return chill;
 }
 
 # Appends the wind's JSON, {"velocity":[x,y,z]}, as serde_json writes 1.1.1's WindField.
+#must_use
 fn pavan_wind_field_to_json(w: *PavanWindField, out: *PavanBuf): i64 {
     var before = out.len;
     var e = _pavan_buf_cstr(out, "{\"velocity\":") | _pavan_json_put_f64s(out, w, 3) | _pavan_buf_cstr(out, "}");
@@ -64,6 +72,7 @@ fn pavan_wind_field_to_json(w: *PavanWindField, out: *PavanBuf): i64 {
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_wind_field_from_json(w: *PavanWindField, p, n, err: *PavanError): i64 {
     var read: f64[3];
     var r: PavanJson;

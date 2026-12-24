@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (pinned, as falak's)
+        with:
+          persist-credentials: false   # no step after this one uses git's credentials
 
       - name: Python 3.14
         # scripts/oracle is Python, standard library only.
@@ -40,14 +42,16 @@ jobs:
           WINEDEBUG=-all WINEDLLOVERRIDES='mscoree=;mshtml=' wine wineboot --init
 
       - name: Install Cyrius toolchain
-        # The cyrius.cyml [package].cyrius pin is the single source of truth for the toolchain version: never hardcode it here.
-        # scripts/install.sh of the cyrius repository is the supported entry point.
+        # The cyrius.cyml [package].cyrius pin is the single source of truth for the toolchain version: never hardcode
+        # it here. scripts/install.sh of the cyrius repository is the supported entry point, and it is the one of that
+        # version's tag. It is fetched to a file and then run, so a download that fails stops the job.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Gates

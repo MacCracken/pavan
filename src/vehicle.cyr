@@ -2,7 +2,8 @@
 # parabolic polar C_D = C_D0 + C_L²/(π e A), no stall and no pitching moment.
 
 # A body: its reference area (m²), zero-lift drag coefficient, wing aspect ratio (span²/area; one that is not positive
-# means no finite-span correction), Oswald efficiency and chord (m).
+# means no finite-span correction: a body without a wing still gets 2π sin α, so use pavan_drag for it), Oswald
+# efficiency, and chord (m), which no function here reads: it is for a moment by pavan_compute_aero_force.
 struct PavanAeroBody {
     reference_area: f64;
     cd0: f64;
@@ -40,26 +41,54 @@ fn pavan_aero_body_lift_curve_slope(b: *PavanAeroBody): f64 {
 }
 
 # Puts at `out` the force on the body at a speed (m/s), a geopotential altitude (m) and an angle of attack (rad):
-# C_L = C_Lα sin α, C_D by the polar, and no moment. Returns PAVAN_ERR_NONE.
+# C_L = C_Lα sin α, C_D by the polar, and no moment. It does not stall: the lift goes on growing as sin α. The air is
+# the standard atmosphere's: in other air pass its density altitude, where the standard has that density, not its
+# pressure altitude, or give the density itself to pavan_compute_aero_force. `out` may lie in the body. Returns
+# PAVAN_ERR_NONE.
 fn pavan_aero_body_compute_forces(out: *PavanAeroForce, b: *PavanAeroBody, velocity: f64, altitude: f64,
   angle_of_attack_rad: f64): i64 {
     var rho: f64 = pavan_standard_density(altitude);
     var s: f64 = _pavan_sin(angle_of_attack_rad);
-    var cl: f64 = pavan_aero_body_lift_curve_slope(b) * s;
+    var slope: f64 = pavan_aero_body_lift_curve_slope(b);
+    var cl: f64 = slope * s;
     var cd: f64 = pavan_drag_coefficient(b.cd0, cl, b.aspect_ratio, b.oswald_efficiency);
-    var qs: f64 = pavan_dynamic_pressure(rho, velocity) * b.reference_area;
-    out.lift = qs * cl;
-    out.drag = qs * cd;
+    var q: f64 = pavan_dynamic_pressure(rho, velocity);
+    var qs: f64 = q * b.reference_area;
+    var lift: f64 = qs * cl;
+    var drag: f64 = qs * cd;
+    if ((_pavan_is_normal(rho) & _pavan_is_normal(q) & _pavan_is_normal(qs) & _pavan_is_normal(cl)
+        & _pavan_is_normal(cd)) == 0) {
+        # The same by pairs: q S, C_L and C_D = C_D0 + C_L²/(π e A), whose second term a NaN stays in.
+        var m, e = _pavan_density_parts(altitude);
+        m, e = _pavan_times(m, e - 1, velocity);
+        m, e = _pavan_times(m, e, velocity);
+        m, e = _pavan_times(m, e, b.reference_area);
+        var lm, le = _pavan_split(slope);
+        lm, le = _pavan_times(lm, le, s);
+        var dm, de = _pavan_split(b.cd0);
+        if (!(b.aspect_ratio <= 0.0 || b.oswald_efficiency <= 0.0)) {
+            var under, ue = _pavan_split(_PAVAN_PI);
+            under, ue = _pavan_times(under, ue, b.oswald_efficiency);
+            under, ue = _pavan_times(under, ue, b.aspect_ratio);
+            dm, de = _pavan_plus(dm, de, lm * lm / under, 2 * le - ue);
+        }
+        lift = _pavan_scaled(m * lm, e + le);
+        drag = _pavan_scaled(m * dm, e + de);
+    }
+    out.lift = lift;                                               # last, for `out` may be the body's own numbers
+    out.drag = drag;
     out.moment = 0.0;
     return PAVAN_ERR_NONE;
 }
 
 # Appends the body's JSON, as serde_json writes 1.1.1's AeroBody.
+#must_use
 fn pavan_aero_body_to_json(b: *PavanAeroBody, out: *PavanBuf): i64 {
     return _pavan_json_put_record(out, b, "reference_area\0cd0\0aspect_ratio\0oswald_efficiency\0chord\0");
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_aero_body_from_json(b: *PavanAeroBody, p, n, err: *PavanError): i64 {
     return _pavan_json_read_record(b, "reference_area\0cd0\0aspect_ratio\0oswald_efficiency\0chord\0", p, n, err);
 }

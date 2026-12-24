@@ -1,22 +1,36 @@
-# pavan.fcyr — numbers of every kind through every function, and damaged JSON through every reader, for
+# pavan.fcyr — every public function with numbers of every kind, and damaged JSON for every reader, for
 # `cyrius fuzz --poison=ab --bounds`.
 #
-# A function is called with infinities, NaNs, zeros, subnormals, the greatest numbers, any bits at all and ordinary
-# values. It has to return, give the same bits when called again, and leave no block behind. A document is read and
-# written back to one that reads the same, or refused with a reason and the record as it was. One in four is read with
-# memory that runs out.
+# A function of numbers is called with infinities, NaNs, zeros, subnormals, the greatest numbers, any bits at all and
+# ordinary values: it has to return, and give the same bits when called again. A function that fills a list or a record
+# is called with memory that runs out, and then twice with all it wants: a refusal is named and leaves what was there,
+# and no call leaves a block behind. A document is read and written back to one that reads the same, or refused with a
+# reason and the record as it was; and each is written with memory that runs out too, whole or not at all.
+#
+# A result with memory in it that nobody wrote shows. The stack that a call will use is filled first, with another byte
+# for the second call than for the first, and `paint` says how much of it. Fresh blocks hold one byte in the first run
+# of --poison=ab and another in the second, and the last number printed is made of every result.
+#
+# Half of what is drawn, or more, is what a program would ask for. `enough` holds that every function which can fail has
+# succeeded LEAST times, and that every one which takes memory was refused it as often: each row of numbers, each job,
+# each part of a simulation, each reader and each writer by itself. `bash scripts/gates.sh fuzz-reach` holds that every
+# public function is called here, but for pavan_log_init, which only a build with -D PAVAN_LOGGING has.
 
 include "tests/truth_code.cyr"
 
 const NUMBERS = 60000;
+const FILLS = 3000;                       # rounds of each kind of filling
+const FLIGHTS = 270;                      # simulations, each made and flown three times
 const DOCUMENTS = 60000;
-const ROOM = 700;
+const LEAST = 100;
+const ROOM = 3000;
 const RECORD = 512;                       # past the size of every record
 
 var state = 0x2545F4914F6CDD1D;
+var seen = 0;
 var bad = 0;
-var read = 0;
-var short_of = 0;
+
+# ── what is drawn ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 # The next pseudo-random 64 bits (xorshift64*).
 fn random(): i64 {
@@ -28,19 +42,6 @@ fn random(): i64 {
 
 fn below(n): i64 {
     return (random() >> 1) % n;
-}
-
-# Counts a broken promise, and says which the first few times.
-fn expect(held, what: cstring, id): i64 {
-    if (held == 1) { return 0; }
-    bad = bad + 1;
-    if (bad <= 10) {
-        print(what, strlen(what));
-        print(" ", 1);
-        print_num(id);
-        println("");
-    }
-    return 0;
 }
 
 # The bits of a number: half the time an ordinary one.
@@ -61,48 +62,803 @@ fn number(): i64 {
     return load64(&x);
 }
 
-# One call of the function `id`, twice.
-fn round_number(id): i64 {
-    var x: i64[11];
-    var first: i64[4];
-    var again: i64[4];
+# A number between two, or one time in 32 any.
+fn some(least: f64, most: f64): f64 {
+    var x: f64 = number();
+    if (below(32) > 0) { x = least + (most - least) * f64_from(below(1048577)) / 1048576.0; }
+    return x;
+}
+
+# A count between two, or one time in 32 one that is no count, or that nothing has room for.
+fn count(least, most): i64 {
+    if (below(32) > 0) { return least + below(most - least + 1); }
+    var k = below(5);
+    if (k < 3) { return k - 1; }
+    if (k == 3) { return TOO_MANY; }
+    return 0x7FFFFFFFFFFFFFFF;
+}
+
+const TOO_MANY = 0x4000000000000000;
+
+# ── what is held ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Counts a broken promise, and says which and whose the first few times.
+fn expect(held, what: cstring, who: cstring, id): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) {
+        print(what, strlen(what));
+        print(": ", 2);
+        print(who, strlen(who));
+        print(" ", 1);
+        print_num(id);
+        println("");
+    }
+    return 0;
+}
+
+# Fills the stack that the next call will use, 32 KB of it, with the byte that fresh blocks hold, or for the second of
+# two calls with the inverse of that. Only a deeply nested document goes further down.
+fn paint(second): i64 {
+    var x[32768];
+    var fill = poison_fill();
+    if (second) { fill = 255 - fill; }
+    memset(&x, fill, 32768);
+    return load8(&x);
+}
+
+# `h` with one word more in it.
+fn mix(h, word): i64 {
+    return (h ^ word) * 0x100000001B3;
+}
+
+# The words of a record of this shape, as `held` reads it.
+fn words_of(shape: cstring): i64 {
+    var p = shape;
+    var n = 0;
+    while (load8(p) != 0) {
+        if (load8(p) == '.') { n = n + 1; } else { n = n + sizeof(PavanBuf) / 8; }
+        p = p + 1;
+    }
+    return n;
+}
+
+# The list at an address.
+#must_use
+fn list_at(at): *PavanBuf {
+    return at;
+}
+
+# `h` with all that the record at `at` holds in it. Its shape is `.` for a word, `"` for a list of bytes, a digit or a
+# letter for a list of elements of so many words (a is 10), and `*` for a list of records of the shape after it.
+fn held(h, at, shape: cstring): i64 {
+    var p = shape;
+    while (load8(p) != 0) {
+        var c = load8(p);
+        p = p + 1;
+        if (c == '.') {
+            h = mix(h, load64(at));
+            at = at + 8;
+            continue;
+        }
+        var b: *PavanBuf = list_at(at);
+        var i = 0;
+        if (c == '*') {
+            while (i < b.len) {
+                h = held(h, b.ptr + 8 * words_of(p) * i, p);
+                i = i + 1;
+            }
+            return mix(h, b.len);
+        }
+        if (c == '"') {
+            while (i < b.len) {
+                h = mix(h, load8(b.ptr + i));
+                i = i + 1;
+            }
+        } else {
+            var words = c - '0';
+            if (c >= 'a') { words = c - 'a' + 10; }
+            while (i < b.len * words) {
+                h = mix(h, load64(b.ptr + 8 * i));
+                i = i + 1;
+            }
+        }
+        h = mix(h, b.len);
+        at = at + sizeof(PavanBuf);
+    }
+    return h;
+}
+
+# ── functions of numbers ────────────────────────────────────────────────────────────────────────────────────────────
+
+# Their numbers, tests/truth_code.cyr's and from 201 on `other`'s, each with the kinds of its arguments, as `usual`
+# knows them. The solvers' rows are not among them: those are filled below.
+var KINDS = "1h 2h 3h 4pv 5t 6vt 7q 8h 9h 10a 11pp 12cnpc 13np 14cpc 15cpc 16qpn 17qpc 18pvpc 19t 20pvpnnnp 21nna 22pb "
+    + "23pb 24b 25b 26va 27nnn 28vbbc 29vbbc 30nv 31vhapcpc 40mg 41mg 42mg 43mg 44rgf 45mg 46mg 47mg 48mg 49mg "
+    + "50mg 51megf 52mcag 53mg 54cg 55sg 56sg 57sg 58sg 59sg 60sg 70bhc 71cb 72vcb 73bh 74vpp 75ccc 76bcv 77bvpp "
+    + "78bvpp 79bvp 80bchv 81bcpvh 90pnc 91pnc 92pccppcc 93c 94pccc 95cnnnp 96bvhpnnnp 100nnnpppnnnq 101vppc "
+    + "102vpbcp 103m 104ttb 105mt 106cqvbb 110ccc 111cccddf 129nnnnnnnnn 133pvhpm 140h 141vn 142cc 143p "
+    + "144b 145pppdd 146npp 147pppaaadddd 148nnnnnnfd 149dddd 150d 152pbdd 153ddnnpnndd 155bvhpnnnp 205dddd 206cccc "
+    + "208d";
+
+# One of them: how often it answered with a number; and for one that says why it refuses, how often there was no memory
+# for that.
+struct Row { id; kinds; many; good; silent; }
+
+var ROWS: i64[600];
+var rows = 0;
+
+#must_use
+fn row_at(k): *Row {
+    return &ROWS + k * sizeof(Row);
+}
+
+# Reads KINDS.
+fn add_rows(): i64 {
+    var p = KINDS;
+    while (load8(p) != 0) {
+        var r: *Row = row_at(rows);
+        r.id = 0;
+        while (load8(p) < 97) {
+            r.id = 10 * r.id + load8(p) - 48;
+            p = p + 1;
+        }
+        r.kinds = p;
+        while (load8(p) > 32) { p = p + 1; }
+        r.many = p - r.kinds;
+        r.good = 0;
+        r.silent = 0;
+        rows = rows + 1;
+        if (load8(p) != 0) { p = p + 1; }
+    }
+    return rows;
+}
+
+# An argument of a kind.
+fn usual(kind): f64 {
+    if (kind == 'a') { return some(-0.3, 0.3); }                   # an angle (rad)
+    if (kind == 'b') { return some(10.0, 1000000.0); }             # a big number: a force, a Reynolds number
+    if (kind == 'c') { return some(0.01, 1.0); }                   # a fraction
+    if (kind == 'd') { return f64_from(below(10)); }               # a digit
+    if (kind == 'e') { return some(0.01, 0.2); }                   # a wedge's angle (rad)
+    if (kind == 'f') { return f64_from(below(2)); }                # a flag
+    if (kind == 'g') { return some(1.02, 3.0); }                   # γ
+    if (kind == 'h') { return some(-1000.0, 80000.0); }            # a height (m)
+    if (kind == 'm') { return some(1.0, 5.0); }                    # a supersonic Mach number
+    if (kind == 'n') { return some(-1.0, 1.0); }                   # a number of either sign
+    if (kind == 'p') { return some(0.1, 10.0); }                   # a positive one
+    if (kind == 'q') { return some(100.0, 100000.0); }             # a pressure (Pa)
+    if (kind == 'r') { return some(1.0, 20.0); }                   # an area ratio
+    if (kind == 's') { return some(0.01, 1.0); }                   # a subsonic Mach number
+    if (kind == 't') { return some(200.0, 350.0); }                # a temperature (K)
+    if (kind == 'v') { return some(1.0, 300.0); }                  # a speed (m/s)
+    var x: f64 = number();
+    return x;
+}
+
+# The functions of numbers that tests/truth_code.cyr has no number for: 4 values at `r`.
+fn other(id, x: *f64, r: *f64): i64 {
+    if (id == 205) {
+        pavan_naca_from_digits(r, f64_to(x[0]), f64_to(x[1]), f64_to(x[2]), f64_to(x[3]));
+        r[3] = f64_from(pavan_naca_is_symmetric(r));
+    }
+    if (id == 206) { return pavan_control_surface_new(r, x[0], x[1], x[2], x[3], 0); }
+    if (id == 208) {
+        var body: PavanAeroBody;
+        if (x[0] < 5.0) {
+            pavan_aero_body_light_aircraft(&body);
+        } else {
+            pavan_aero_body_glider(&body);
+        }
+        memcpy(r, &body, 24);
+        r[3] = pavan_aero_body_lift_curve_slope(&body) + body.oswald_efficiency + body.chord;
+    }
+    return PAVAN_ERR_NONE;
+}
+
+# One of the three sections that have a name.
+fn section_of_name(p: *PavanNacaProfile, k): i64 {
+    if (k < 3) { return pavan_naca0012(p); }
+    if (k < 6) { return pavan_naca2412(p); }
+    return pavan_naca4415(p);
+}
+
+fn call_row(id, x: *f64, r: *f64): i64 {
+    memset(r, 0, 32);
+    if (id > 200) { return other(id, x, r); }
+    return truth_record(id, x, r);
+}
+
+# 1 for a row whose function says why it refuses.
+fn says(id): i64 {
+    return id == 44 || id == 51 || id == 54 || id == 80 || id == 81 || id == 95 || id == 96 || id == 206;
+}
+
+# Such a row, with ERR to say it in.
+fn call_saying(id, x: *f64, r): i64 {
+    var engine: PavanPropulsion;
+    if (id == 44) { return pavan_mach_from_area_ratio(r, x[0], x[1], x[2] != 0.0, &ERR); }
+    if (id == 51) { return pavan_oblique_shock_angle(r, x[0], x[1], x[2], x[3] != 0.0, &ERR); }
+    if (id == 54) { return pavan_mach_from_prandtl_meyer(r, x[0], x[1], &ERR); }
+    if (id == 80) {
+        pavan_propulsion_jet(&engine, x[0], x[1]);
+        return pavan_compute_thrust(r, &engine, 100.0, x[2], &ERR);
+    }
+    if (id == 81) {
+        pavan_propulsion_propeller(&engine, x[0], x[1], x[2]);
+        return pavan_compute_thrust(r, &engine, x[3], x[4], &ERR);
+    }
+    if (id == 95) { return pavan_trim(r, x[0], x[1], x[2], x[3], x[4], &ERR); }
+    if (id == 96) { return pavan_trim_at_speed(r, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], &ERR); }
+    return pavan_control_surface_new(r, x[0], x[1], x[2], x[3], &ERR);
+}
+
+# Such a row, whose code is e, with memory that runs out while it says why, and then with all it wants. The code is the
+# same, and the reason is whole or empty. Returns 1 when it was empty.
+fn give_reason(id, x: *f64, e): i64 {
+    var out[RECORD];
+    var m: *PavanBuf = _pavan_error_msg(&ERR);
+    fl_fail_after(below(1 + below(3)));
+    expect(call_saying(id, x, &out) == e, "another code without memory", "number", id);
+    fl_fail_after(-1);
+    var silent = e != PAVAN_ERR_NONE && m.len == 0;
+    var h = held(0, m, "\"");
+    expect(call_saying(id, x, &out) == e, "another code with a reason", "number", id);
+    if (e != PAVAN_ERR_NONE) {
+        expect(ERR.code == e && m.len > 0, "no reason", "number", id);
+        expect(silent || held(0, m, "\"") == h, "half a reason", "number", id);
+        seen = held(seen, m, "\"");
+    }
+    pavan_error_drop(&ERR);
+    return silent;
+}
+
+# One call of a function, twice.
+fn round_number(): i64 {
+    var row: *Row = row_at(below(rows));
+    var id = row.id;
+    var x: f64[11];
+    var first: f64[4];
+    var again: f64[4];
+    var ordinary = below(2);
     var i = 0;
     while (i < 11) {
         x[i] = number();
+        if (ordinary && i < row.many) { x[i] = usual(load8(row.kinds + i)); }
         i = i + 1;
     }
     if (id == 110) {                                               # a surface's points, and which of them
         var n = 1 + below(40);
-        x[3] = f64_bits(n);
-        x[4] = f64_bits(below(n));
+        x[3] = f64_from(n);
+        x[4] = f64_from(below(n));
     }
-    if (id == 130) {
-        x[6] = f64_bits(below(5));
-        x[7] = f64_bits(below(4));
-    }
-    memset(&first, 0, 32);
-    memset(&again, 0, 32);
     var live = fl_live_count();
-    var e = truth_record(id, &x, &first);
-    if (id != 118 && id != 120 && id != 130) { expect(fl_live_count() == live, "a block is left by", id); }
-    expect(e >= PAVAN_ERR_NONE && e <= PAVAN_ERR_DESERIALIZE, "no code of pavan's from", id);
-    if (id == 118 || id == 119) { return 0; }
-    expect(truth_record(id, &x, &again) == e, "another code the second time from", id);
-    if (e == PAVAN_ERR_NONE) { expect(memeq(&first, &again, 32), "other bits the second time from", id); }
+    paint(0);
+    var e = call_row(id, &x, &first);
+    expect(e >= PAVAN_ERR_NONE && e <= PAVAN_ERR_COMPUTATION, "no code for it", "number", id);
+    paint(1);
+    expect(call_row(id, &x, &again) == e, "another code the second time", "number", id);
+    if (says(id)) { row.silent = row.silent + give_reason(id, &x, e); }
+    expect(fl_live_count() == live, "a block is left", "number", id);
+    if (e != PAVAN_ERR_NONE) { return 0; }
+    expect(memeq(&first, &again, 32), "other bits the second time", "number", id);
+    seen = held(seen, &first, "....");
+    if (_pavan_is_finite(first[0])) { row.good = row.good + 1; }
     return 0;
 }
 
-# The bits of the f64 of an integer.
-fn f64_bits(n): i64 {
-    var x: f64 = f64_from(n);
-    return load64(&x);
+# ── functions that fill something ───────────────────────────────────────────────────────────────────────────────────
+
+# A function that fills something: `call` calls it with what its round has drawn, and returns its code. What it fills is
+# at `at`, of a shape that `held` knows. `keeps` is 1 when a refusal leaves that as it was, `says` when it takes an
+# error, and `blocks` is how many allocations it makes, or a few more.
+struct Job { name; call; at; shape; keeps; says; blocks; good; refused; }
+
+var JOBS: i64[144];
+var jobs = 0;
+
+#must_use
+fn job_at(k): *Job {
+    return &JOBS + k * sizeof(Job);
 }
 
-# The readers: each with its writer, its record's size, and where in it which number of lists are; and a document.
-struct Reader { from; to; size; at; lists; text; }
+fn add_job(name, call, at, shape, keeps, says, blocks): i64 {
+    var j: *Job = job_at(jobs);
+    j.name = name;
+    j.call = call;
+    j.at = at;
+    j.shape = shape;
+    j.keeps = keeps;
+    j.says = says;
+    j.blocks = blocks;
+    j.good = 0;
+    j.refused = 0;
+    jobs = jobs + 1;
+    return 0;
+}
 
-var READERS: i64[144];
+# A function that no job has to itself: how often it answered, and how often it was refused memory, if it `takes` any.
+struct Tally { name; takes; good; refused; }
+
+const NEW = 0;
+const SEED = 1;
+const STEP = 2;
+const RUN = 3;
+const ADD = 4;
+const SET = 5;
+const ADD_F64 = 6;
+const ADD_POINT = 7;
+var TALLIES: i64[32];
+var tallies = 0;
+
+#must_use
+fn tally_at(k): *Tally {
+    return &TALLIES + k * sizeof(Tally);
+}
+
+fn add_tally(name, takes): i64 {
+    var t: *Tally = tally_at(tallies);
+    t.name = name;
+    t.takes = takes;
+    t.good = 0;
+    t.refused = 0;
+    tallies = tallies + 1;
+    return 0;
+}
+
+# Counts the outcome e of function k. Returns e.
+fn tally(k, e): i64 {
+    var t: *Tally = tally_at(k);
+    if (e == PAVAN_ERR_NONE) { t.good = t.good + 1; }
+    if (e == PAVAN_ERR_OUT_OF_MEMORY) { t.refused = t.refused + 1; }
+    return e;
+}
+
+# What the rounds draw: a section and its points, angles, a wing in a stream, a grid, a plate, an error, and settings.
+# WHY is &ERR, or 0 for a caller that does not ask.
+# SECOND is 1 in the second of two calls, for `paint`, and HUNGRY in the one whose memory runs out.
+var ERR = PavanError { 0, 0, 0, 0, 0 };
+var WHY = 0;
+var SECOND = 0;
+var HUNGRY = 0;
+var NACA = PavanNacaProfile { 0.0, 0.0, 0.0 };
+var POINTS = 0;
+var ANGLES: f64[4];
+var MANY = 0;
+var WING = PavanWingGeometry { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0 };
+var SPEED: f64 = 0.0;
+var NX = 0;
+var NY = 0;
+var CHORD: f64 = 0.0;
+var REYNOLDS: f64 = 0.0;
+var SETTINGS: i64[16];
+var SEEDED = 0;
+var STEPS = 0;
+
+# What the jobs fill. SURFACES are the upper and the lower points, and FLIGHT is a simulation's history, a last
+# snapshot, and a number made of its fields. SIM's memory is main's.
+var SURFACES: i64[8];
+var PANELS = PavanBuf { 0, 0, 0, 0 };
+var FLOWS = PavanBuf { 0, 0, 0, 0 };
+var FLOW: i64[8];
+var MESH: i64[12];
+var SECTION: i64[17];
+var LATTICE = PavanBuf { 0, 0, 0, 0 };
+var LIFTS = PavanBuf { 0, 0, 0, 0 };
+var LIFT: i64[12];
+var FIELD: i64[18];
+var LAYER: i64[16];
+var TEXT = PavanBuf { 0, 0, 0, 0 };
+var FLIGHT: i64[12];
+var SIM = 0;
+
+fn call_surface(): i64 {
+    return pavan_naca_surface_coordinates(&NACA, POINTS, &SURFACES, &SURFACES + sizeof(PavanBuf));
+}
+
+fn call_panels(): i64 {
+    return pavan_panels_from_surface(&PANELS, &SURFACES, &SURFACES + sizeof(PavanBuf));
+}
+
+fn call_flows(): i64 {
+    return pavan_panel_solve_multi(&FLOWS, &PANELS, &ANGLES, MANY, WHY);
+}
+
+fn call_flow(): i64 {
+    return pavan_panel_solve(&FLOW, &PANELS, ANGLES[0], WHY);
+}
+
+fn call_mesh(): i64 {
+    return pavan_panel_mesh_from_solution(&MESH, &PANELS, &FLOW);
+}
+
+fn call_profile(): i64 {
+    return pavan_airfoil_profile_from_naca(&SECTION, &NACA, POINTS);
+}
+
+fn call_lattice(): i64 {
+    return pavan_vlm_generate_panels(&LATTICE, &WING);
+}
+
+fn call_lifts(): i64 {
+    return pavan_vlm_solve_multi(&LIFTS, &LATTICE, &WING, &ANGLES, MANY, SPEED, WHY);
+}
+
+fn call_lift(): i64 {
+    return pavan_vlm_solve(&LIFT, &LATTICE, &WING, ANGLES[0], SPEED, WHY);
+}
+
+fn call_field(): i64 {
+    return pavan_flow_field_uniform(&FIELD, NX, NY, ANGLES[0], ANGLES[1], CHORD, ANGLES[2], ANGLES[3]);
+}
+
+fn call_layer(): i64 {
+    return pavan_boundary_layer_flat_plate(&LAYER, CHORD, REYNOLDS, POINTS);
+}
+
+# The text goes behind what is there.
+fn call_message(): i64 {
+    TEXT.len = 3;
+    return pavan_error_display(&ERR, &TEXT);
+}
+
+# Before a part of a simulation: memory runs out in it at one of the first `blocks` allocations if it is the part to
+# fail, and at none if it is not.
+fn feed(part, fails, blocks): i64 {
+    if (part == fails) { return fl_fail_after(below(blocks)); }
+    return fl_fail_after(-1);
+}
+
+# A new simulation, its steps, and all that can be asked of it. When memory runs out, it does in the making or in the
+# run's list of states: a step takes none.
+fn call_flight(): i64 {
+    var fails = -1;
+    if (HUNGRY) { fails = below(2); }
+    pavan_airfoil_cfd_drop(SIM);
+    store64(&FLIGHT + offsetof(PavanBuf, len), 0);
+    feed(0, fails, 24);
+    var e = tally(NEW, pavan_airfoil_cfd_new(SIM, &NACA, &SETTINGS, WHY));
+    if (e != PAVAN_ERR_NONE) {
+        var live = fl_live_count();
+        pavan_airfoil_cfd_drop(SIM);
+        expect(fl_live_count() == live, "a refusal holds memory", "pavan_airfoil_cfd_new", e);
+    }
+    if (e == PAVAN_ERR_NONE && SEEDED) {
+        paint(SECOND);
+        e = tally(SEED, pavan_airfoil_cfd_init_from_panel(SIM, &FLOW, &PANELS, WHY));
+    }
+    fl_fail_after(0);
+    paint(SECOND);
+    if (e == PAVAN_ERR_NONE) { e = tally(STEP, pavan_airfoil_cfd_step(SIM, 0, WHY)); }
+    expect(e != PAVAN_ERR_OUT_OF_MEMORY || fails == 0, "a step asks for memory", "pavan_airfoil_cfd_step", e);
+    feed(1, fails, 1);
+    paint(SECOND);
+    if (e == PAVAN_ERR_NONE) { e = tally(RUN, pavan_airfoil_cfd_run(SIM, STEPS, &FLIGHT, WHY)); }
+    if (e != PAVAN_ERR_NONE) { return e; }
+    var shot = &FLIGHT + sizeof(PavanBuf);
+    paint(SECOND);
+    pavan_airfoil_cfd_snapshot(SIM, shot);
+    var nx, ny = pavan_airfoil_cfd_grid_size(SIM);
+    var vx, vy = pavan_airfoil_cfd_velocity_field(SIM);
+    var p = pavan_airfoil_cfd_pressure_field(SIM);
+    var h = pavan_airfoil_cfd_surface_cell_count(SIM);
+    var i = 0;
+    while (i < nx * ny) {
+        h = mix(mix(mix(h, load64(p + 8 * i)), load64(vx + 8 * i)), load64(vy + 8 * i));
+        i = i + 1;
+    }
+    store64(shot + sizeof(PavanCfdSnapshot), h);
+    return e;
+}
+
+const SURFACE = 0;
+const PROFILE = 5;
+const VLM = 6;
+const PICTURES = 9;
+const MESSAGE = 11;
+const FLYING = 12;
+
+fn add_jobs(): i64 {
+    add_job("pavan_naca_surface_coordinates", &call_surface, &SURFACES, "22", 0, 0, 3);
+    add_job("pavan_panels_from_surface", &call_panels, &PANELS, "b", 1, 0, 2);
+    add_job("pavan_panel_solve_multi", &call_flows, &FLOWS, "*....1", 1, 1, 7);
+    add_job("pavan_panel_solve", &call_flow, &FLOW, "....1", 1, 1, 4);
+    add_job("pavan_panel_mesh_from_solution", &call_mesh, &MESH, "21....", 1, 0, 3);
+    add_job("pavan_airfoil_profile_from_naca", &call_profile, &SECTION, "222\".", 1, 0, 5);
+    add_job("pavan_vlm_generate_panels", &call_lattice, &LATTICE, "r", 0, 0, 2);
+    add_job("pavan_vlm_solve_multi", &call_lifts, &LIFTS, "*....11", 1, 1, 11);
+    add_job("pavan_vlm_solve", &call_lift, &LIFT, "....11", 1, 1, 5);
+    add_job("pavan_flow_field_uniform", &call_field, &FIELD, "21\"......", 0, 0, 4);
+    add_job("pavan_boundary_layer_flat_plate", &call_layer, &LAYER, "1111", 1, 0, 5);
+    add_job("pavan_error_display", &call_message, &TEXT, "\"", 1, 0, 2);
+    add_job("pavan_airfoil_cfd_new, _step or _run", &call_flight, &FLIGHT, "7........", 0, 1, 1);
+    add_tally("pavan_airfoil_cfd_new", 1);
+    add_tally("pavan_airfoil_cfd_init_from_panel", 0);
+    add_tally("pavan_airfoil_cfd_step", 0);
+    add_tally("pavan_airfoil_cfd_run", 1);
+    add_tally("pavan_vortex_set_add", 1);
+    add_tally("pavan_error_set", 1);
+    add_tally("pavan_buf_add_f64", 1);
+    add_tally("pavan_buf_add_point", 1);
+    return jobs;
+}
+
+# Calls job j. Its error is the one it returns.
+fn call_job(j: *Job): i64 {
+    if (j.says) { pavan_error_set(&ERR, PAVAN_ERR_NONE, 0, 0); }
+    paint(SECOND);
+    var e = fncall0(j.call);
+    expect(e >= PAVAN_ERR_NONE && e <= PAVAN_ERR_OUT_OF_MEMORY, "no code for it", j.name, e);
+    if (j.says && WHY != 0) { expect(ERR.code == e, "the error has another code", j.name, e); }
+    return e;
+}
+
+# Job k, with memory that runs out and then twice with all it wants. Returns its code.
+fn do_job(k): i64 {
+    var j: *Job = job_at(k);
+    var before = held(0, j.at, j.shape);
+    HUNGRY = 1;
+    fl_fail_after(below(j.blocks));
+    var starved = call_job(j);
+    fl_fail_after(-1);
+    HUNGRY = 0;
+    if (starved == PAVAN_ERR_OUT_OF_MEMORY) {
+        j.refused = j.refused + 1;
+        if (j.keeps) { expect(held(0, j.at, j.shape) == before, "a refusal changes what was there", j.name, 0); }
+    }
+    before = held(0, j.at, j.shape);
+    var e = call_job(j);
+    expect(starved == e || starved == PAVAN_ERR_OUT_OF_MEMORY, "want of memory has another name", j.name, starved);
+    var made = held(0, j.at, j.shape);
+    if (e == PAVAN_ERR_NONE) {
+        j.good = j.good + 1;
+        seen = mix(seen, made);
+    } elif (j.keeps) {
+        expect(made == before, "an error changes what was there", j.name, e);
+    }
+    var live = fl_live_count();
+    SECOND = 1;
+    expect(call_job(j) == e, "another code the second time", j.name, e);
+    SECOND = 0;
+    expect(held(0, j.at, j.shape) == made, "other bits the second time", j.name, e);
+    expect(fl_live_count() == live, "a block is left", j.name, e);
+    return e;
+}
+
+# ── their rounds ────────────────────────────────────────────────────────────────────────────────────────────────────
+# Each draws, does its jobs and drops what they filled.
+
+fn draw_section(): i64 {
+    WHY = 0;
+    if (below(2) == 0) { WHY = &ERR; }
+    var k = below(8);
+    pavan_naca_new(&NACA, some(0.0, 0.06), some(0.1, 0.9), some(0.02, 0.24));
+    if (k == 0) { pavan_naca_from_digits(&NACA, below(7), 1 + below(8), below(3), 1 + below(9)); }
+    if (k == 1) { section_of_name(&NACA, below(9)); }
+    POINTS = count(2, 12);
+    MANY = below(6) - 1;
+    var i = 0;
+    while (i < 4) {
+        ANGLES[i] = some(-0.3, 0.3);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn round_section(): i64 {
+    draw_section();
+    var n = POINTS;                                                # two or three panels first: most sections have more,
+    POINTS = 2;                                                    # and a refusal leaves those
+    call_surface();
+    call_panels();
+    POINTS = n;
+    var k = SURFACE;
+    while (k <= PROFILE) {
+        do_job(k);
+        k = k + 1;
+    }
+    pavan_buf_drop(&SURFACES);
+    pavan_buf_drop(&SURFACES + sizeof(PavanBuf));
+    pavan_buf_drop(&PANELS);
+    pavan_panel_solutions_drop(&FLOWS);
+    pavan_panel_solution_drop(&FLOW);
+    pavan_panel_mesh_drop(&MESH);
+    return pavan_airfoil_profile_drop(&SECTION);
+}
+
+fn round_wing(): i64 {
+    draw_section();
+    if (below(4) == 0) {
+        pavan_wing_rectangular(&WING, some(1.0, 20.0), some(0.5, 3.0), count(1, 3), count(1, 2));
+    } else {
+        pavan_wing_tapered(&WING, some(1.0, 20.0), some(0.5, 3.0), some(0.0, 2.0), count(1, 3), count(1, 2));
+        WING.sweep_le_rad = some(-0.7, 0.7);
+        WING.dihedral_rad = some(-0.3, 0.3);
+        WING.twist_tip_rad = some(-0.1, 0.1);
+    }
+    SPEED = some(1.0, 100.0);
+    var area: f64 = pavan_wing_reference_area(&WING);
+    var aspect: f64 = pavan_wing_aspect_ratio(&WING);
+    seen = mix(mix(mix(seen, load64(&area)), load64(&aspect)), pavan_wing_total_panels(&WING));
+    do_job(VLM);
+    if (LATTICE.len > 0) {
+        var p: *PavanVlmPanel = pavan_vlm_panel_at(&LATTICE, below(LATTICE.len));
+        area = p.area;
+        seen = mix(seen, load64(&area));
+    }
+    if (below(32) == 0) { WING.n_chord = WING.n_chord + 1; }       # not the wing of the lattice
+    do_job(VLM + 1);
+    do_job(VLM + 2);
+    pavan_buf_drop(&LATTICE);
+    pavan_vlm_solutions_drop(&LIFTS);
+    return pavan_vlm_solution_drop(&LIFT);
+}
+
+fn round_pictures(): i64 {
+    draw_section();
+    NX = count(1, 6);
+    NY = count(1, 5);
+    CHORD = some(0.1, 3.0);
+    REYNOLDS = some(1.0, 5000000.0);
+    do_job(PICTURES);
+    do_job(PICTURES + 1);
+    pavan_flow_field_drop(&FIELD);
+    return pavan_boundary_layer_drop(&LAYER);
+}
+
+# An error with some bytes for its message, or none, displayed behind other text.
+fn round_message(): i64 {
+    var said: i64[8];
+    var i = 0;
+    while (i < 8) {
+        said[i] = random();
+        i = i + 1;
+    }
+    var code = below(10) - 1;
+    var name = pavan_error_name(code);
+    seen = mix(mix(seen, load8(name)), strlen(name));
+    var n = below(65);
+    var m: *PavanBuf = _pavan_error_msg(&ERR);
+    name = "pavan_error_set";
+    fl_fail_after(below(2));
+    expect(pavan_error_set(&ERR, code, &said, n) == code, "not the code it was given", name, code);
+    fl_fail_after(-1);
+    if (n > 0 && m.len == 0) {
+        tally(SET, PAVAN_ERR_OUT_OF_MEMORY);
+        expect(pavan_error_set(&ERR, code, &said, n) == code, "not the code it was given", name, code);
+    }
+    expect(ERR.code == code && m.len == n && memeq(m.ptr, &said, n) == 1, "not what it was given", name, code);
+    tally(SET, PAVAN_ERR_NONE);
+    expect(_pavan_buf_cstr(&TEXT, "...") == PAVAN_ERR_NONE, "no text", "", 0);
+    do_job(MESSAGE);
+    return pavan_buf_drop(&TEXT);
+}
+
+# A set that grows a filament at a time, by new ones and by copies of its own.
+fn round_vortices(): i64 {
+    var set: PavanVortexSet;
+    var new: PavanVortexFilament;
+    var want: PavanVortexFilament;
+    var name = "pavan_vortex_set_add";
+    pavan_vortex_set_init(&set);
+    var n = below(40);
+    var i = 0;
+    while (i < n) {
+        var from = &new;
+        var k = 0;
+        while (k < sizeof(PavanVortexFilament) / 8) {
+            store64(from + 8 * k, number());
+            k = k + 1;
+        }
+        if (i > 0 && below(2) == 0) { from = pavan_vortex_filament_at(&set, below(i)); }
+        memcpy(&want, from, sizeof(PavanVortexFilament));
+        fl_fail_after(0);
+        var e = tally(ADD, pavan_vortex_set_add(&set, from));
+        fl_fail_after(-1);
+        if (e != PAVAN_ERR_NONE) {
+            expect(e == PAVAN_ERR_OUT_OF_MEMORY && set.filaments.len == i, "a refusal changes what was there", name, e);
+            e = tally(ADD, pavan_vortex_set_add(&set, from));
+        }
+        expect(e == PAVAN_ERR_NONE && set.filaments.len == i + 1, "not added", name, e);
+        var last = pavan_vortex_filament_at(&set, i);
+        expect(memeq(last, &want, sizeof(PavanVortexFilament)), "not the filament it was given", name, i);
+        i = i + 1;
+    }
+    seen = held(seen, &set, "7");
+    return pavan_vortex_set_drop(&set);
+}
+
+# Adds a number to `list`, or a point.
+fn add_element(k, list: *PavanBuf, x: *f64): i64 {
+    if (k == ADD_F64) { return pavan_buf_add_f64(list, x[0]); }
+    return pavan_buf_add_point(list, x[0], x[1]);
+}
+
+# A list of numbers or of points that grows an element at a time.
+fn round_list(): i64 {
+    var list: PavanBuf;
+    var want: f64[40];
+    pavan_buf_init(&list, 0);
+    var k = ADD_F64 + below(2);
+    var size = 8 * (k - ADD_F64 + 1);
+    var name = tally_at(k).name;
+    var n = below(20);
+    var i = 0;
+    while (i < n) {
+        var x = &want + size * i;
+        store64(x, number());
+        if (k == ADD_POINT) { store64(x + 8, number()); }
+        fl_fail_after(0);
+        var e = tally(k, add_element(k, &list, x));
+        fl_fail_after(-1);
+        if (e != PAVAN_ERR_NONE) {
+            expect(e == PAVAN_ERR_OUT_OF_MEMORY && list.len == i, "a refusal changes what was there", name, e);
+            e = tally(k, add_element(k, &list, x));
+        }
+        expect(e == PAVAN_ERR_NONE && list.len == i + 1, "not added", name, e);
+        i = i + 1;
+    }
+    expect(memeq(list.ptr, &want, size * n) == 1, "not what it was given", name, n);
+    return pavan_buf_drop(&list);
+}
+
+# A few steps on a small grid. Whatever the section, the stream and the timestep, a simulation that is made and goes on
+# has finite numbers in every state.
+fn round_flight(): i64 {
+    draw_section();
+    var c: *PavanAirfoilCfdConfig = &SETTINGS;
+    pavan_airfoil_cfd_config_default_for(c, some(1.0, 100.0), some(0.0, 15000.0));
+    c.grid_nx = count(20, 30);
+    c.grid_ny = count(10, 16);
+    c.domain_width = some(1.0, 10.0);
+    c.domain_height = some(1.0, 5.0);
+    if (below(4) == 0) { c.dt = some(0.0, 0.001); }
+    c.angle_of_attack_rad = ANGLES[1];
+    c.pressure_iterations = below(40);
+    c.use_multigrid = below(4) > 0;
+    c.surface_points = count(3, 40);
+    STEPS = count(1, 2);
+    call_surface();
+    call_panels();
+    SEEDED = call_flow() == PAVAN_ERR_NONE && below(2);
+    var e = do_job(FLYING);
+    var shot: *PavanCfdSnapshot = &FLIGHT + sizeof(PavanBuf);
+    if (e == PAVAN_ERR_NONE) {
+        expect(_pavan_is_finite(shot.time) && _pavan_is_finite(shot.cl) && _pavan_is_finite(shot.cd)
+          && _pavan_is_finite(shot.cm) && _pavan_is_finite(shot.max_speed) && _pavan_is_finite(shot.kinetic_energy),
+          "a success that is not a number", job_at(FLYING).name, 0);
+    }
+    pavan_airfoil_cfd_drop(SIM);
+    pavan_buf_drop(&FLIGHT);
+    pavan_buf_drop(&SURFACES);
+    pavan_buf_drop(&SURFACES + sizeof(PavanBuf));
+    pavan_buf_drop(&PANELS);
+    return pavan_panel_solution_drop(&FLOW);
+}
+
+# `times` rounds of one kind.
+fn rounds(round, times, what: cstring): i64 {
+    var k = 0;
+    while (k < times) {
+        var live = fl_live_count();
+        fncall0(round);
+        pavan_error_drop(&ERR);
+        expect(fl_live_count() == live, "a block is left behind", what, k);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# ── readers of JSON ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A reader: its writer, its record's size, and where in it which number of lists are; a document; how often it read one,
+# and how often it and the writer were refused memory.
+struct Reader { from; to; size; at; lists; text; good; refused; unwritten; }
+
+var READERS: i64[216];
 var readers = 0;
+var read = 0;
+var short_of = 0;
 
 #must_use
 fn reader(k): *Reader {
@@ -117,6 +873,9 @@ fn add(from, to, size, at, lists, text): i64 {
     r.at = at;
     r.lists = lists;
     r.text = text;
+    r.good = 0;
+    r.refused = 0;
+    r.unwritten = 0;
     readers = readers + 1;
     return 0;
 }
@@ -126,7 +885,7 @@ fn add_all(): i64 {
       "{\"max_camber\":0.02,\"camber_position\":0.4,\"max_thickness\":0.12}");
     add(&pavan_aero_force_from_json, &pavan_aero_force_to_json, sizeof(PavanAeroForce), 0, 0, "[30625.0,5e-324,-0.0]");
     add(&pavan_wind_field_from_json, &pavan_wind_field_to_json, sizeof(PavanWindField), 0, 0,
-      "{\"velocity\":[13.163737421858904,1e999,0]}");
+      "{\"velocity\":[13.163737421858904,1e308,0]}");
     add(&pavan_aero_body_from_json, &pavan_aero_body_to_json, sizeof(PavanAeroBody), 0, 0,
       "{\"reference_area\":16.2,\"cd0\":0.027,\"aspect_ratio\":7.5,\"oswald_efficiency\":0.8,\"chord\":1.5}");
     add(&pavan_propulsion_from_json, &pavan_propulsion_to_json, sizeof(PavanPropulsion), 0, 0,
@@ -174,8 +933,8 @@ fn add_all(): i64 {
     return 0;
 }
 
-# Fills `buf` with an input for `r`: its document under up to four edits, or one time in eight random bytes. Returns
-# its length.
+# Fills `buf` with an input for `r`: its document under up to four edits, or one time in eight random bytes. One object
+# in sixteen gets a field that no type has, a list of 700 numbers, whose tree takes several blocks. Returns its length.
 fn document(buf, r: *Reader): i64 {
     var n = 0;
     if (below(8) == 0) {
@@ -187,8 +946,20 @@ fn document(buf, r: *Reader): i64 {
         }
         return n;
     }
-    n = strlen(r.text);
-    memcpy(buf, r.text, n);
+    var text = r.text;
+    if (load8(text) == '{' && below(16) == 0) {
+        memcpy(buf, "{\"_\":[0", 7);
+        n = 7;
+        while (n < 1407) {
+            memcpy(buf + n, ",0", 2);
+            n = n + 2;
+        }
+        memcpy(buf + n, "],", 2);
+        n = n + 2;
+        text = text + 1;
+    }
+    memcpy(buf + n, text, strlen(text));
+    n = n + strlen(text);
     var edits = below(5);
     while (edits > 0) {
         var at = below(n + 1);
@@ -211,6 +982,25 @@ fn document(buf, r: *Reader): i64 {
     return n;
 }
 
+# Writes the record behind other text with memory that runs out: `whole`, what the writer makes of it, or nothing.
+fn write_short(k, record, whole: *PavanBuf): i64 {
+    var r: *Reader = reader(k);
+    var text: PavanBuf;
+    pavan_buf_init(&text, 0);
+    expect(_pavan_buf_cstr(&text, "...") == PAVAN_ERR_NONE, "no text", "", 0);
+    fl_fail_after(below(4));
+    var e = fncall2(r.to, record, &text);
+    fl_fail_after(-1);
+    if (e == PAVAN_ERR_NONE) {
+        expect(text.len == 3 + whole.len && memeq(text.ptr + 3, whole.ptr, whole.len) == 1, "other bytes", "writer", k);
+    } else {
+        r.unwritten = r.unwritten + 1;
+        expect(e == PAVAN_ERR_OUT_OF_MEMORY && text.len == 3, "a refusal changes what was there", "writer", k);
+    }
+    expect(memeq(text.ptr, "...", 3) == 1, "the text before it is not what it was", "writer", k);
+    return pavan_buf_drop(&text);
+}
+
 # One document: read, written, read again and written again.
 fn round_document(k): i64 {
     var r: *Reader = reader(k);
@@ -221,8 +1011,8 @@ fn round_document(k): i64 {
     var first: PavanBuf;
     var second: PavanBuf;
     var n = document(&buf, r);
-    var starve = -1;
-    if (below(4) == 0) { starve = below(12); }
+    var starve = -1;                                               # most readers want one block or two
+    if (below(4) == 0) { starve = below(1 + below(12)); }
     var live = fl_live_count();
     pavan_error_init(&err, 0);
     pavan_buf_init(&first, 0);
@@ -230,35 +1020,43 @@ fn round_document(k): i64 {
     memset(&record, 0, RECORD);                                    # empty lists, and marked where there are none
     if (r.lists == 0) { memset(&record, 7, RECORD); }
     memcpy(&before, &record, RECORD);
+    paint(0);
     if (starve >= 0) { fl_fail_after(starve); }
     var e = fncall4(r.from, &record, &buf, n, &err);
     fl_fail_after(-1);
-    expect(memeq(&record + r.size, &before + r.size, RECORD - r.size), "bytes past the record are written by", k);
+    expect(memeq(&record + r.size, &before + r.size, RECORD - r.size), "bytes past the record", "reader", k);
     if (e == PAVAN_ERR_NONE) {
         read = read + 1;
-        expect(fncall2(r.to, &record, &first) == PAVAN_ERR_NONE, "a value is not written by", k);
-        _pavan_lists_drop(&record + r.at, r.lists);
-        # What is written has null for a number past the finite ones, and that is not read.
+        r.good = r.good + 1;
+        paint(0);
+        expect(fncall2(r.to, &record, &first) == PAVAN_ERR_NONE, "a value is not written", "reader", k);
+        seen = held(seen, &first, "\"");
+        write_short(k, &record, &first);
+        # What is written has null for a number past the finite ones, and that is not read. Reading into a record frees
+        # what it held.
+        paint(1);
         if (fncall4(r.from, &record, first.ptr, first.len, 0) == PAVAN_ERR_NONE) {
+            paint(1);
             fncall2(r.to, &record, &second);
-            expect(first.len == second.len && memeq(first.ptr, second.ptr, first.len) == 1, "other bytes by", k);
-            _pavan_lists_drop(&record + r.at, r.lists);
+            expect(first.len == second.len && memeq(first.ptr, second.ptr, first.len) == 1, "other bytes", "reader", k);
         } else {
-            expect(has_null(&first), "what is written is not read by", k);
+            expect(has_null(&first), "what is written is not read", "reader", k);
         }
+        _pavan_lists_drop(&record + r.at, r.lists);
     } else {
-        expect(memeq(&record, &before, r.size), "a refused record is changed by", k);
+        expect(memeq(&record, &before, r.size), "a refusal changes what was there", "reader", k);
         if (starve >= 0 && e == PAVAN_ERR_OUT_OF_MEMORY) {
             short_of = short_of + 1;
+            r.refused = r.refused + 1;
         } else {
-            expect(e == PAVAN_ERR_DESERIALIZE && err.code == e, "another refusal by", k);
-            expect(starve >= 0 || err.msg.len > 0, "no reason by", k);
+            expect(e == PAVAN_ERR_DESERIALIZE && err.code == e, "no code for it", "reader", k);
+            expect(starve >= 0 || err.msg.len > 0, "no reason", "reader", k);
         }
     }
     pavan_error_drop(&err);
     pavan_buf_drop(&first);
     pavan_buf_drop(&second);
-    expect(fl_live_count() == live, "a block is left behind by", k);
+    expect(fl_live_count() == live, "a block is left behind", "reader", k);
     return 0;
 }
 
@@ -272,24 +1070,73 @@ fn has_null(b: *PavanBuf): i64 {
     return 0;
 }
 
+# Every function has succeeded often enough, and was refused memory often enough, for the rounds to say something.
+fn enough(): i64 {
+    var seldom = "it succeeds too seldom";
+    var fed = "it is refused memory too seldom";
+    var k = 0;
+    while (k < rows) {
+        var row: *Row = row_at(k);
+        expect(row.good >= LEAST, seldom, "number", row.id);
+        if (says(row.id)) { expect(row.silent >= LEAST, fed, "number", row.id); }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < jobs) {
+        var j: *Job = job_at(k);
+        expect(j.good >= LEAST, seldom, j.name, j.good);
+        expect(j.refused >= LEAST, fed, j.name, j.refused);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < tallies) {
+        var t: *Tally = tally_at(k);
+        expect(t.good >= LEAST, seldom, t.name, t.good);
+        if (t.takes) { expect(t.refused >= LEAST, fed, t.name, t.refused); }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < readers) {
+        var r: *Reader = reader(k);
+        expect(r.good >= LEAST, seldom, "reader", k);
+        expect(r.refused >= LEAST, fed, "reader", k);
+        expect(r.unwritten >= LEAST, fed, "writer", k);
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     fl_poison_enable();
+    SIM = alloc(sizeof(PavanAirfoilCfd));
+    memset(SIM, 0, sizeof(PavanAirfoilCfd));                       # it holds nothing
+    add_rows();
+    add_jobs();
     add_all();
     var k = 0;
     while (k < NUMBERS) {
-        round_number(1 + below(133));
+        round_number();
         k = k + 1;
     }
+    rounds(&round_section, FILLS, "a section's round");
+    rounds(&round_wing, FILLS, "a wing's round");
+    rounds(&round_pictures, FILLS, "the pictures' round");
+    rounds(&round_message, FILLS, "a message's round");
+    rounds(&round_vortices, FILLS, "a vortex set's round");
+    rounds(&round_list, FILLS, "a list's round");
+    rounds(&round_flight, FLIGHTS, "a simulation's round");
     k = 0;
     while (k < DOCUMENTS) {
         round_document(k % readers);
         k = k + 1;
     }
-    expect(read > DOCUMENTS / 10 && short_of > DOCUMENTS / 200, "not every way through was taken", 0);
-    expect(fl_poison_violations() == 0, "something was written outside a block or after its free", 0);
+    enough();
+    expect(poison_sweep() == 0 && fl_poison_violations() == 0, "written outside a block, or after its free", "", 0);
     print_num(NUMBERS);
     print(" calls, ", 8);
+    print_num(6 * FILLS + FLIGHTS);
+    print(" rounds, ", 9);
     print_num(DOCUMENTS);
     print(" documents, ", 12);
     print_num(read);
@@ -297,7 +1144,9 @@ fn main(): i64 {
     print_num(short_of);
     print(" out of memory; ", 16);
     print_num(bad);
-    println(" promises broken");
+    print(" promises broken; ", 18);
+    print_num(seen);
+    println("");
     return bad > 0;
 }
 

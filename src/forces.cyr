@@ -1,20 +1,21 @@
 # forces.cyr — aerodynamic forces, the Reynolds number and air's viscosity (forces.rs).
 
-# The aerodynamic force on a body: lift and drag (N), and the pitching moment (N·m).
+# The aerodynamic force on a body: lift, across the relative wind, and drag, along it (N), and the pitching moment
+# (N·m), nose up positive.
 struct PavanAeroForce { lift: f64; drag: f64; moment: f64; }
 
 # Lift L = q S C_L (N).
 #must_use
 #pure
 fn pavan_lift(dynamic_pressure: f64, reference_area: f64, cl: f64): f64 {
-    return dynamic_pressure * reference_area * cl;
+    return _pavan_product(dynamic_pressure, reference_area, cl, 1.0, 1.0, 1.0, 1.0);
 }
 
 # Drag D = q S C_D (N).
 #must_use
 #pure
 fn pavan_drag(dynamic_pressure: f64, reference_area: f64, cd: f64): f64 {
-    return dynamic_pressure * reference_area * cd;
+    return _pavan_product(dynamic_pressure, reference_area, cd, 1.0, 1.0, 1.0, 1.0);
 }
 
 # Reynolds number ρVL/μ, in kg/m³, m/s, m and Pa·s; 0 for a viscosity that is not positive.
@@ -22,11 +23,12 @@ fn pavan_drag(dynamic_pressure: f64, reference_area: f64, cd: f64): f64 {
 #pure
 fn pavan_reynolds_number(density: f64, velocity: f64, length: f64, dynamic_viscosity: f64): f64 {
     if (dynamic_viscosity <= 0.0) { return 0.0; }
-    return density * velocity * length / dynamic_viscosity;
+    return _pavan_product(density, velocity, length, 1.0, dynamic_viscosity, 1.0, 1.0);
 }
 
 # Dynamic viscosity of air (Pa·s) at a temperature (K), by Sutherland's law as US76 eq. 51 has it: βT^(3/2)/(T + S),
-# β = 1.458e-6 kg/(s·m·K^½) and S = 110.4 K. A temperature that is not positive gives the value at 273.15 K.
+# β = 1.458e-6 kg/(s·m·K^½) and S = 110.4 K. A temperature that is not positive gives the value at the ice point,
+# 273.15 K: pavan's convention.
 #must_use
 #pure
 fn pavan_air_dynamic_viscosity(temperature_k: f64): f64 {
@@ -39,10 +41,24 @@ fn pavan_air_dynamic_viscosity(temperature_k: f64): f64 {
 # q S C_L, q S C_D and q S c C_m. Returns PAVAN_ERR_NONE.
 fn pavan_compute_aero_force(out: *PavanAeroForce, density: f64, velocity: f64, reference_area: f64, cl: f64, cd: f64,
   cm: f64, chord: f64): i64 {
-    var qs: f64 = pavan_dynamic_pressure(density, velocity) * reference_area;
+    var q: f64 = pavan_dynamic_pressure(density, velocity);
+    var qs: f64 = q * reference_area;
+    var qsc: f64 = qs * chord;
     out.lift = qs * cl;
     out.drag = qs * cd;
-    out.moment = qs * chord * cm;
+    out.moment = qsc * cm;
+    if (_pavan_is_normal(q) & _pavan_is_normal(qs) & _pavan_is_normal(qsc)) { return PAVAN_ERR_NONE; }
+    var m, e = _pavan_split(density);
+    m, e = _pavan_times(m, e - 1, velocity);
+    m, e = _pavan_times(m, e, velocity);
+    m, e = _pavan_times(m, e, reference_area);
+    var lm, le = _pavan_times(m, e, cl);
+    var dm, de = _pavan_times(m, e, cd);
+    m, e = _pavan_times(m, e, chord);
+    m, e = _pavan_times(m, e, cm);
+    out.lift = _pavan_scaled(lm, le);
+    out.drag = _pavan_scaled(dm, de);
+    out.moment = _pavan_scaled(m, e);
     return PAVAN_ERR_NONE;
 }
 
@@ -57,11 +73,13 @@ fn pavan_body_to_wind(cn: f64, ca: f64, alpha_rad: f64): (f64, f64) {
 }
 
 # Appends the force's JSON, as serde_json writes 1.1.1's AeroForce.
+#must_use
 fn pavan_aero_force_to_json(f: *PavanAeroForce, out: *PavanBuf): i64 {
     return _pavan_json_put_record(out, f, "lift\0drag\0moment\0");
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_aero_force_from_json(f: *PavanAeroForce, p, n, err: *PavanError): i64 {
     return _pavan_json_read_record(f, "lift\0drag\0moment\0", p, n, err);
 }

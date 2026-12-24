@@ -1,14 +1,12 @@
 """Real numbers for the accuracy gate: MPFR through ctypes, with Python's operators (ADR 002).
 
-A Real takes an int, a float (exactly), a Fraction, a decimal text or another Real. Each operation is rounded once at PREC bits, so a
-chain of a few thousand keeps all but some 16 bits right: the truth's own error is far below the last bit of a binary64 result. (Taken from
-brahmanda 2.1.0's scripts/oracle/truth/real.py.)
+A Real takes an int, a float (exactly), a decimal text or another Real. Each operation is rounded once at PREC bits, so a chain of a few
+thousand keeps all but some 16 bits right: the truth's own error is far below the last bit of a binary64 result. (From brahmanda 2.1.0's
+scripts/oracle/truth/real.py, less what pavan does not use, and with comparisons that a NaN on either side fails.)
 """
 import contextlib
 import ctypes
 import ctypes.util
-import math
-from fractions import Fraction
 
 _m = ctypes.CDLL(ctypes.util.find_library("mpfr") or "libmpfr.so.6")
 _T = ctypes.c_byte * 32
@@ -27,17 +25,26 @@ _set_d = _f("mpfr_set_d", _P, ctypes.c_double, ctypes.c_int)
 _set_str = _f("mpfr_set_str", _P, ctypes.c_char_p, ctypes.c_int, ctypes.c_int)
 _set = _f("mpfr_set", _P, _P, ctypes.c_int)
 _get_d = _f("mpfr_get_d", _P, ctypes.c_int, res=ctypes.c_double)
-_cmp = _f("mpfr_cmp", _P, _P)
-_nan = _f("mpfr_nan_p", _P)
+_number = _f("mpfr_number_p", _P)
 _BIN = {k: _f(f"mpfr_{k}", _P, _P, _P, ctypes.c_int) for k in ("add", "sub", "mul", "div", "atan2", "hypot", "pow")}
-_UN = {k: _f(f"mpfr_{k}", _P, _P, ctypes.c_int) for k in ("neg", "abs", "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan",
-                                                          "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "expm1", "log",
-                                                          "log1p", "log10")}
+_UN = {k: _f(f"mpfr_{k}", _P, _P, ctypes.c_int) for k in ("neg", "abs", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan",
+                                                          "atanh", "exp", "expm1", "log", "log1p", "log10")}
 _floor = _f("mpfr_floor", _P, _P)
 _get_str = _f("mpfr_get_str", ctypes.c_char_p, ctypes.POINTER(ctypes.c_long), ctypes.c_int, ctypes.c_size_t, _P, ctypes.c_int,
               res=ctypes.c_void_p)
 _free_str = _f("mpfr_free_str", ctypes.c_void_p, res=None)
 _const_pi = _f("mpfr_const_pi", _P, ctypes.c_int)
+
+
+def _is(name):
+    """A comparison, False when either side is a NaN."""
+    holds = _f(f"mpfr_{name}_p", _P, _P)
+
+    def compare(self, o):
+        if type(o) is not Real:
+            o = Real(o)                      # named, so that its limbs outlive the call
+        return bool(holds(self.v, o.v))
+    return compare
 
 
 _free = {}                      # precision → numbers no longer used, to be written over: most of an operation was allocating
@@ -62,9 +69,6 @@ class Real:
         elif isinstance(x, int):
             if _set_str(self.v, str(x).encode(), 10, 0):
                 raise ValueError(x)
-        elif isinstance(x, Fraction):
-            n, d = Real(x.numerator), Real(x.denominator)
-            _BIN["div"](self.v, n.v, d.v, 0)
         elif isinstance(x, str):
             if _set_str(self.v, x.encode(), 10, 0):
                 raise ValueError(x)
@@ -116,33 +120,15 @@ class Real:
             base, n = base * base, n >> 1
         return out
 
-    def _c(self, o):
-        if type(o) is not Real:
-            o = Real(o)                      # named, so that its limbs outlive the call
-        return _cmp(self.v, o.v)
-
-    def __lt__(self, o):
-        return self._c(o) < 0 and not self.is_nan()
-
-    def __le__(self, o):
-        return self._c(o) <= 0 and not self.is_nan()
-
-    def __gt__(self, o):
-        return self._c(o) > 0 and not self.is_nan()
-
-    def __ge__(self, o):
-        return self._c(o) >= 0 and not self.is_nan()
-
-    def __eq__(self, o):
-        return self._c(o) == 0 and not self.is_nan()
-
+    __lt__, __le__, __gt__, __ge__, __eq__ = (_is(k) for k in ("less", "lessequal", "greater", "greaterequal", "equal"))
     __hash__ = None
 
     def __float__(self):
         return _get_d(self.v, 0)
 
-    def is_nan(self):
-        return bool(_nan(self.v))
+    def is_finite(self):
+        """Neither a NaN nor an infinity."""
+        return bool(_number(self.v))
 
     def text(self):
         """A decimal text that reads back as this number at PREC bits (MPFR's shortest such)."""
@@ -177,9 +163,9 @@ def _un(name, a):
     return r
 
 
-sqrt, cbrt, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, exp, expm1, log, log1p, log10 = (
-    (lambda a, name=name: _un(name, a)) for name in ("sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
-                                                     "tanh", "asinh", "acosh", "atanh", "exp", "expm1", "log", "log1p", "log10"))
+sqrt, sin, cos, tan, asin, acos, atan, atanh, exp, expm1, log, log1p, log10 = (
+    (lambda a, name=name: _un(name, a)) for name in ("sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atanh", "exp", "expm1", "log",
+                                                     "log1p", "log10"))
 
 
 def atan2(y, x):
@@ -188,10 +174,6 @@ def atan2(y, x):
 
 def hypot(a, b):
     return _bin("hypot", a, b)
-
-
-def power(a, b):
-    return _bin("pow", a, b)
 
 
 def floor(a):
@@ -223,40 +205,21 @@ def cross(a, b):
     return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
 
-def ulp(x):
-    """The spacing of binary64 at a float's magnitude."""
-    return math.ulp(x) if math.isfinite(x) else math.inf
-
-
-def newton(f, df, x, limit=200):
-    """The root of f beside x: Newton's steps until they are below 2^-(PREC − 24) of x, or stop shrinking once below
-    2^-(PREC · 2/3) of it, where f's own rounding is all that is left."""
-    tiny, small = Real(Fraction(1, 2 ** (PREC - 24))), Real(Fraction(1, 2 ** (2 * PREC // 3)))
-    last = None
-    for _ in range(limit):
-        step = f(x) / df(x)
-        x = x - step
-        if step.is_nan():
-            raise ArithmeticError("newton: not a number")
-        size, scale = abs(step), abs(x) + tiny
-        if size <= tiny * scale or (last is not None and size >= last and size <= small * scale):
-            return x
-        last = size
-    raise ArithmeticError("newton: no convergence")
-
-
-def bisect(f, lo, hi, steps=64):
-    """Narrows [lo, hi], f(lo) and f(hi) of opposite signs, by 2^-steps."""
-    up = f(hi) > 0
-    if (f(lo) > 0) == up:
+def bisect(f, lo, hi, bits=64):
+    """The root of f in [lo, hi], where f changes sign, to 2^-bits of itself: by halves, however near 0 it is."""
+    first, last = f(lo), f(hi)
+    up, small = last > 0, 1 / Real(2) ** bits
+    if (first > 0) == up or first != first or last != last:
         raise ArithmeticError("bisect: no sign change")
-    for _ in range(steps):
+    for _ in range(5000):
         mid = (lo + hi) / 2
+        if hi - lo <= abs(mid) * small:
+            return mid
         if (f(mid) > 0) == up:
             hi = mid
         else:
             lo = mid
-    return (lo + hi) / 2
+    raise ArithmeticError("bisect: the root is 0")
 
 
 @contextlib.contextmanager

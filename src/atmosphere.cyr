@@ -1,30 +1,51 @@
 # atmosphere.cyr — the ISA / U.S. Standard Atmosphere 1976, and what follows from its state (atmosphere.rs).
 #
-# Every altitude is a geopotential one in metres, as in the standard's tables; pavan_geopotential_altitude converts a
-# geometric one. The model has the seven layers from sea level to 84.852 km. Below sea level the troposphere's gradient
-# goes on downward, and above 84.852 km the top is held isothermal at 186.946 K (both pavan's extensions). A NaN
-# altitude gives a NaN.
+# Every altitude is a geopotential one in metres, as in the standards' tables; pavan_geopotential_altitude converts a
+# geometric one. The model has the seven layers from sea level to 84.852 km: those of ICAO Doc 7488/3 and ISO 2533 to
+# 80 km, and US76's above. The troposphere's gradient goes on below sea level: from −5 km, where the tables of ICAO
+# and US76 start, the values are the standards' own; below it they are pavan's extension. So are those above 84.852 km,
+# where the top is held isothermal at 186.946 K. From 79.006 km (80 km geometric) to 84.852 km the temperature is
+# US76's molecular-scale one, up to 0.079 K above the kinetic temperature. A NaN altitude gives a NaN.
 #
 # The layers are the tables _PAVAN_ISA_* of src/constants_data.cyr. In a gradient layer T = T_b (1 + x) with
 # x = L (h − h_b)/T_b, and p and ρ are their bases times a power of 1 + x, taken as e^(n ln(1 + x)); in an isothermal
 # one they fall as e^(−g (h − h_b)/(R T_b)).
 
-# The layer that holds `altitude_m`, 0 to 7. A boundary belongs to the layer below it; an altitude under sea level, and
-# a NaN, to the troposphere.
+# The layer that holds `altitude_m`, 0 to 7. A boundary belongs to the layer above it, whose base has the exact values;
+# an altitude under sea level, and a NaN, to the troposphere.
 #must_use
 fn _pavan_isa_layer(altitude_m: f64): i64 {
     var i = 0;
-    while (i < 7 && altitude_m > _PAVAN_ISA_H[i + 1]) { i = i + 1; }
+    while (i < 7 && altitude_m >= _PAVAN_ISA_H[i + 1]) { i = i + 1; }
     return i;
+}
+
+# What layer i's exponents multiply at `altitude_m`: ln(T/T_b) in a gradient layer, h − h_b in an isothermal one.
+#must_use
+fn _pavan_isa_growth(i, altitude_m: f64): f64 {
+    var dh: f64 = altitude_m - _PAVAN_ISA_H[i];
+    if (_PAVAN_ISA_L[i] == 0.0) { return dh; }
+    return _pavan_log1p(_PAVAN_ISA_X[i] * dh);
 }
 
 # A property of layer i at `altitude_m`: its value at the base times the layer's profile of exponent or rate `n`.
 #must_use
 fn _pavan_isa_profile(i, altitude_m: f64, base: f64, n: f64): f64 {
-    var dh: f64 = altitude_m - _PAVAN_ISA_H[i];
-    var grow: f64 = dh;
-    if (_PAVAN_ISA_L[i] != 0.0) { grow = _pavan_log1p(_PAVAN_ISA_X[i] * dh); }
+    var grow: f64 = _pavan_isa_growth(i, altitude_m);
     var factor: f64 = _pavan_exp(n * grow);
+    return base * factor;
+}
+
+# Under this altitude (m), far past any use, n ln(1 + x) is so large that its own rounding would be the greater part of
+# the result's error. There the power (1 + x)^n is taken at once.
+const _PAVAN_ISA_DEEP = -100000.0;
+
+# A property under _PAVAN_ISA_DEEP: its value at sea level times (1 + x) to the exponent n + low.
+#must_use
+fn _pavan_isa_deep(altitude_m: f64, base: f64, n: f64, low: f64): f64 {
+    var t: f64 = 1.0 + _PAVAN_ISA_X[0] * altitude_m;
+    var h: f64 = _pavan_pow(t, n);
+    var factor: f64 = _pavan_pow_low(h, t, low);
     return base * factor;
 }
 
@@ -40,6 +61,9 @@ fn pavan_standard_temperature(altitude_m: f64): f64 {
 # ISA pressure (Pa): p_b (T/T_b)^(−g/(R L)) in a gradient layer, p_b e^(−g (h − h_b)/(R T_b)) in an isothermal one.
 #must_use
 fn pavan_standard_pressure(altitude_m: f64): f64 {
+    if (altitude_m < _PAVAN_ISA_DEEP) {
+        return _pavan_isa_deep(altitude_m, _PAVAN_ISA_P[0], _PAVAN_ISA_EP[0], _PAVAN_ISA_LOW[0]);
+    }
     var i = _pavan_isa_layer(altitude_m);
     return _pavan_isa_profile(i, altitude_m, _PAVAN_ISA_P[i], _PAVAN_ISA_EP[i]);
 }
@@ -47,8 +71,38 @@ fn pavan_standard_pressure(altitude_m: f64): f64 {
 # ISA density (kg/m³): the ideal gas law's ρ = p/(R T).
 #must_use
 fn pavan_standard_density(altitude_m: f64): f64 {
+    if (altitude_m < _PAVAN_ISA_DEEP) {
+        return _pavan_isa_deep(altitude_m, _PAVAN_ISA_RHO[0], _PAVAN_ISA_ED[0], _PAVAN_ISA_LOW[1]);
+    }
     var i = _pavan_isa_layer(altitude_m);
     return _pavan_isa_profile(i, altitude_m, _PAVAN_ISA_RHO[i], _PAVAN_ISA_ED[i]);
+}
+
+# b (1 + x)^(n + low) under _PAVAN_ISA_DEEP as (m, e), m 2^e: by way of its eighth root where the power itself is past
+# the f64s.
+#must_use
+fn _pavan_isa_deep_parts(altitude_m: f64, base: f64, n: f64, low: f64): (f64, i64) {
+    var m, e = _pavan_split(_pavan_isa_deep(altitude_m, 1.0, n, low));
+    if (_pavan_is_finite(m) == 1) { return _pavan_times(m, e, base); }
+    m, e = _pavan_split(_pavan_isa_deep(altitude_m, 1.0, 0.125 * n, 0.125 * low));
+    m = m * m;
+    m = m * m;
+    return _pavan_times(m * m, 8 * e, base);
+}
+
+# The density (kg/m³) as (m, e), m 2^e: it is no f64 with all its digits from some 3900 km up, nor under −1e77 m.
+#must_use
+fn _pavan_density_parts(altitude_m: f64): (f64, i64) {
+    var rho: f64 = pavan_standard_density(altitude_m);
+    if (_pavan_is_normal(rho) == 1 || _pavan_is_finite(altitude_m) == 0) { return _pavan_split(rho); }
+    if (altitude_m < 0.0) {
+        return _pavan_isa_deep_parts(altitude_m, _PAVAN_ISA_RHO[0], _PAVAN_ISA_ED[0], _PAVAN_ISA_LOW[1]);
+    }
+    # The top layer's e^(−g h/(R T)), by its eighth root too: 0 only where nothing could make up for it.
+    var m, e = _pavan_split(_pavan_exp(0.125 * (_PAVAN_ISA_ED[7] * (altitude_m - _PAVAN_ISA_H[7]))));
+    m = m * m;
+    m = m * m;
+    return _pavan_times(m * m, 8 * e, _PAVAN_ISA_RHO[7]);
 }
 
 # Dynamic pressure q = ½ρV² (Pa).
@@ -63,6 +117,8 @@ fn pavan_dynamic_pressure(density: f64, velocity: f64): f64 {
 #pure
 fn pavan_speed_of_sound(temperature_k: f64): f64 {
     if (temperature_k <= 0.0) { return 0.0; }
+    var vast: f64 = 0x7E70000000000000;                             # 2^1000: γRT may pass the f64s, its root not
+    if (temperature_k > vast) { return 32.0 * f64_sqrt(_PAVAN_GAMMA_R * (temperature_k / 1024.0)); }
     var a: f64 = f64_sqrt(_PAVAN_GAMMA_R * temperature_k);
     return a;
 }
@@ -81,9 +137,14 @@ fn pavan_mach_number(velocity: f64, temperature_k: f64): f64 {
 #must_use
 fn pavan_pressure_altitude(pressure_pa: f64): f64 {
     if (pressure_pa <= 0.0) { return 0.0; }
+    if (pressure_pa > 100000000.0) {                                # under _PAVAN_ISA_DEEP: by the power, as there
+        var ratio: f64 = pressure_pa / _PAVAN_ISA_P[0];
+        var h: f64 = _pavan_pow(ratio, _PAVAN_ISA_IEP[0]);
+        return _PAVAN_ISA_IX[0] * (_pavan_pow_low(h, ratio, _PAVAN_ISA_LOW[2]) - 1.0);
+    }
     # The highest layer whose base pressure is at or above the given one.
     var i = 0;
-    while (i < 7 && pressure_pa < _PAVAN_ISA_P[i + 1]) { i = i + 1; }
+    while (i < 7 && pressure_pa <= _PAVAN_ISA_P[i + 1]) { i = i + 1; }
     var ln_ratio: f64 = _pavan_ln_ratio(pressure_pa, _PAVAN_ISA_P[i]);
     if (_PAVAN_ISA_L[i] == 0.0) { return _PAVAN_ISA_H[i] + _PAVAN_ISA_IEP[i] * ln_ratio; }
     var x: f64 = _pavan_expm1(_PAVAN_ISA_IEP[i] * ln_ratio);

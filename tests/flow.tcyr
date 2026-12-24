@@ -4,17 +4,20 @@
 
 include "tests/lib.cyr"
 
-# U.S. Standard Atmosphere 1976 (https://ntrs.nasa.gov/citations/19770009539), tables 4 and I: the base of each layer in
-# geopotential metres, its temperature (K) and its pressure (Pa).
-var US76: f64[24] = {
-    0.0, 288.15, 101325.0,
-    11000.0, 216.65, 22632.06,
-    20000.0, 216.65, 5474.889,
-    32000.0, 228.65, 868.0187,
-    47000.0, 270.65, 110.9063,
-    51000.0, 270.65, 66.93887,
-    71000.0, 214.65, 3.95642,
-    84852.0, 186.946, 0.3733836
+# ICAO Doc 7488/3, Manual of the ICAO Standard Atmosphere (3rd ed., 1993), table 1, geopotential altitude: its start,
+# the base of each layer, the row at 50 km and its end. Altitude (m), temperature (K), and, to the six digits printed,
+# pressure (Pa) and density (kg/m³). The table is up to 2.5 units of the sixth digit from its own equations.
+var ICAO: f64[40] = {
+    -5000.0, 320.65, 177687.0, 1.93047,
+    0.0, 288.15, 101325.0, 1.225,
+    11000.0, 216.65, 22632.0, 0.363918,
+    20000.0, 216.65, 5474.87, 0.0880345,
+    32000.0, 228.65, 868.014, 0.0132249,
+    47000.0, 270.65, 110.906, 0.00142752,
+    50000.0, 270.65, 75.9443, 0.000977519,
+    51000.0, 270.65, 66.9384, 0.0008616,
+    71000.0, 214.65, 3.95639, 0.0000642105,
+    80000.0, 196.65, 0.886272, 0.0000157004
 };
 
 # Altitudes (m) to go there and back from: geopotential, and geometric.
@@ -27,28 +30,76 @@ var CP: f64[2] = { -1.0, 0.5 };
 var LENGTHS: f64[2] = { 1.0, 1.0 };
 var NORMALS: f64[2] = { 1.0, -1.0 };
 
+# Three more: forces that cancel, a sum whose middle term a plain one loses, one past the f64s, and no force.
+var ONES: f64[3] = { 1.0, 1.0, 1.0 };
+var OPPOSED: f64[3] = { 1.0, -1.0, 0.0 };
+var LOST: f64[3] = { 10000000000000000.0, 1.0, -10000000000000000.0 };
+var CALM: f64[3] = { 0.0, 0.0, 0.0 };
+
+# got is want to the last bit, a zero's sign included.
+fn same_bits(got: f64, want: f64, name): i64 {
+    var a = load64(&got);
+    var b = load64(&want);
+    return assert_eq(a, b, name);
+}
+
+# 2^k, −1022 ≤ k ≤ 1023.
+#must_use
+fn two(k): f64 {
+    var bits = (k + 1023) << 52;
+    return load64(&bits);
+}
+
+# got is c 2^k within a share `room` of it.
+fn about(got: f64, c: f64, k, room: f64, name): i64 {
+    return near(_pavan_scaled(got, -k), c, room, name);
+}
+
 # rust src/atmosphere.rs
 fn test_atmosphere() {
     test_group("the atmosphere's layers");
     var i = 0;
-    while (i < 8) {
-        var h: f64 = US76[3 * i];
-        var t: f64 = US76[3 * i + 1];
-        var p: f64 = US76[3 * i + 2];
-        near(pavan_standard_temperature(h), t, 0.0000000001, "a base's temperature");
-        near(pavan_standard_pressure(h), p, 0.00002 * p, "a base's pressure");
+    while (i < 10) {
+        var h: f64 = ICAO[4 * i];
+        var t: f64 = ICAO[4 * i + 1];
+        var p: f64 = ICAO[4 * i + 2];
+        var rho: f64 = ICAO[4 * i + 3];
+        near(pavan_standard_temperature(h), t, 0.0000000001, "a row's temperature");
+        near(pavan_standard_pressure(h), p, 0.000003 * p, "its pressure");
+        near(pavan_standard_density(h), rho, 0.000006 * rho, "its density");
         near(pavan_standard_density(h) * PAVAN_GAS_CONSTANT_AIR * t, pavan_standard_pressure(h), 0.000000000000001 * p,
-          "the gas law at a base");
+          "and the gas law there");
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 8) {
+        var base: f64 = _PAVAN_ISA_H[i];
+        same(pavan_standard_temperature(base), _PAVAN_ISA_T[i], "a base has its layer's temperature");
+        same(pavan_pressure_altitude(_PAVAN_ISA_P[i]), base, "and its pressure's altitude is its own");
+        var bottom: f64 = pavan_standard_pressure(base);
+        near(pavan_standard_density(base) * PAVAN_GAS_CONSTANT_AIR * _PAVAN_ISA_T[i], bottom,
+          0.000000000000001 * bottom, "the gas law holds at a base");
         if (i > 0) {
-            var below: f64 = pavan_standard_pressure(h - 0.000001);
-            near(pavan_standard_pressure(h + 0.000001), below, 0.000000001 * below, "the pressure is continuous there");
-            near(pavan_standard_temperature(h + 0.000001), pavan_standard_temperature(h - 0.000001), 0.000001,
+            var below: f64 = pavan_standard_pressure(base - 0.000001);
+            near(pavan_standard_pressure(base + 0.000001), below, 0.000000001 * below,
+              "the pressure is continuous there");
+            near(pavan_standard_temperature(base + 0.000001), pavan_standard_temperature(base - 0.000001), 0.000001,
               "and the temperature");
         }
         i = i + 1;
     }
+    # US76 (https://ntrs.nasa.gov/citations/19770009539), table I at 86 km geometric: T_M 186.95 K, 3.7338e-3 mb and
+    # 6.958e-6 kg/m³. Its last digit of the pressure is cut off, not rounded.
+    near(pavan_standard_temperature(84852.0), 186.95, 0.005, "US76's temperature at the top");
+    near(pavan_standard_pressure(84852.0), 0.37338, 0.00001, "its pressure");
+    near(pavan_standard_density(84852.0), 0.000006958, 0.0000000005, "and its density");
+    # The model's own there: the temperature by its gradient, the pressure at 400 bits (scripts/oracle/exact.py).
+    near(pavan_standard_temperature(84852.0), 186.946, 0.0000000001, "214.65 − 2 · 13.852 K");
+    near(pavan_standard_pressure(84852.0), 0.3733803709978753, 0.0000000000000004, "0.37338037 Pa");
+
     test_group("the atmosphere's published values");
-    near(pavan_standard_density(0.0), 1.225, 0.00000005, "1.2250 kg/m³ at sea level");
+    same(PAVAN_GAS_CONSTANT_AIR, 3860000.0 / 13447.0, "R = p₀/(ρ₀T₀) = 101325/(1.225 · 288.15)");
+    same(pavan_standard_density(0.0), 1.225, "ρ₀ = 1.225 kg/m³ by definition");
     near(pavan_standard_density(11000.0), 0.36392, 0.000005, "0.36392 at 11 km");
     near(pavan_standard_density(32000.0), 0.013225, 0.000001, "0.013225 at 32 km");
     near(pavan_standard_density(50000.0), 0.00097752, 0.00000002, "0.00097752 at 50 km");
@@ -56,9 +107,9 @@ fn test_atmosphere() {
     near(pavan_standard_temperature(25000.0), 221.65, 0.0000000001, "221.65 K at 25 km");
     near(pavan_standard_temperature(40000.0), 251.05, 0.0000000001, "251.05 K at 40 km");
     near(pavan_standard_temperature(60000.0), 245.45, 0.0000000001, "245.45 K at 60 km");
-    near(pavan_speed_of_sound(288.15), 340.294, 0.001, "340.294 m/s at sea level");
-    near(pavan_speed_of_sound(216.65), 295.069, 0.001, "295.069 m/s at 11 km");
-    near(pavan_speed_of_sound(228.65), 303.13, 0.005, "303.13 m/s at 32 km");
+    near(pavan_speed_of_sound(288.15), 340.294, 0.0005, "340.294 m/s at sea level (ICAO, table C)");
+    near(pavan_speed_of_sound(216.65), 295.069, 0.0005, "295.069 m/s at 11 km (table 2)");
+    near(pavan_speed_of_sound(228.65), 303.131, 0.0005, "303.131 m/s at 32 km");
     assert(pavan_standard_density(15000.0) < pavan_standard_density(11000.0), "thinner at 15 km than at 11");
     near(pavan_standard_temperature(1000000.0), 186.946, 0.0000000001, "isothermal above the top layer's base");
     assert(pavan_standard_density(100000.0) > 0.0, "and thin");
@@ -72,6 +123,19 @@ fn test_atmosphere() {
     }
     same(pavan_pressure_altitude(0.0), 0.0, "0 for no pressure");
     same(pavan_pressure_altitude(-1.0), 0.0, "0 for a negative one");
+
+    # The troposphere's own power there, (1 − 0.0065h/288.15)^n, at 400 bits (scripts/oracle/exact.py), and four ulps.
+    # The density is taken at −1e12 m: by a logarithm and an exponential it would be some 50 ulps off there.
+    test_group("far below sea level");
+    near(pavan_standard_pressure(-10000000000.0), 1386755932008150400000000000000000.0, 1200000000000000000.0,
+      "the pressure at −1e10 m");
+    near(pavan_standard_density(-1000000000000.0), 24147613096819000190000000000000.0, 18000000000000000.0,
+      "the density at −1e12 m");
+    near(pavan_pressure_altitude(0x6974E718D7D7625A), -558371393680873900000000000000000000000000.0,
+      310000000000000000000000000.0, "the altitude of 1e200 Pa");
+    same(pavan_standard_pressure(NEG_INFINITY), INFINITY, "no bottom");
+    same(pavan_standard_density(NEG_INFINITY), INFINITY, "for the density");
+    same(pavan_pressure_altitude(INFINITY), NEG_INFINITY, "or the way back");
 
     test_group("geometric and geopotential altitudes");
     near(pavan_geopotential_altitude(86000.0), 84852.046, 0.0005, "86 km is 84 852 m");
@@ -87,6 +151,13 @@ fn test_atmosphere() {
     is_nan(pavan_geopotential_altitude(-PAVAN_EARTH_RADIUS), "none at the earth's centre");
     is_nan(pavan_geometric_altitude(PAVAN_EARTH_RADIUS), "none at the earth's radius");
     same(pavan_geopotential_altitude(INFINITY), PAVAN_EARTH_RADIUS, "r₀ at infinity");
+    same(pavan_geometric_altitude(NEG_INFINITY), -PAVAN_EARTH_RADIUS, "−r₀ at the other end");
+    near(pavan_geometric_altitude(-10000000000000000.0), -6356765.9959591525, 0.000000002,
+      "r₀h/(r₀ − h) at −1e16");
+    # The same r₀h/(r₀ − h) in 50-digit decimals, 20 mm short of −r₀; and where r₀h itself is past the f64s
+    near(pavan_geometric_altitude(-2000000000000000.0), -6356765.9797957630749, 0.000000002, "at −2e15");
+    same(pavan_geometric_altitude(-two(1010)), -PAVAN_EARTH_RADIUS, "−r₀ for r₀h past the f64s");
+    same(pavan_geopotential_altitude(two(1010)), PAVAN_EARTH_RADIUS, "and r₀ the other way");
     same(pavan_standard_temperature(INFINITY), 186.946, "and the top layer's temperature");
 
     test_group("speeds in the atmosphere");
@@ -98,6 +169,11 @@ fn test_atmosphere() {
     same(pavan_speed_of_sound(0.0), 0.0, "no sound at 0 K");
     same(pavan_speed_of_sound(-10.0), 0.0, "or below");
     same(pavan_mach_number(100.0, 0.0), 0.0, "nor a Mach number");
+    var hot: f64 = 0x7FB2026666666666;                              # 288.15 · 2^1012 K: γRT is past the f64s
+    var loud: f64 = 0x5F90000000000000;                             # 2^506, the root of 2^1012
+    near(pavan_speed_of_sound(hot) / loud, 340.2939905434711, 0.0000000000002, "√(γRT) at any T");
+    near(pavan_mach_number(340.2939905434711 * loud, hot), 1.0, 0.000000000000001, "and a Mach number there");
+    same(pavan_speed_of_sound(INFINITY), INFINITY, "∞ at ∞ K");
     is_nan(pavan_standard_temperature(NAN), "a NaN altitude's temperature");
     is_nan(pavan_standard_pressure(NAN), "pressure");
     is_nan(pavan_standard_density(NAN), "density");
@@ -114,7 +190,7 @@ fn test_coefficients() {
     same(pavan_lift_coefficient_thin_airfoil(rad(-5.0)), -pavan_lift_coefficient_thin_airfoil(rad(5.0)), "odd");
     same(pavan_lift_coefficient_thin_airfoil(0.0), 0.0, "none at 0°");
     var a0: f64 = 2.0 * PI;
-    near(pavan_finite_wing_lift_slope(a0, 7.5), 4.827235, 0.0000005, "Helmbold at A = 7.5");
+    near(pavan_finite_wing_lift_slope(a0, 7.5), 4.827235, 0.0000005, "Helmbold's equation at A = 7.5");
     near(pavan_finite_wing_lift_slope(a0, 6.0), 4.528664, 0.0000005, "at 6");
     near(pavan_finite_wing_lift_slope(a0, 2.0), 2.602581, 0.0000005, "at 2");
     near(pavan_finite_wing_lift_slope(0.9 * a0, 6.0), 4.207394, 0.0000005, "and for a section of 0.9 · 2π");
@@ -143,7 +219,8 @@ fn test_coefficients() {
     assert(pavan_drag_coefficient(0.02, 0.5, 12.0, 0.8) < pavan_drag_coefficient(0.02, 0.5, 4.0, 0.8), "less with A");
     same(pavan_drag_coefficient(0.02, 0.5, 0.0, 0.8), 0.02, "C_D0 for no aspect ratio");
     same(pavan_drag_coefficient(0.02, 0.5, 8.0, 0.0), 0.02, "for no efficiency");
-    same(pavan_drag_coefficient(0.02, 0.5, -5.0, 0.8), 0.02, "and for a negative aspect ratio");
+    same(pavan_drag_coefficient(0.02, 0.5, -5.0, 0.8), 0.02, "for a negative aspect ratio");
+    same(pavan_drag_coefficient(0.02, 0.5, 8.0, -0.8), 0.02, "and for a negative efficiency");
     near(pavan_lift_to_drag_ratio(1.0, 0.05), 20.0, 0.00000000000001, "C_L/C_D");
     same(pavan_lift_to_drag_ratio(1.0, 0.0), 0.0, "0 without drag");
     near(pavan_max_lift_to_drag_ratio(0.01, 20.0, 0.85), 36.54, 0.005, "a glider's best ratio");
@@ -179,6 +256,12 @@ fn test_forces() {
     var cl, cd = pavan_body_to_wind(1.0, 0.0, rad(30.0));
     near(cl, 0.8660254037844386, 0.0000000000000003, "C_n cos α");
     near(cd, 0.5, 0.0000000000000003, "C_n sin α");
+    cl, cd = pavan_body_to_wind(1.0, INFINITY, 0.3);
+    same(cl, NEG_INFINITY, "−C_a sin α for an infinite C_a");
+    same(cd, INFINITY, "and C_a cos α");
+    cl, cd = pavan_body_to_wind(NAN, INFINITY, 0.3);
+    is_nan(cl, "a NaN C_n's lift");
+    is_nan(cd, "and drag");
 
     test_group("the viscosity and the Reynolds number");
     near(pavan_air_dynamic_viscosity(288.15), 0.000017894, 0.0000000005, "US76 table 10's 1.7894e-5 at sea level");
@@ -194,7 +277,8 @@ fn test_forces() {
     return 0;
 }
 
-# rust src/boundary.rs. Blasius's η₉₉ = 4.90999 and f''(0) = 0.332057336: J. P. Boyd, SIAM Review 41 (1999) 791.
+# rust src/boundary.rs. Blasius's η₉₉ = 4.90999 and f''(0) = 0.332057336: Majdalani and Xuan, Physics of Fluids 32
+# (2020) 123605, table 5 and p. 19 (arXiv:2009.04097).
 fn test_boundary() {
     test_group("the laminar boundary layer");
     near(pavan_blasius_thickness(1.0, 1000000.0), 0.00490999, 0.000000005, "4.90999 x/√Re");
@@ -202,8 +286,13 @@ fn test_boundary() {
     near(pavan_blasius_thickness(2.0, 500000.0), 2.0 * pavan_blasius_thickness(1.0, 500000.0), 0.0, "grows with x");
     assert(pavan_skin_friction_laminar(10000.0) > pavan_skin_friction_laminar(1000000.0), "friction falls with Re");
     test_group("the turbulent one");
-    near(pavan_turbulent_thickness(1.0, 1000000.0), 0.0233454, 0.00000005, "0.37 x/Re^(1/5)");
+    near(pavan_turbulent_thickness(1.0, 1000000.0), 0.02334542174576715, 0.000000000000000004, "0.37 x/Re^(1/5)");
     near(pavan_skin_friction_turbulent(10000000.0), 0.0027, 0.0000000000000005, "0.027/Re^(1/7)");
+    near(pavan_skin_friction_turbulent(1000000.0), 0.003751637834807472, 0.0000000000000000005, "at 1e6");
+    # 0.37 · 5e-324 is 0 to an f64, and over the fifth root of 1e-300 it is this.
+    var thin: f64 = 0x092D78E21F5DF765;                            # 1.8280428896126122e-264
+    near(pavan_turbulent_thickness(_pavan_scaled(1.0, -1074), 0x01A56E1FC2F8F359) / thin, 1.0, 0.0000000000000004,
+      "0.37 x/Re^(1/5) where 0.37 x is no f64");
     assert(pavan_turbulent_thickness(1.0, 500000.0) > pavan_blasius_thickness(1.0, 500000.0), "is thicker");
     assert(pavan_skin_friction_turbulent(1000000.0) > pavan_skin_friction_laminar(1000000.0), "and has more friction");
     assert_eq(pavan_is_turbulent(100000.0), 0, "laminar at 1e5");
@@ -230,6 +319,9 @@ fn test_wind() {
     w.y = 2.0;
     w.z = 2.0;
     same(pavan_wind_speed(&w), 3.0, "1, 2, 2, 3");
+    w.x = NAN;
+    w.y = NEG_INFINITY;
+    same(pavan_wind_speed(&w), INFINITY, "an infinite one, as C99's hypot has it beside a NaN");
     pavan_wind_from_speed_direction(&w, 10.0, 0.0);
     same(w.x, 10.0, "along x");
     same(w.y, 0.0, "alone");
@@ -241,15 +333,49 @@ fn test_wind() {
     same(pavan_log_wind_profile(10.0, 10.0, 10.0, 0.03), 10.0, "the reference speed at its height");
     near(pavan_log_wind_profile(10.0, 50.0, 10.0, 0.03), 12.7705, 0.00005, "10 ln(50/0.03)/ln(10/0.03)");
     same(pavan_log_wind_profile(10.0, 50.0, 10.0, 0.0), 0.0, "none without roughness");
+    same(pavan_log_wind_profile(10.0, 50.0, 10.0, -0.03), 0.0, "or with a negative one");
     same(pavan_log_wind_profile(10.0, 0.01, 10.0, 0.03), 0.0, "nor below it");
+    same(pavan_log_wind_profile(10.0, 50.0, 0.01, 0.03), 0.0, "nor for a reference height below it");
+    same(pavan_log_wind_profile(10.0, 50.0, 0.03, 0.03), 0.0, "or at it");
     same(pavan_power_law_wind_profile(10.0, 10.0, 10.0, 0.14), 10.0, "the power law's");
     near(pavan_power_law_wind_profile(10.0, 50.0, 10.0, 0.14), 12.5273, 0.00005, "10 · 5^0.14");
     same(pavan_power_law_wind_profile(10.0, 0.0, 10.0, 0.14), 0.0, "none at the ground");
     same(pavan_power_law_wind_profile(10.0, -5.0, 10.0, 0.14), 0.0, "or below");
+    same(pavan_power_law_wind_profile(10.0, 0.0, 10.0, -0.14), 0.0, "whatever the exponent");
+    same(pavan_power_law_wind_profile(10.0, 50.0, 0.0, 0.14), 0.0, "nor for a reference height there");
+    same(pavan_power_law_wind_profile(30.0, INFINITY, 288.15, 0.0), 30.0, "the same at every height for α = 0");
+    same(pavan_power_law_wind_profile(30.0, 10.0, INFINITY, 0.0), 30.0, "and every reference height");
+    same(pavan_power_law_wind_profile(30.0, 10.0, 10.0, INFINITY), 30.0, "and at its own height for every α");
+    is_nan(pavan_power_law_wind_profile(30.0, INFINITY, INFINITY, 0.14), "a NaN for ∞/∞");
+    # z = 3e-162 m and z_ref = 1e160 m, whose quotient 3e-322 is an f64 of six bits
+    near(pavan_power_law_wind_profile(10.0, 0x1E659843E8C86A09, 0x6126C2D4256FFCC3, 0.01), 0.0060921587619592166,
+      0.00000000000000001, "10 · (z/z_ref)^0.01 for heights far apart");
+    near(pavan_power_law_wind_profile(10.0, 0x6126C2D4256FFCC3, 0x1E659843E8C86A09, 0.01), 16414.54267810978,
+      0.00000000004, "and the other way, where the quotient is past the f64s");
     test_group("wind chill");
-    near(pavan_wind_chill(-10.0, 30.0), -19.52, 0.005, "−10 °C at 30 km/h feels like −20");
+    near(pavan_wind_chill(-10.0, 30.0), -19.520498033387728, 0.000000000000008,
+      "−10 °C at 30 km/h feels like −20");
     same(pavan_wind_chill(15.0, 30.0), 15.0, "no chill above 10 °C");
     same(pavan_wind_chill(-10.0, 3.0), -10.0, "or in still air");
+    # The limits are the formula's own. The values are 13.12 + 0.6215T + (0.3965T − 11.37)V^0.16 at 400 bits.
+    near(pavan_wind_chill(10.0, 4.8), 9.817483008282993, 0.000000000000004, "the formula at 10 °C and 4.8 km/h");
+    near(pavan_wind_chill(0.0, 4.82), -1.5033875822341394, 0.000000000000001, "and at 4.82");
+    # Near 0 the terms cancel, and the last bit takes V^0.16 to more bits than an f64 has.
+    same(pavan_wind_chill(1.0, 5.0), -0.45496998859049514, "to the last bit at 1 °C and 5 km/h");
+    same(pavan_wind_chill(1.5, 5.5), -0.10195187543155379, "and at 1.5 °C and 5.5 km/h");
+    same(pavan_wind_chill(10.000000000000002, 4.8), 10.000000000000002, "not an ulp above 10 °C");
+    same(pavan_wind_chill(10.0, 4.799999999999999), 10.0, "or under 4.8 km/h");
+    # V^0.16 is 1e48 at 1e300 km/h, so that the chill at 0 °C is −1.137e49.
+    near(pavan_wind_chill(0.0, 0x7E37E43C8800759C), -11370000000000000000000000000000000000000000000000.0,
+      6000000000000000000000000000000000.0, "13.12 − 11.37V^0.16 at 1e300 km/h");
+    same(pavan_wind_chill(-10.0, INFINITY), NEG_INFINITY, "no end to it with the wind");
+    same(pavan_wind_chill(5.0, INFINITY), NEG_INFINITY, "above 0 °C too");
+    same(pavan_wind_chill(NEG_INFINITY, 30.0), NEG_INFINITY, "or the cold");
+    is_nan(pavan_wind_chill(NAN, INFINITY), "a NaN temperature's");
+    is_nan(pavan_wind_chill(-10.0, NAN), "and a NaN wind's");
+    near(pavan_wind_chill(-10.0, 4.82), -12.817924236900662, 0.000000000000004, "−12.8 at −10 °C and 4.82 km/h");
+    same(pavan_wind_chill(10.05, 20.0), 10.05, "and none at 10.05 °C");
+    same(pavan_power_law_wind_profile(10.0, 0.0, 10.0, 0.0), 0.0, "no wind at the ground for α = 0 either");
     return 0;
 }
 
@@ -265,6 +391,8 @@ fn test_vehicles() {
     same(a.reference_area, 16.2, "a light aircraft's area");
     same(a.cd0, 0.027, "drag");
     same(a.aspect_ratio, 7.5, "aspect ratio");
+    same(a.oswald_efficiency, 0.8, "efficiency");
+    same(a.chord, 1.5, "and chord");
     same(g.reference_area, 9.5, "a glider's area");
     same(g.cd0, 0.01, "drag");
     same(g.aspect_ratio, 23.0, "aspect ratio");
@@ -293,6 +421,21 @@ fn test_vehicles() {
     pavan_aero_body_compute_forces(&f, &a, 50.0, 0.0, rad(4.0));
     var cl: f64 = f.lift / (pavan_dynamic_pressure(pavan_standard_density(0.0), 50.0) * a.reference_area);
     near(pavan_lift_coefficient_thin_airfoil(rad(4.0)) / cl, 1.301612, 0.0000005, "2π over the wing's slope");
+    test_group("a NaN of a body's numbers is not lost");
+    a.oswald_efficiency = NAN;
+    pavan_aero_body_compute_forces(&f, &a, 60.0, 1000.0, 0.05);
+    is_nan(f.drag, "no drag of a NaN efficiency");
+    assert(f.lift > 0.0, "whose lift is as it was");
+    pavan_aero_body_light_aircraft(&a);
+    a.aspect_ratio = NAN;
+    pavan_aero_body_compute_forces(&f, &a, 60.0, 1000.0, 0.05);
+    is_nan(f.drag, "nor of a NaN aspect ratio");
+    is_nan(f.lift, "or lift");
+    pavan_aero_body_light_aircraft(&a);
+    a.cd0 = NAN;
+    pavan_aero_body_compute_forces(&f, &a, 60.0, 1000.0, 0.05);
+    is_nan(f.drag, "nor of a NaN C_D0");
+    a.cd0 = 0.027;
     a.aspect_ratio = 0.0;
     same(pavan_aero_body_lift_curve_slope(&a), 2.0 * PI, "the section's slope without an aspect ratio");
     return 0;
@@ -305,24 +448,406 @@ fn test_bridges() {
     same(rho, pavan_standard_density(0.0), "the density");
     same(p, 101325.0, "the pressure");
     same(t, 288.15, "and the temperature at sea level");
+    var i = 0;
+    while (i < 20) {
+        var h: f64 = -200000.0;
+        if (i < 17) { h = ALTITUDES[i]; }
+        if (i == 18) { h = NEG_INFINITY; }
+        if (i == 19) { h = NAN; }
+        rho, p, t = pavan_altitude_to_flight_conditions(h);
+        same_bits(rho, pavan_standard_density(h), "the atmosphere's density in every layer");
+        same_bits(p, pavan_standard_pressure(h), "its pressure");
+        same_bits(t, pavan_standard_temperature(h), "and its temperature");
+        i = i + 1;
+    }
     same(pavan_wind_to_effective_airspeed(100.0, 20.0), 120.0, "a headwind adds");
     same(pavan_wind_to_effective_airspeed(100.0, -15.0), 85.0, "a tailwind takes off");
-    near(pavan_flow_to_reynolds(10.0, 1.225, 1.0, 0.00001789), 684740.0782560090, 0.000000001, "ρVL/μ");
+    near(pavan_flow_to_reynolds(10.0, 1.225, 1.0, 0.00001789), 684740.0782560089, 0.000000001, "ρVL/μ");
     same(pavan_flow_to_reynolds(-10.0, 1.225, 1.0, 0.00001789), pavan_flow_to_reynolds(10.0, 1.225, 1.0, 0.00001789),
       "either way");
     same(pavan_flow_to_reynolds(10.0, 1.225, 1.0, 0.0), 0.0, "0 without viscosity");
+    same(pavan_flow_to_reynolds(10.0, 1.225, 1.0, -0.00001789), 0.0, "or with a negative one");
+
+    test_group("the lift from pressures");
     same(pavan_cp_to_lift_per_span(&CP, &LENGTHS, &NORMALS, 2, 100.0), 150.0, "suction above and pressure below lift");
-    same(pavan_cp_to_lift_per_span(&CP, &LENGTHS, &NORMALS, 0, 100.0), 0.0, "no panels, no lift");
+    same_bits(pavan_cp_to_lift_per_span(&CP, &LENGTHS, &NORMALS, 0, 100.0), 0.0, "no panels, no lift: 0, not −0");
+    same_bits(pavan_cp_to_lift_per_span(&CALM, &ONES, &ONES, 3, 100.0), 0.0, "nor without pressures");
+    same_bits(pavan_cp_to_lift_per_span(&OPPOSED, &ONES, &ONES, 3, 100.0), 0.0, "nor from two that cancel");
+    same_bits(pavan_cp_to_lift_per_span(&CALM, &ONES, &ONES, 3, -1.0), 0.0, "at a negative q too");
+    same(pavan_cp_to_lift_per_span(&LOST, &ONES, &ONES, 3, 1.0), -1.0, "−(1e16 + 1 − 1e16) = −1");
+    same(pavan_cp_to_lift_per_span(&LOST, &ONES, &ONES, 3, 2.0), -2.0, "twice that at twice the pressure");
+    var vast: f64[3];
+    vast[0] = 0x7FE0000000000000;                                   # 2^1023, twice: past the f64s
+    vast[1] = vast[0];
+    vast[2] = 0.0;
+    same(pavan_cp_to_lift_per_span(&vast, &ONES, &ONES, 3, 1.0), NEG_INFINITY, "a sum past the f64s");
+    vast[0] = INFINITY;
+    same(pavan_cp_to_lift_per_span(&vast, &ONES, &ONES, 3, 1.0), NEG_INFINITY, "an infinite C_p");
+    vast[1] = NEG_INFINITY;
+    is_nan(pavan_cp_to_lift_per_span(&vast, &ONES, &ONES, 3, 1.0), "∞ − ∞");
+
+    test_group("sound");
     # 10 lg(1.225 · 50³ · (50/343)⁵ · 0.05² · 1e12)
-    near(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 0.05, 1.0), 104.01, 0.005, "a level at 50 m/s");
+    near(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 0.05, 1.0), 104.01365531846886, 0.00000000000003,
+      "a level at 50 m/s");
+    same(pavan_flow_to_aeroacoustic_power_db(-50.0, 1.225, 343.0, 0.05, 1.0),
+      pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 0.05, 1.0), "either way");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 2.0, 1.0),
+      pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 1.0, 1.0), "and for an intensity over 1 as for 1");
     same(pavan_flow_to_aeroacoustic_power_db(0.0, 1.225, 343.0, 0.05, 1.0), 0.0, "none at rest");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 0.0, 1.0), 0.0, "without turbulence");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, -0.5, 1.0), 0.0, "for a negative intensity");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 0.0, 343.0, 0.05, 1.0), 0.0, "without density");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, -1.225, 343.0, 0.05, 1.0), 0.0, "for a negative one");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 0.0, 0.05, 1.0), 0.0, "for no sound speed");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, -343.0, 0.05, 1.0), 0.0, "a negative one");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 0.05, 0.0), 0.0, "for no length");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, 343.0, 0.05, -1.0), 0.0, "or a negative one");
+    same(pavan_flow_to_aeroacoustic_power_db(0.0, NAN, 343.0, 0.05, 1.0), 0.0, "none at rest whatever the density");
+    same(pavan_flow_to_aeroacoustic_power_db(NAN, 1.225, 343.0, 0.0, 1.0), 0.0, "or without turbulence, the speed");
+    same(pavan_flow_to_aeroacoustic_power_db(NAN, 1.225, 343.0, 0.05, 0.0), 0.0, "or for no length");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, INFINITY, 0.05, 1.0), 0.0, "0 at an infinite sound speed");
+    same(pavan_flow_to_aeroacoustic_power_db(50.0, INFINITY, 343.0, 0.05, 1.0), INFINITY, "∞ for an endless density");
+    is_nan(pavan_flow_to_aeroacoustic_power_db(50.0, INFINITY, INFINITY, 0.05, 1.0), "a NaN for both");
+    is_nan(pavan_flow_to_aeroacoustic_power_db(50.0, NAN, INFINITY, 0.05, 1.0), "a NaN density's");
+    is_nan(pavan_flow_to_aeroacoustic_power_db(50.0, 1.225, INFINITY, 0.05, NAN), "and a NaN length's");
+    # V = 6.729961224421744e-173, ρ = 8.880040418349125e-55, c = 1.5177699288462095e-232, L = 6.062116099717789e99
+    var far: f64 = pavan_flow_to_aeroacoustic_power_db(0x1C30A52E74C97B12, 0x34B5C6177A709372, 0x0FCE295675911EE6,
+      0.4344645495427897, 0x54A62C2C51A333CE);
+    near(far, -614.9235709124128, 0.0000000000004, "factors whose products leave the f64s");
+    # Ordinary powers with a product under the normal f64s on the way: 10 lg(ρV⁸L²I²/c⁵) + 120, at 400 bits
+    near(pavan_flow_to_aeroacoustic_power_db(0x24F07E273DEF1516, 0x17BF1D5521936137, 0x1BB7C7975A0B69BA,
+        0.5754281280428505, 0x6874AF92063DCC80), 401.7577603973274, 0.0000000000004, "ρV = 5e-324 and more digits");
+    near(pavan_flow_to_aeroacoustic_power_db(0x1EB67E9C127B6E74, 0x1E659843E8C86A09, 0x1A90991A9BFA58C8, 0.5,
+        0x7867A93A2954F3B8), 138.750612633917, 0.0000000000002, "V = 1e-160, ρ = 3e-162, c = 1e-180, L = 1e272");
+    near(pavan_flow_to_aeroacoustic_power_db(0x3DDB7CDFD9D7BDBB, 0x02939EB25420ABCA, 100.0, 0.5, 0x686B65CA37FD3A0D),
+      158.750612633917, 0.0000000000002, "ρVM = 3e-318: V = 1e-10, ρ = 3e-296, L = 1e195");
+    near(pavan_flow_to_aeroacoustic_power_db(0x1EB67E9C127B6E74, 0x7E37E43C8800759C, 0x09F3AE3591F5B4D9, 0.5,
+        0x1E659843E8C86A09), 83.52182518111363, 0.0000000000002, "VL = 3e-322: V = 1e-160, ρ = 1e300, c = 1e-260");
     same(pavan_mach_to_shock_noise_db(0.5), 0.0, "no shock noise at Mach 0.5");
+    same(pavan_mach_to_shock_noise_db(0.8), 0.0, "or 0.8");
+    near(pavan_mach_to_shock_noise_db(0.8001), 0.0028571428571438112, 0.000000000000000001, "(M − 4/5) 200/7 past");
+    near(pavan_mach_to_shock_noise_db(0.804), 0.11428571428571429, 0.00000000000001, "4/35 dB at 0.804");
+    near(pavan_mach_to_shock_noise_db(0.805), 0.14285714285714426, 0.0000000000000001, "1/7 dB at 0.805");
     near(pavan_mach_to_shock_noise_db(1.15), 10.0, 0.00000000000001, "10 dB half way up the ramp");
-    same(pavan_mach_to_shock_noise_db(3.0), 20.0, "20 at the most");
+    near(pavan_mach_to_shock_noise_db(1.499), 19.971428571428575, 0.00000000000001, "19.97 near its end");
+    same(pavan_mach_to_shock_noise_db(1.5), 20.0, "20 at 1.5");
+    same(pavan_mach_to_shock_noise_db(1.5001), 20.0, "past it");
+    same(pavan_mach_to_shock_noise_db(1.51), 20.0, "where the ramp would be at 20.3");
+    same(pavan_mach_to_shock_noise_db(3.0), 20.0, "and at the most");
+    is_nan(pavan_mach_to_shock_noise_db(NAN), "a NaN Mach number's");
+
+    test_group("heat");
     near(pavan_mach_to_stagnation_temperature(2.0, 220.0), 396.0, 0.0000000000001, "T(1 + M²/5)");
     same(pavan_stagnation_to_heat_flux(500.0, 300.0, 100.0), 20000.0, "h ΔT");
     near(pavan_skin_friction_to_heat_flux(0.003, 1000.0, 100.0, 1005.0, 50.0), 1507.5, 0.0000000000005, "Reynolds's");
     same(pavan_skin_friction_to_heat_flux(0.003, 1000.0, 0.0, 1005.0, 50.0), 0.0, "none at rest");
+    same(pavan_skin_friction_to_heat_flux(0.003, 1000.0, -100.0, 1005.0, 50.0), 0.0, "or for a negative speed");
+    return 0;
+}
+
+# src/mathx.cyr, where a mistake would hide in the last bit
+# Pairs of sides and the hypotenuse, as bits. A² + B² = m(m + 1) for whole A, B and m puts √(A² + B²) under m + ½
+# by one part in 2^107, so it rounds to m; the last two have a whole 54-bit hypotenuse, halfway between two f64s. Each
+# is at 2^0 and at scales on both sides of _pavan_hypot's lower limit, 2^-480.
+var SIDES: f64[18] = {
+    0x4323CE44C34B4FA0, 0x4333C5060938C62C, 0x43361C77135AEF90,
+    0x21D3CE44C34B4FA0, 0x21E3C5060938C62C, 0x21E61C77135AEF90,
+    0x20D3CE44C34B4FA0, 0x20E3C5060938C62C, 0x20E61C77135AEF90,
+    0x5DD3CE44C34B4FA0, 0x5DE3C5060938C62C, 0x5DE61C77135AEF90,
+    0x4330D6CA7205E32F, 0x433E0459B43B48F8, 0x43413574A68B3C78,
+    0x20E0D6CA7205E32F, 0x20EE0459B43B48F8, 0x20F13574A68B3C78
+};
+
+# The helpers by themselves, for a public function's K of 16 does not show what they are for. The logarithms and gaps
+# are from 50-digit decimals.
+fn test_helpers() {
+    test_group("the larger and the smaller");
+    same(_pavan_max(1.0, NAN), 1.0, "a NaN is ignored");
+    same(_pavan_max(NAN, 1.0), 1.0, "on either side");
+    same(_pavan_min(1.0, NAN), 1.0, "by the smaller too");
+    same(_pavan_min(NAN, 1.0), 1.0, "on either side");
+    same(_pavan_min(2.0, 1.0), 1.0, "the second is the smaller");
+    same(_pavan_min(1.0, 2.0), 1.0, "and the first");
+
+    test_group("pairs of f64s, powers and logarithms");
+    # (1 + 2^−60) 3 = 3 + 3 · 2^−60, whichever has the low half
+    var h, l = _pavan_dd_mul(1.0, two(-60), 3.0, 0.0);
+    same(h, 3.0, "a product");
+    same(l, 3.0 * two(-60), "with the first one's low half");
+    h, l = _pavan_dd_mul(3.0, 0.0, 1.0, two(-60));
+    same(l, 3.0 * two(-60), "or the second's");
+    h, l = _pavan_pow_ratio(two(700), 1, 7);
+    same(h, two(100), "(2^700)^(1/7) = 2^100, to the last bit");
+    # (2^600)^(2/4), whose check, the square of 2^600, is past the f64s
+    h, l = _pavan_pow_ratio(two(600), 2, 4);
+    about(h, 1.0, 300, 0.000000000000001, "a power whose check is infinite");
+    same(l, 0.0, "has no low half");
+    h, l = _pavan_pow_ratio(two(-600), 2, 4);
+    about(h, 1.0, -300, 0.000000000000001, "nor one whose check is 0");
+    same(l, 0.0, "has one");
+    h, l = _pavan_pow_ratio(0x7FEFFFFFFFFFFFFF, 1, 2);
+    about(h, 1.0, 512, 0.000000000000001, "nor the root of the greatest f64");
+    near(_pavan_ln_ratio(3.0 + two(-30), 3.0) / 0.00000000031044085815697274, 1.0, 0.000000000000001,
+      "ln((3 + 2^−30)/3), to the last bits");
+    near(_pavan_ln_ratio(two(600), two(-600)), 831.7766166719343, 0.0000000000005, "1200 ln 2");
+    near(_pavan_ln_ratio(two(-600), two(600)), -831.7766166719343, 0.0000000000005, "and −1200 ln 2");
+    near(_pavan_log1p_gap(two(-20)) / 0.000000000000454747061766091584, 1.0, 0.000000000000001,
+      "y − ln(1 + y) at 2^−20");
+    near(_pavan_log1p_gap(0.25), 0.026856448685790244, 0.00000000000000002, "and at ¼");
+    near(_pavan_atan_gap(two(-10)) / 0.00000000031044068056959657, 1.0, 0.000000000000001, "t − atan t at 2^−10");
+
+    test_group("numbers as m 2^e");
+    var m, e = _pavan_split(-0.0);
+    same_bits(m, -0.0, "−0 is its own m");
+    m, e = _pavan_split(-_pavan_scaled(1.0, -1074));
+    same(m, -1.0, "the least f64 is −1");
+    assert_eq(e, -1074, "times 2^−1074");
+    m, e = _pavan_plus(0.0, 0, 1.5, -2000);
+    same(m, 1.5, "0 and 1.5 · 2^−2000");
+    assert_eq(e, -2000, "is the second alone");
+    m, e = _pavan_plus(1.5, -2000, 0.0, 0);
+    assert_eq(e, -2000, "nor does a 0 take from it");
+    m, e = _pavan_plus(1.0, 1100, 1.0, 1099);
+    same(_pavan_scaled(m, e - 1100), 1.5, "2^1100 + 2^1099");
+    m, e = _pavan_plus(1.0, -1100, -1.5, 4);
+    same(_pavan_scaled(m, e), -24.0, "the small one of two is nothing to the other");
+    same(_pavan_scaled_root(2.0, 1201), two(601), "√(2 · 2^1201)");
+    same(_pavan_scaled_root(1.0, -1201), _pavan_scaled(1.4142135623730951, -601), "√(2^−1201) = √2 · 2^−601");
+    same(_pavan_product(3.0, 5.0, 7.0, 2.0, 2.0, 5.0, 3.0), 7.0, "3 · 5 · 7 · 2/(2 · 5 · 3)");
+    same(_pavan_product(two(1000), two(1000), two(-900), two(-200), two(900), two(900), two(-1000)), two(100),
+      "seven factors, each product past the f64s");
+    same(_pavan_product(two(-500), two(-500), 1.0, 1.1 * two(-70), two(-1000), 1.0, 1.0), 1.1 * two(-70),
+      "a dividend of few digits");
+    # 1.1 · 2^−1040 has 34 bits, wherever it stands
+    var brief: f64 = _pavan_scaled(1.0, -1040);
+    same(_pavan_product(1.1, brief, two(1000), 1.0, 1.0, 1.0, 1.0), 1.1 * two(-40), "its first two factors'");
+    same(_pavan_product(1.1, two(-500), two(-540), two(1000), 1.0, 1.0, 1.0), 1.1 * two(-40), "or three");
+    same(_pavan_product(1.1 * two(-1000), 1.0, 1.0, 1.0, 1.1, 1.0, brief), two(40), "or the whole divisor's");
+    same(_pavan_product(1.1, 1.0, 1.0, 1.0, 1.1 * two(-500), two(-570), two(1000)), two(70), "and a divisor");
+    same(_pavan_product(0.0, two(1000), 1.0, 1.0, two(-600), two(-600), 1.0), 0.0, "0 over what is under them");
+    same(_pavan_product(INFINITY, 2.0, 1.0, 1.0, two(600), two(600), 1.0), INFINITY, "an infinity stays one");
+    same(_pavan_product(1.0, 1.0, 1.0, 1.0, INFINITY, 2.0, 1.0), 0.0, "and under the line gives 0");
+    is_nan(_pavan_product(0.0, INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0), "0 · ∞");
+    is_nan(_pavan_product(NAN, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0), "a NaN");
+    # e^800 = 2^(800/ln 2)
+    near(_pavan_times_exp(two(-1000), 800.0), 25444261985649389338102650000000000000000000000.0,
+      10000000000000000000000000000000000.0, "2^−1000 e^800");
+    same(_pavan_times_exp(0.0, INFINITY), 0.0, "0 of anything");
+    is_nan(_pavan_times_exp(0.0, NAN), "but a NaN");
+    return 0;
+}
+
+fn test_arithmetic() {
+    test_group("sums and roots");
+    var i = 0;
+    while (i < 6) {
+        var a: f64 = SIDES[3 * i];
+        var b: f64 = SIDES[3 * i + 1];
+        var c: f64 = SIDES[3 * i + 2];
+        same_bits(_pavan_hypot(a, b), c, "a hypotenuse next to halfway");
+        same_bits(_pavan_hypot(b, -a), c, "whichever way");
+        i = i + 1;
+    }
+    # 5 · 2000000000000003 lies halfway between two f64s, and the even one is the upper.
+    same(_pavan_hypot(6000000000000009.0, 8000000000000012.0), 10000000000000016.0, "a tie that goes up");
+    # And A² + B² = m(m + 1) for an odd m, where r + d alone, rounded to the even neighbour, is m + 1
+    same(_pavan_hypot(2839133847538759.0, 4445524313819035.0), 5274786007886617.0, "just under halfway, at an odd m");
+    same(_pavan_hypot(NAN, INFINITY), INFINITY, "∞ beside a NaN");
+    is_nan(_pavan_hypot(1.0, NAN), "a NaN beside 1");
+    same(_pavan_hypot(0.0, -0.0), 0.0, "and none");
+    same(_pavan_dot2(1.0, INFINITY, 2.0, 3.0), INFINITY, "a b + c d with an infinite a b");
+    same(_pavan_dot2(1.0, 2.0, -1.0, INFINITY), NEG_INFINITY, "or c d");
+    is_nan(_pavan_dot2(1.0, INFINITY, -1.0, INFINITY), "∞ − ∞");
+    var m, e = _pavan_split(0.75);
+    same(m, 1.5, "0.75 = 1.5 · 2^-1");
+    assert_eq(e, -1, "its exponent");
+    var three = 3;
+    m, e = _pavan_split(load64(&three));
+    same(m, 1.5, "3 · 2^-1074 = 1.5 · 2^-1073");
+    assert_eq(e, -1073, "a subnormal's exponent");
+    m, e = _pavan_split(INFINITY);
+    same(m, INFINITY, "an infinity is its own m");
+    assert_eq(e, 0, "with no exponent");
+    return 0;
+}
+
+# Three panels' C_p and lengths whose products leave the f64s.
+var EXTREME: f64[3];
+var TINY: f64[3];
+
+# Ordinary results of factors whose first products are past the f64s, or under them. The factors are powers of 2, so the
+# results are exact by their exponents; π and √π come in where the formula has them.
+fn test_any_size() {
+    test_group("factors of any size");
+    var big: f64 = two(600);
+    var small: f64 = two(-600);
+    same(pavan_lift(big, big, two(-1000)), two(200), "a lift whose q S is past the f64s");
+    same(pavan_lift(small, small, two(1000)), two(-200), "or under them");
+    same(pavan_drag(big, -big, two(-1000)), -two(200), "a drag");
+    same(pavan_drag(small, small, two(1000)), two(-200), "the same");
+    same(pavan_lift(big, big, 0.0), 0.0, "a C_L of 0 has no lift");
+    same(pavan_lift(big, big, 1.0), INFINITY, "a lift past the f64s is infinite");
+    same(pavan_lift(small, small, 1.0), 0.0, "and one under them 0");
+    same(pavan_reynolds_number(big, big, two(-900), 1024.0), two(290), "a Reynolds number whose ρV is past them");
+    same(pavan_reynolds_number(small, small, two(900), two(-100)), two(-200), "or under them");
+    same(pavan_reynolds_number(big, big, 1.0, two(1000)), two(200), "or whose ρVL is past them");
+    same(pavan_flow_to_reynolds(-big, big, two(-900), 1024.0), two(290), "and the bridge's");
+    same(pavan_flow_to_reynolds(small, small, two(900), two(-100)), two(-200), "the same");
+
+    var f: PavanAeroForce;
+    var g: PavanAeroForce;
+    pavan_compute_aero_force(&f, two(-999), two(-100), two(1000), 1.0, 0.5, -2.0, 4.0);
+    same(f.lift, two(-200), "a force whose ½ρV² is under them");
+    same(f.drag, two(-201), "its drag");
+    same(f.moment, -two(-197), "and moment");
+    pavan_compute_aero_force(&f, 1.1 * two(-1000), two(-35), two(1000), 1.0, 1.0, 1.0, 1.0);
+    same(f.lift, 1.1 * two(-71), "or has few digits");
+    pavan_compute_aero_force(&f, 2.0, big, two(-1000), 1.0, 0.0, two(-900), two(900));
+    same(f.lift, two(200), "or past them");
+    same(f.drag, 0.0, "without drag");
+    same(f.moment, two(200), "but a moment");
+    # 1.1 · 2^−40 by way of 1.1 · 2^−1040, which has 34 bits: q S, and q S c
+    var brief: f64 = _pavan_scaled(1.0, -1040);
+    var digits: f64 = 1.1 * two(-40);
+    pavan_compute_aero_force(&f, 2.2, 1.0, brief, two(1000), -two(1000), 1.0, two(1000));
+    same(f.lift, digits, "a force whose q S has few digits");
+    same(f.drag, -digits, "its drag");
+    same(f.moment, digits, "and moment");
+    pavan_compute_aero_force(&f, 2.2, 1.0, 1.0, 1.0, 1.0, two(1000), brief);
+    same(f.moment, digits, "or whose q S c has");
+
+    var third: f64 = 0.3183098861837907;                            # 1/π
+    about(pavan_drag_coefficient(0.0, big, two(1000), two(100)), third, 100, 0.0000000000000002, "C_L²/(πeA)");
+    about(pavan_drag_coefficient(0.0, small, small, two(-500)), third, -100, 0.0000000000000002, "under them");
+    # 2^1024/(π/4) − 1.5 · 2^1023
+    about(pavan_drag_coefficient(-1.5 * two(1023), two(512), 0.25, 1.0), 1.0464790894703254, 1023,
+      0.0000000000000005, "(8/π − 1.5) 2^1023, whose first part is past them");
+    about(pavan_max_lift_to_drag_ratio(two(1000), big, big), 0.88622692545275801, 100, 0.0000000000000002,
+      "½√(πAe/C_D0), √π/2 of 2^100");
+    # √π/2 of 2^1023.5 = √(π/2) 2^1023, whose double is past them, and of 2^−1070.5: some 10 · 2^−1074
+    about(pavan_max_lift_to_drag_ratio(two(-1022), two(1023), 4.0), 1.2533141373155003, 1023, 0.0000000000000003,
+      "the greatest of them");
+    same(pavan_max_lift_to_drag_ratio(two(900), _pavan_scaled(1.0, -1074), two(-167)), _pavan_scaled(10.0, -1074),
+      "and one of the least");
+    about(pavan_cl_at_max_ld(two(-1000), big, big), 1.7724538509055161, 100, 0.0000000000000004, "√(πAeC_D0)");
+    about(pavan_max_lift_to_drag_ratio(two(-1000), small, small), 0.88622692545275801, -100, 0.0000000000000002,
+      "under them");
+    about(pavan_finite_wing_lift_slope(two(700), small), 1.5707963267948966, -600, 0.0000000000000004, "πA/2");
+    # a₀/(k + √(1 + k²)), k = a₀/(πA) = 1/π
+    about(pavan_finite_wing_lift_slope(two(1023), two(1023)), 0.731128622563786101, 1023, 0.0000000000000003,
+      "and a slope whose πA is past them");
+    # a₀A/(k + √(A² + k²)) is a₀(√(A² + k²) − k)/A, and −2a₀²/(πA) for k = a₀/π far under −A
+    about(pavan_finite_wing_lift_slope(-two(-45), _pavan_scaled(1.0, -1074)), -0.63661977236758134, 984,
+      0.0000000000000002, "−2a₀²/(πA) for a negative slope");
+
+    # 4.909989513295335 is Blasius's η₉₉ (scripts/oracle/sources.py)
+    about(pavan_blasius_thickness(two(1023), two(20)), 4.909989513295335, 1013, 0.000000000000001, "η₉₉x/√Re");
+    about(pavan_power_law_wind_profile(two(1000), 1.0, big, 2.0), 1.0, -200, 0.0000000000005, "2^1000 of 2^−1200");
+    same(pavan_power_law_wind_profile(0.0, big, 1.0, 2.0), 0.0, "and no wind of 2^1200");
+
+    EXTREME[0] = big;
+    EXTREME[1] = big;
+    EXTREME[2] = 0.0;
+    TINY[0] = two(-900);
+    TINY[1] = two(-901);
+    TINY[2] = 0.0;
+    same(pavan_cp_to_lift_per_span(&EXTREME, &EXTREME, &TINY, 3, 1.0), -1.5 * two(300), "C_p ℓ past them");
+    EXTREME[0] = two(1023);
+    EXTREME[1] = two(1023);
+    same(pavan_cp_to_lift_per_span(&EXTREME, &ONES, &ONES, 3, two(-10)), -two(1014), "a sum past them");
+    TINY[1] = 0.0;
+    same(pavan_cp_to_lift_per_span(&TINY, &TINY, &ONES, 3, two(1000)), -two(-800), "and C_p ℓ under them");
+    # The same 1.1 · 2^−1040: C_p ℓ, and C_p ℓ n_y
+    EXTREME[0] = 1.1;
+    EXTREME[1] = 0.0;
+    TINY[0] = brief;
+    CALM[0] = two(1000);
+    same(pavan_cp_to_lift_per_span(&EXTREME, &TINY, &CALM, 3, 1.0), -digits, "a C_p ℓ of few digits");
+    CALM[0] = 0.0;
+    same(pavan_cp_to_lift_per_span(&EXTREME, &ONES, &TINY, 3, two(1000)), -digits, "and a C_p ℓ n_y");
+    # 2^1040, 2^980 and −2^1040, with 2^−60 lost from the sum of the first two
+    EXTREME[0] = two(1000);
+    EXTREME[1] = two(940);
+    EXTREME[2] = -two(1000);
+    TINY[0] = two(40);
+    TINY[1] = two(40);
+    TINY[2] = two(40);
+    same(pavan_cp_to_lift_per_span(&EXTREME, &TINY, &ONES, 3, two(-900)), -two(80), "a sum that keeps what it loses");
+    about(pavan_mach_to_stagnation_temperature(big, two(-1000)), 0.2, 200, 0.0000000000000001, "T M²/5");
+    same(pavan_skin_friction_to_heat_flux(small, two(-500), 1.0, big, big), two(100), "C_f q under them");
+    same(pavan_skin_friction_to_heat_flux(big, big, 1.0, small, two(-500)), two(100), "and past them");
+    same(pavan_skin_friction_to_heat_flux(two(1000), 1.1 * two(-40), two(1000), 1.0, 1.0), digits,
+      "a q/V of few digits");
+    same(pavan_skin_friction_to_heat_flux(brief, 1.1, 1.0, two(1000), 1.0), digits, "a C_f q/V");
+    same(pavan_skin_friction_to_heat_flux(1.0, 1.1, 1.0, brief, two(1000)), digits, "and a C_f (q/V) c_p");
+    same(pavan_stagnation_to_heat_flux(two(1023), -two(1023), two(-10)), two(1014), "a difference past them");
+
+    # V² S is 2^200 of 1 m² at 1 m/s, and so are the forces.
+    var a: PavanAeroBody;
+    pavan_aero_body_light_aircraft(&a);
+    a.reference_area = 1.0;
+    pavan_aero_body_compute_forces(&g, &a, 1.0, 3000.0, 0.1);
+    a.reference_area = two(-1000);
+    pavan_aero_body_compute_forces(&f, &a, big, 3000.0, 0.1);
+    near(f.lift / g.lift / two(200), 1.0, 0.0000000000000005, "a vehicle at 2^600 m/s");
+    near(f.drag / g.drag / two(200), 1.0, 0.0000000000000005, "and its drag");
+    # C_L² falls by 2^1000 from α = 2^−30 to 2^−530, where C_D has few digits; sin α is α there. V² is 2^1000.
+    a.cd0 = 0.0;
+    a.reference_area = 1.0;
+    pavan_aero_body_compute_forces(&g, &a, 1.0, 3000.0, two(-30));
+    pavan_aero_body_compute_forces(&f, &a, two(500), 3000.0, two(-530));
+    near(f.drag / g.drag, 1.0, 0.0000000000000005, "an induced drag whose coefficient is under them");
+    # A q S and a q of few digits: C_D0 outweighs the rest there, and V² S is 2^−40.
+    var q: f64 = pavan_dynamic_pressure(pavan_standard_density(3000.0), 1.0);
+    a.cd0 = two(1000);
+    a.reference_area = brief;
+    pavan_aero_body_compute_forces(&f, &a, 1.0, 3000.0, 0.1);
+    same(f.drag, q * two(-40), "a q S of few digits");
+    a.cd0 = 0.027;
+    a.reference_area = 1.0;
+    pavan_aero_body_compute_forces(&g, &a, 1.0, 3000.0, 0.1);
+    a.reference_area = two(1000);
+    pavan_aero_body_compute_forces(&f, &a, two(-520), 3000.0, 0.1);
+    near(f.lift / g.lift / two(-40), 1.0, 0.0000000000000005, "a q of few digits");
+    near(f.drag / g.drag / two(-40), 1.0, 0.0000000000000005, "and its drag");
+    a.reference_area = 1.0;
+    pavan_aero_body_compute_forces(&g, &a, 1.0, 3000.0, two(-40));
+    a.reference_area = two(1000);
+    pavan_aero_body_compute_forces(&f, &a, 1.0, 3000.0, brief);
+    near(f.lift / g.lift, 1.0, 0.0000000000000005, "and a C_L of few digits");
+    # By exact.py: at 1e160 m/s and 5000 km, where the density is e^−910.3 of sea level's, and at 1e-100 m/s and
+    # −1e80 m; at 2^500 m/s and 4000 km, where it has 7 digits; and without a wing's induced drag
+    a.reference_area = 16.2;
+    pavan_aero_body_compute_forces(&f, &a, two(500), 4000000.0, 0.05);
+    near(f.lift / 0.0000000000000027493541233743962, 1.0, 0.0000000000001, "where the air has few digits");
+    near(f.drag / 0.00000000000000034287527653404692, 1.0, 0.0000000000001, "and its drag");
+    var fast: f64 = 0x6126C2D4256FFCC3;                             # 1e160
+    pavan_aero_body_compute_forces(&f, &a, fast, 5000000.0, 0.05);
+    var unit: f64 = 0x305CF2B1970E7258;                             # 1e-75
+    near(f.lift / unit, 1.1082066046402547, 0.0000000000003, "where the air is under them");
+    near(f.drag / unit, 0.13820578542153147, 0.00000000000004, "and its drag");
+    a.aspect_ratio = 0.0;
+    pavan_aero_body_compute_forces(&f, &a, fast, 5000000.0, 0.05);
+    near(f.lift / unit, 1.4424546232363664, 0.0000000000004, "2π sin α without an aspect ratio");
+    near(f.drag / unit, 0.12402151224689920, 0.00000000000004, "and C_D0 alone");
+    a.aspect_ratio = -7.5;
+    pavan_aero_body_compute_forces(&f, &a, fast, 5000000.0, 0.05);
+    near(f.drag / unit, 0.12402151224689920, 0.00000000000004, "as for a negative one");
+    a.aspect_ratio = 7.5;
+    a.oswald_efficiency = -0.8;
+    pavan_aero_body_compute_forces(&f, &a, fast, 5000000.0, 0.05);
+    near(f.drag / unit, 0.12402151224689920, 0.00000000000004, "and for a negative efficiency");
+    a.oswald_efficiency = 0.8;
+    var slow: f64 = 0x2B2BFF2EE48E0530;                             # 1e-100
+    var deep: f64 = 0xD08AFCEF51F0FB5F;                             # −1e80
+    pavan_aero_body_compute_forces(&f, &a, slow, deep, 0.05);
+    unit = 0x590EFB1178484135;                                      # 1e121
+    near(f.lift / unit, 1.1848642562031547, 0.000000000000001, "and past them");
+    near(f.drag / unit, 0.14776585382254942, 0.0000000000000002, "with its drag");
+    pavan_aero_body_compute_forces(_pavan_field(&a, 0), &a, slow, deep, 0.05);
+    same(load64(&a), load64(&f), "the same in the body's own place");
+    same(load64(&a + 8), load64(&f + 8), "and its drag there");
     return 0;
 }
 
@@ -332,7 +857,7 @@ fn test_flight() {
     var rho: f64 = pavan_standard_density(3000.0);
     var mu: f64 = pavan_air_dynamic_viscosity(pavan_standard_temperature(3000.0));
     var re: f64 = pavan_reynolds_number(rho, 70.0, 1.5, mu);
-    near(re, 5634000.0, 10000.0, "Re of a 1.5 m chord at 70 m/s and 3 km");
+    near(re, 5635988.5977202, 0.0000001, "Re of a 1.5 m chord at 70 m/s and 3 km");
     assert_eq(pavan_is_turbulent(re), 1, "is turbulent");
     var q: f64 = pavan_dynamic_pressure(rho, 70.0);
     var cl: f64 = pavan_lift_coefficient_thin_airfoil(rad(5.0));
@@ -354,6 +879,9 @@ fn main(): i64 {
     test_vehicles();
     test_bridges();
     test_flight();
+    test_any_size();
+    test_helpers();
+    test_arithmetic();
     return assert_summary();
 }
 

@@ -3,18 +3,23 @@
 # The wing is a sheet cut into strips along its span and panels along its chord. Each panel carries a horseshoe vortex:
 # a bound segment at a quarter of its chord, and two legs that run downstream along +x to infinity. No flow crosses
 # the panel at three quarters of its chord (Pistolesi). x points downstream, y to the right tip and z up.
+#
+# The vortices and the control points lie on the sheet as it is without twist, which the legs do not leave then. The
+# twist is in the panels' normals alone: it turns the direction no flow crosses, and moves no vortex.
 
 # A vector in metres or metres per second.
 struct PavanVec3 { x: f64; y: f64; z: f64; }
 
-# The relative core: a point whose distance from a vortex line is at most √1e-8 = 1e-4 of its distance to the vortex's
-# nearer end is taken as on the line, which induces nothing there. It has no unit, so the wing's size does not matter.
+# The relative core of pavan_biot_savart_segment: a point whose distance from the segment's line is at most
+# √1e-8 = 1e-4 of its distance to the segment's nearer end is taken as on the line, which induces nothing there. It
+# has no unit, so size does not matter. The lattice has no core: its control points are never on a vortex, and on a
+# slender wing a leg far ahead counts as well.
 const _PAVAN_VORTEX_CORE = 0.00000001;
 
 # The fewest panels that make a wing.
 const _PAVAN_MIN_VLM_PANELS = 2;
 
-# The most panels pavan_vlm_solve takes, such as 2 · 64 strips of 32: two n × n matrices, 270 MB then.
+# The most panels pavan_vlm_solve takes, such as 2 · 64 strips of 32: three matrices of half as many rows, 101 MB then.
 const PAVAN_MAX_VLM_PANELS = 4096;
 
 # A wing's planform: its span, projected on y (m), root and tip chords (m), the sweep of the leading edge and the
@@ -31,8 +36,8 @@ struct PavanWingGeometry {
     n_chord;
 }
 
-# A panel of the lattice: its corners, its bound vortex, its control point, its upward normal, its area (m²), its chord
-# and its width (m).
+# A panel of the lattice: its corners, on the twisted sheet; its bound vortex and its control point, on the sheet
+# without twist; its upward normal, which has the twist; its area (m²), and its chord and width (m).
 struct PavanVlmPanel {
     le_left: PavanVec3;
     le_right: PavanVec3;
@@ -48,8 +53,9 @@ struct PavanVlmPanel {
 }
 
 # What a solve gives: the lift and induced drag coefficients; the moment coefficient about the root's leading edge, nose
-# up positive, per mean aerodynamic chord; Oswald's span efficiency, 1 for an elliptic loading; and two lists of f64s,
-# each strip's lift coefficient from the left tip on, and each panel's circulation (m²/s).
+# up positive, per mean aerodynamic chord, which is the lift's, normal to the stream, without the induced drag's;
+# Oswald's span efficiency, 1 for an elliptic loading; and two lists of f64s, each strip's lift coefficient from the
+# left tip on, and each panel's circulation (m²/s).
 struct PavanVlmSolution {
     cl: f64;
     cdi: f64;
@@ -80,31 +86,34 @@ fn pavan_wing_rectangular(out: *PavanWingGeometry, span: f64, chord: f64, n_span
     return pavan_wing_tapered(out, span, chord, chord, n_span, n_chord);
 }
 
+# The two chords' sum and the ½ that makes a mean of it; or their halves' and 1, when the sum is past the f64s.
+#must_use
+#pure
+fn _pavan_wing_chords(w: *PavanWingGeometry): (f64, f64) {
+    var chords: f64 = w.root_chord + w.tip_chord;
+    if (_pavan_is_finite(chords)) { return (chords, 0.5); }
+    return (0.5 * w.root_chord + 0.5 * w.tip_chord, 1.0);
+}
+
 # The reference area S = b (c_root + c_tip)/2 (m²).
 #must_use
 #pure
 fn pavan_wing_reference_area(w: *PavanWingGeometry): f64 {
-    return 0.5 * w.span * (w.root_chord + w.tip_chord);
+    var chords, part = _pavan_wing_chords(w);
+    return _pavan_product(w.span, chords, part, 1.0, 1.0, 1.0, 1.0);
 }
 
 # The aspect ratio b²/S; 0 for an area that is not positive.
 #must_use
 #pure
 fn pavan_wing_aspect_ratio(w: *PavanWingGeometry): f64 {
-    if (pavan_wing_reference_area(w) <= 0.0) { return 0.0; }
-    return 2.0 * w.span / (w.root_chord + w.tip_chord);
+    var chords, part = _pavan_wing_chords(w);
+    if ((w.span <= 0.0 && chords >= 0.0) || (w.span >= 0.0 && chords <= 0.0)) { return 0.0; }
+    return _pavan_product(w.span, 1.0, 1.0, 1.0, chords, part, 1.0);
 }
 
-# The mean aerodynamic chord of the linear taper: ⅔ (c_r² + c_r c_t + c_t²)/(c_r + c_t).
-#must_use
-#pure
-fn _pavan_wing_mean_chord(w: *PavanWingGeometry): f64 {
-    var cr: f64 = w.root_chord;
-    var ct: f64 = w.tip_chord;
-    return 2.0 * (cr * cr + cr * ct + ct * ct) / (3.0 * (cr + ct));
-}
-
-# The number of panels, 2 · n_span · n_chord; 0 for a count that is not positive, and 2^63 − 1 for a product past that.
+# The number of panels, 2 · n_span · n_chord; 0 for a count that is not positive, and 2^63 − 1 for a product past
+# that.
 #must_use
 #pure
 fn pavan_wing_total_panels(w: *PavanWingGeometry): i64 {
@@ -122,9 +131,11 @@ fn _pavan_wing_check(w: *PavanWingGeometry, count, err: *PavanError): i64 {
       || _pavan_is_finite(w.twist_tip_rad) == 0) {
         return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "wing geometry contains a non-finite value");
     }
-    if (f64_abs(w.sweep_le_rad) >= _PAVAN_HALF_PI || f64_abs(w.dihedral_rad) >= _PAVAN_HALF_PI) {
+    if (f64_abs(w.sweep_le_rad) >= _PAVAN_HALF_PI || f64_abs(w.dihedral_rad) >= _PAVAN_HALF_PI
+      || f64_abs(w.twist_tip_rad) >= _PAVAN_HALF_PI) {
         return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY,
-          "sweep and dihedral must be within ±90° (sweep={}, dihedral={})", bits[3], bits[4], 0, 0);
+          "sweep, dihedral and twist must be within ±90° (sweep={}, dihedral={}, twist={})", bits[3], bits[4],
+          bits[5], 0);
     }
     if (w.span <= 0.0 || w.root_chord <= 0.0 || w.tip_chord < 0.0) {
         return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY,
@@ -133,13 +144,177 @@ fn _pavan_wing_check(w: *PavanWingGeometry, count, err: *PavanError): i64 {
     }
     if (count != pavan_wing_total_panels(w)) {
         return _pavan_fail(err, PAVAN_ERR_INVALID_GEOMETRY,
-          "panel count {i} does not match wing lattice 2 × {i} × {i} = {i}; generate panels from this wing", count,
-          w.n_span, w.n_chord, pavan_wing_total_panels(w));
+          "panel count {i} does not match wing lattice 2 × {i} × {i}; generate panels from this wing", count,
+          w.n_span, w.n_chord, 0);
     }
     return PAVAN_ERR_NONE;
 }
 
-# ── the lattice ─────────────────────────────────────────────────────────────────────────────────────────────────────
+# ── the lattice in numbers of its own ───────────────────────────────────────────────────────────────────────────────
+#
+# The wing is cut at y = b k/(2N + 1), N the number of strips: even k from −N to N are the strips' edges, and the odd
+# ones between them their middles. The lattice ends a quarter of a strip's width inside each tip, about the best inset
+# by G. R. Hough, NASA SP-405 (1976), p. 328 (https://ntrs.nasa.gov/citations/19760021075).
+#
+# The solution takes b/(2N + 1) for its unit of length, so that y is the whole number k. The point q quarters of a panel
+# behind the leading edge of cut k is then at x = |k| tan Λ + q c(k) and z = |k| tan Γ, c(k) = (2N + 1 − 2|k|) c_r +
+# 2|k| c_t with the chords over 4 n_chord b. The wing's size is gone, and each point's coordinates are whole numbers
+# times four numbers that all points share: a distance between two points is found from the whole numbers' differences,
+# and what is lost in rounding the four is no more than what the wing's own numbers have lost.
+#
+# From there on numbers are pairs of f64s, some 100 bits. Influences rounded to f64s, right to their last bits, cost a
+# circulation more the finer the lattice is: 12 last places for 512 panels, where it takes 2 with pairs.
+
+# `den` = 2N + 1; the tangents of the sweep and dihedral; the chords over 4 n_chord b as pairs; and the tip's twist.
+# `far` is 1 for a longer chord of more than some 2^240 spans, whose fourth power in the lattice's unit may be past the
+# f64s, and for a span of more than some 2^500 such chords: they are not to be used then.
+struct PavanLattice {
+    strips;
+    deep;
+    den;
+    sweep: f64;
+    rise: f64;
+    root: f64;
+    root_low: f64;
+    tip: f64;
+    tip_low: f64;
+    twist: f64;
+    far;
+}
+
+# (a + a′) + (b + b′) as a pair, to some 100 bits of the larger.
+#must_use
+fn _pavan_lattice_sum(a: f64, a_low: f64, b: f64, b_low: f64): (f64, f64) {
+    var s: f64 = a + b;
+    var bb: f64 = s - a;
+    var e: f64 = (a - (s - bb)) + (b - bb) + (a_low + b_low);
+    var hi: f64 = s + e;
+    return (hi, e - (hi - s));
+}
+
+# (a + a′)(b + b′) as a pair, to some 100 bits of the larger.
+#must_use
+fn _pavan_lattice_product(a: f64, a_low: f64, b: f64, b_low: f64): (f64, f64) {
+    var p: f64 = a * b;
+    var e: f64 = f64_fma(a, b, -p) + (a * b_low + a_low * b);
+    var hi: f64 = p + e;
+    return (hi, e - (hi - p));
+}
+
+# (a + a′)/(b + b′) as a pair.
+#must_use
+fn _pavan_lattice_ratio(a: f64, a_low: f64, b: f64, b_low: f64): (f64, f64) {
+    var q: f64 = a / b;
+    var p, e = _pavan_two_prod(q, b);
+    var r: f64 = ((a - p) - e + a_low - q * b_low) / b;
+    var hi: f64 = q + r;
+    return (hi, r - (hi - q));
+}
+
+# √(a + a′) as a pair, a > 0.
+#must_use
+fn _pavan_lattice_root(a: f64, a_low: f64): (f64, f64) {
+    var q: f64 = f64_sqrt(a);
+    var p, e = _pavan_two_prod(q, q);
+    var r: f64 = ((a - p) - e + a_low) / (2.0 * q);
+    var hi: f64 = q + r;
+    return (hi, r - (hi - q));
+}
+
+# Fills `g` in for a wing.
+fn _pavan_lattice_of(g: *PavanLattice, w: *PavanWingGeometry): i64 {
+    g.strips = 2 * w.n_span;
+    g.deep = w.n_chord;
+    g.den = 2 * g.strips + 1;
+    g.sweep = _pavan_tan(w.sweep_le_rad);
+    g.rise = _pavan_tan(w.dihedral_rad);
+    g.twist = w.twist_tip_rad;
+    var span, size = _pavan_split(w.span);
+    var chord, power = _pavan_split(_pavan_max(w.root_chord, w.tip_chord));
+    g.far = power - size > 240 || power - size < -500;
+    var b, b_low = _pavan_two_prod(span, f64_from(4 * g.deep));
+    var h, l = _pavan_lattice_ratio(_pavan_scaled(w.root_chord, -size), 0.0, b, b_low);
+    g.root = h;
+    g.root_low = l;
+    h, l = _pavan_lattice_ratio(_pavan_scaled(w.tip_chord, -size), 0.0, b, b_low);
+    g.tip = h;
+    g.tip_low = l;
+    return 0;
+}
+
+# c(k), a quarter of a panel's chord at the cuts ±k, as a pair.
+#must_use
+fn _pavan_lattice_chord(g: *PavanLattice, k): (f64, f64) {
+    var rh, rl = _pavan_lattice_product(g.root, g.root_low, f64_from(g.den - 2 * k), 0.0);
+    var th, tl = _pavan_lattice_product(g.tip, g.tip_low, f64_from(2 * k), 0.0);
+    return _pavan_lattice_sum(rh, rl, th, tl);
+}
+
+# The tangent of the twist at the cuts ±k: the twist grows evenly from the root to the tip.
+#must_use
+fn _pavan_lattice_twist(twist: f64, k, den): f64 {
+    return _pavan_tan(twist * f64_from(2 * k) / f64_from(den));
+}
+
+# Which way the panels of the two strips ±a face: panel j's upward normal, the product of the diagonals of its corners
+# divided by its last part, is along (slope, ±(lean − (4j + 2) warp), 1), + on the left. `fine` is the slope times
+# 2^_pavan_lattice_fine(twist), and has all its digits where the slope is next to nothing.
+struct PavanTilt { slope: f64; fine: f64; lean: f64; lean_low: f64; warp: f64; }
+
+# 300 for a twist below 2^-400, whose tangent is the angle itself and as much finer, and 0 for any other.
+#must_use
+#pure
+fn _pavan_lattice_fine(twist: f64): i64 {
+    var small: f64 = 0x26F0000000000000;                           # 2^-400
+    if (f64_abs(twist) < small) { return 300; }
+    return 0;
+}
+
+# Tilt i of the list `tilts`.
+#must_use
+fn _pavan_tilt_at(tilts, i): *PavanTilt {
+    return tilts + sizeof(PavanTilt) * i;
+}
+
+# Fills it in. With c and s the chords and the twists' tangents at the strip's inner and outer edges, slope is
+# Σcs/Σc, lean is slope tan Λ + tan Γ, and warp is c_i c_o (s_o − s_i)/Σc; s_o − s_i is the tangent of the
+# twist from one edge to the other times 1 + s_i s_o.
+fn _pavan_lattice_tilt(t: *PavanTilt, g: *PavanLattice, a): i64 {
+    var ci, cil = _pavan_lattice_chord(g, a - 1);
+    var co, col = _pavan_lattice_chord(g, a + 1);
+    var si: f64 = _pavan_lattice_twist(g.twist, a - 1, g.den);
+    var so: f64 = _pavan_lattice_twist(g.twist, a + 1, g.den);
+    t.slope = _pavan_dot2(ci, si, co, so) / (ci + co);
+    t.fine = t.slope;
+    var fine = _pavan_lattice_fine(g.twist);
+    if (fine > 0) {
+        var more: f64 = _pavan_scaled(g.twist, fine);
+        t.fine = ci / (ci + co) * _pavan_lattice_twist(more, a - 1, g.den)
+        + co / (ci + co) * _pavan_lattice_twist(more, a + 1, g.den);
+        t.slope = _pavan_scaled(t.fine, -fine);
+    }
+    var h, l = _pavan_two_prod(t.slope, g.sweep);
+    h, l = _pavan_lattice_sum(h, l, g.rise, 0.0);
+    t.lean = h;
+    t.lean_low = l;
+    var both: f64 = ci * co;
+    if (_pavan_is_normal(both)) {
+        both = both / (ci + co);
+    } else {
+        both = _pavan_min(ci, co) * (_pavan_max(ci, co) / (ci + co));
+    }
+    t.warp = both * _pavan_lattice_twist(g.twist, 2, g.den) * (1.0 + si * so);
+    return 0;
+}
+
+# lean − (4j + 2) warp, as a pair.
+#must_use
+fn _pavan_tilt_side(t: *PavanTilt, j): (f64, f64) {
+    var h, l = _pavan_two_prod(-t.warp, f64_from(4 * j + 2));
+    return _pavan_lattice_sum(t.lean, t.lean_low, h, l);
+}
+
+# ── the panels ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # Panel i of a buffer of PavanVlmPanels.
 #must_use
@@ -148,90 +323,347 @@ fn pavan_vlm_panel_at(panels: *PavanBuf, i): *PavanVlmPanel {
     return p + sizeof(PavanVlmPanel) * i;
 }
 
-# A chordwise cut through the wing: its place on the span, its leading edge, its chord, and the sine of its twist.
-struct PavanWingCut { x: f64; y: f64; z: f64; chord: f64; sin_twist: f64; }
+# 1 for a wing whose panels f64s hold with every number on the way to them: its span and its root chord are between
+# 2^-100 and 2^100 m, its tip chord is no longer than that, and its twist is none or at least 2^-400. It is also 1 for
+# what is no wing, one with a number that is negative or not finite, whose panels are what then comes of it.
+#must_use
+fn _pavan_wing_is_plain(w: *PavanWingGeometry): i64 {
+    if (_pavan_all_finite(w, 6) == 0 || !(w.span >= 0.0 && w.root_chord >= 0.0 && w.tip_chord >= 0.0)) { return 1; }
+    var small: f64 = 0x39B0000000000000;                           # 2^-100
+    var great: f64 = 0x4630000000000000;                           # 2^100
+    var turned: f64 = 0x26F0000000000000;                          # 2^-400
+    return w.span >= small && w.span <= great && w.root_chord >= small && w.root_chord <= great
+    && w.tip_chord <= great && (w.twist_tip_rad == 0.0 || f64_abs(w.twist_tip_rad) >= turned);
+}
 
-# The cut at y = b k/(2N + 1), N the number of strips: even steps of k from −N to N are the strips' edges, and the odd
-# ones their middles. This is Hough's inset: the lattice ends a quarter of a strip's width inside each tip.
-fn _pavan_wing_cut(cut: *PavanWingCut, w: *PavanWingGeometry, k, strips): i64 {
-    var den = 2 * strips + 1;
+# A chordwise cut through the wing in metres: its leading edge, its chord, and the tangent of its twist.
+struct PavanWingCut { x: f64; y: f64; z: f64; chord: f64; twist: f64; }
+
+# The cut k.
+fn _pavan_wing_cut(cut: *PavanWingCut, w: *PavanWingGeometry, g: *PavanLattice, k): i64 {
     var out = 2 * k;
     if (out < 0) { out = -out; }
-    var share: f64 = f64_from(out) / f64_from(den);                        # of the half span
-    var away: f64 = 0.5 * w.span * f64_from(out) / f64_from(den);
-    cut.x = away * _pavan_tan(w.sweep_le_rad);
+    var den: f64 = f64_from(g.den);
+    var away: f64 = w.span * f64_from(out) / (2.0 * den);
+    cut.x = away * g.sweep;
+    cut.z = away * g.rise;
     cut.y = away;
     if (k < 0) { cut.y = -away; }
-    cut.z = away * _pavan_tan(w.dihedral_rad);
-    cut.chord = _pavan_dot2(w.root_chord, f64_from(den - out), w.tip_chord, f64_from(out)) / f64_from(den);
-    cut.sin_twist = _pavan_sin(w.twist_tip_rad * share);
+    cut.chord = _pavan_dot2(w.root_chord, f64_from(g.den - out), w.tip_chord, f64_from(out)) / den;
+    cut.twist = _pavan_lattice_twist(w.twist_tip_rad, out / 2, g.den);
     return 0;
 }
 
-# Puts at `out` the point `part`/`parts` along the cut's chord, dropped by its twist.
-fn _pavan_wing_point(out: *PavanVec3, cut: *PavanWingCut, part, parts): i64 {
-    var back: f64 = cut.chord * f64_from(part) / f64_from(parts);
+# Puts at `out` the point `part` quarters of a panel along the cut's chord, dropped by `drop` of what it is back.
+fn _pavan_wing_point(out: *PavanVec3, cut: *PavanWingCut, part, g: *PavanLattice, drop: f64): i64 {
+    var back: f64 = cut.chord * f64_from(part) / f64_from(4 * g.deep);
     out.x = cut.x + back;
     out.y = cut.y;
-    out.z = f64_fma(-back, cut.sin_twist, cut.z);
+    out.z = f64_fma(-back, drop, cut.z);
     return 0;
 }
 
-# Puts at `out` a − b.
-fn _pavan_vec3_sub(out: *PavanVec3, a: *PavanVec3, b: *PavanVec3): i64 {
-    out.x = a.x - b.x;
-    out.y = a.y - b.y;
-    out.z = a.z - b.z;
+# A strip of a wing: `plain` is the wing's _pavan_wing_is_plain; its place from the left tip; and of a plain wing its
+# two edges and its middle, which way its panels face, and of each panel the chord, the width, and the area as seen from
+# above. `across` is a quarter of that chord as the lattice has it.
+struct PavanWingStrip {
+    plain;
+    at;
+    left: PavanWingCut;
+    middle: PavanWingCut;
+    right: PavanWingCut;
+    tilt: PavanTilt;
+    chord: f64;
+    dy: f64;
+    area: f64;
+    across: f64;
+}
+
+# Makes `s` the strip `at`, the first one or the one after that which it holds.
+fn _pavan_wing_strip(s: *PavanWingStrip, w: *PavanWingGeometry, g: *PavanLattice, at): i64 {
+    s.at = at;
+    if (s.plain == 0) { return 0; }
+    var left = _pavan_field(s, offsetof(PavanWingStrip, left));
+    var right = _pavan_field(s, offsetof(PavanWingStrip, right));
+    var middle = 2 * at + 1 - g.strips;
+    if (at == 0) {
+        _pavan_wing_cut(left, w, g, middle - 1);
+    } else {
+        memcpy(left, right, sizeof(PavanWingCut));
+    }
+    _pavan_wing_cut(_pavan_field(s, offsetof(PavanWingStrip, middle)), w, g, middle);
+    _pavan_wing_cut(right, w, g, middle + 1);
+    if (middle < 0) { middle = -middle; }
+    _pavan_lattice_tilt(_pavan_field(s, offsetof(PavanWingStrip, tilt)), g, middle);
+    s.chord = 0.5 * (s.left.chord + s.right.chord) / f64_from(g.deep);
+    s.dy = w.span / (0.5 * f64_from(g.den));
+    s.area = s.chord * s.dy;
+    var across, across_low = _pavan_lattice_chord(g, middle);
+    s.across = across;
     return 0;
 }
 
-# Puts at `out` a × b, each part within its last places however much it cancels.
-fn _pavan_vec3_cross(out: *PavanVec3, a: *PavanVec3, b: *PavanVec3): i64 {
-    out.x = _pavan_dot2(a.y, b.z, -a.z, b.y);
-    out.y = _pavan_dot2(a.z, b.x, -a.x, b.z);
-    out.z = _pavan_dot2(a.x, b.y, -a.y, b.x);
+# Puts at `p` the panel j of the strip `s`. One of no area faces straight up.
+fn _pavan_wing_panel(p: *PavanVlmPanel, s: *PavanWingStrip, w: *PavanWingGeometry, g: *PavanLattice, j): i64 {
+    if (s.plain == 0) { return _pavan_wide_panel(p, w, g, s.at, j); }
+    var at = p;
+    var left = _pavan_field(s, offsetof(PavanWingStrip, left));
+    var middle = _pavan_field(s, offsetof(PavanWingStrip, middle));
+    var right = _pavan_field(s, offsetof(PavanWingStrip, right));
+    _pavan_wing_point(at + offsetof(PavanVlmPanel, le_left), left, 4 * j, g, s.left.twist);
+    _pavan_wing_point(at + offsetof(PavanVlmPanel, le_right), right, 4 * j, g, s.right.twist);
+    _pavan_wing_point(at + offsetof(PavanVlmPanel, te_right), right, 4 * j + 4, g, s.right.twist);
+    _pavan_wing_point(at + offsetof(PavanVlmPanel, te_left), left, 4 * j + 4, g, s.left.twist);
+    _pavan_wing_point(at + offsetof(PavanVlmPanel, bound_left), left, 4 * j + 1, g, 0.0);
+    _pavan_wing_point(at + offsetof(PavanVlmPanel, bound_right), right, 4 * j + 1, g, 0.0);
+    _pavan_wing_point(at + offsetof(PavanVlmPanel, control_point), middle, 4 * j + 3, g, 0.0);
+    p.chord = s.chord;
+    p.dy = s.dy;
+    p.area = s.area;
+    p.normal.x = 0.0;
+    p.normal.y = 0.0;
+    p.normal.z = 1.0;
+    if (s.across > 0.0 && _pavan_is_finite(s.across) == 1) {
+        var side, low = _pavan_tilt_side(_pavan_field(s, offsetof(PavanWingStrip, tilt)), j);
+        if (2 * s.at >= g.strips) { side = -side; }
+        var length: f64 = f64_sqrt(s.tilt.slope * s.tilt.slope + side * side + 1.0);
+        p.normal.x = s.tilt.slope / length;
+        p.normal.y = side / length;
+        p.normal.z = 1.0 / length;
+        p.area = s.area * length;
+    }
     return 0;
 }
 
-# a · b.
+# ── the panels of any other wing ────────────────────────────────────────────────────────────────────────────────────
+#
+# Its numbers, or their products, may leave the f64s on the way to a panel that does not. The same formulas take
+# numbers of some 100 bits and of any size.
+
+# (hi + lo) 2^e, with 1 ≤ |hi| < 2 and hi + lo a pair; or 0.
+struct PavanWide { hi: f64; lo: f64; e; }
+
+# (hi + lo) 2^e as one, hi not far from 1.
+fn _pavan_wide_set(out: *PavanWide, hi: f64, lo: f64, e): i64 {
+    var m, by = _pavan_split(hi);
+    out.hi = m;
+    out.lo = _pavan_scaled(lo, -by);
+    out.e = e + by;
+    if (m == 0.0) { out.e = 0; }
+    return 0;
+}
+
+# An f64 as one.
+fn _pavan_wide_of(out: *PavanWide, x: f64): i64 {
+    return _pavan_wide_set(out, x, 0.0, 0);
+}
+
+# The f64 nearest one of them.
 #must_use
-fn _pavan_vec3_dot(a: *PavanVec3, b: *PavanVec3): f64 {
-    return _pavan_dot2(a.x, b.x, a.y, b.y) + a.z * b.z;
+fn _pavan_wide_f64(a: *PavanWide): f64 {
+    return _pavan_scaled(a.hi, a.e);
 }
 
-# |a|.
-#must_use
-fn _pavan_vec3_length(a: *PavanVec3): f64 {
-    return _pavan_hypot(_pavan_hypot(a.x, a.y), a.z);
+# a b.
+fn _pavan_wide_times(out: *PavanWide, a: *PavanWide, b: *PavanWide): i64 {
+    var h, l = _pavan_lattice_product(a.hi, a.lo, b.hi, b.lo);
+    return _pavan_wide_set(out, h, l, a.e + b.e);
 }
 
-# Puts at `out` the product of the diagonals of panel j between two cuts, along the panel's upward normal and twice its
-# area long. From its corners it would lose what their coordinates share, so it is written in the panel's own sides:
-# with e = (e_x, Δy, e_z) its leading edge and c, s the cuts' chords over n_chord and sines, it is
-# (Σcs Δy, −Σcs e_x − Σc e_z + c_l c_r (s_r − s_l), Σc Δy).
-fn _pavan_wing_normal(out: *PavanVec3, w: *PavanWingGeometry, left: *PavanWingCut, right: *PavanWingCut, j): i64 {
-    var deep: f64 = f64_from(w.n_chord);
-    var cl: f64 = left.chord / deep;
-    var cr: f64 = right.chord / deep;
-    var sl: f64 = left.sin_twist;
-    var sr: f64 = right.sin_twist;
-    var dy: f64 = w.span / f64_from(4 * w.n_span + 1) * 2.0;
-    var outward: f64 = dy;
-    if (left.y < 0.0) { outward = -dy; }
-    var before: f64 = f64_from(j);
-    var ex: f64 = outward * _pavan_tan(w.sweep_le_rad) + before * (cr - cl);
-    var ez: f64 = outward * _pavan_tan(w.dihedral_rad) - before * _pavan_dot2(cr, sr, -cl, sl);
-    var drop: f64 = _pavan_dot2(cl, sl, cr, sr);
-    out.x = drop * dy;
-    out.y = cl * cr * (sr - sl) - _pavan_dot2(drop, ex, cl + cr, ez);
-    out.z = (cl + cr) * dy;
+# a n/d, for whole numbers.
+fn _pavan_wide_part(out: *PavanWide, a: *PavanWide, n, d): i64 {
+    var h, l = _pavan_lattice_product(a.hi, a.lo, f64_from(n), 0.0);
+    h, l = _pavan_lattice_ratio(h, l, f64_from(d), 0.0);
+    return _pavan_wide_set(out, h, l, a.e);
+}
+
+# a/b.
+fn _pavan_wide_over(out: *PavanWide, a: *PavanWide, b: *PavanWide): i64 {
+    var h, l = _pavan_lattice_ratio(a.hi, a.lo, b.hi, b.lo);
+    return _pavan_wide_set(out, h, l, a.e - b.e);
+}
+
+# a + s b, s being 1 or −1.
+fn _pavan_wide_plus(out: *PavanWide, a: *PavanWide, s: f64, b: *PavanWide): i64 {
+    if (b.hi == 0.0) { return _pavan_wide_set(out, a.hi, a.lo, a.e); }
+    if (a.hi == 0.0) { return _pavan_wide_set(out, s * b.hi, s * b.lo, b.e); }
+    var most = a.e;
+    if (b.e > most) { most = b.e; }
+    var h, l = _pavan_lattice_sum(_pavan_scaled(a.hi, a.e - most), _pavan_scaled(a.lo, a.e - most),
+      _pavan_scaled(s * b.hi, b.e - most), _pavan_scaled(s * b.lo, b.e - most));
+    return _pavan_wide_set(out, h, l, most);
+}
+
+# √a, a > 0.
+fn _pavan_wide_root(out: *PavanWide, a: *PavanWide): i64 {
+    var odd = a.e & 1;
+    var by: f64 = f64_from(1 + odd);
+    var h, l = _pavan_lattice_root(by * a.hi, by * a.lo);
+    return _pavan_wide_set(out, h, l, (a.e - odd) / 2);
+}
+
+# A chordwise cut: how far it is from the root, its chord, and the tangent of its twist.
+struct PavanWideCut { away: PavanWide; chord: PavanWide; twist: PavanWide; }
+
+# The tangent of the twist at the cuts ±k. A small angle is its own tangent, to a third of its square.
+fn _pavan_wide_twist(out: *PavanWide, twist: f64, k, den): i64 {
+    _pavan_wide_of(out, twist);
+    _pavan_wide_part(out, out, 2 * k, den);
+    if (out.e < -60) { return 0; }
+    return _pavan_wide_of(out, _pavan_lattice_twist(twist, k, den));
+}
+
+# The cuts ±k.
+fn _pavan_wide_cut(cut: *PavanWideCut, w: *PavanWingGeometry, den, k): i64 {
+    var tip: PavanWide;
+    var away = _pavan_field(cut, offsetof(PavanWideCut, away));
+    var chord = _pavan_field(cut, offsetof(PavanWideCut, chord));
+    _pavan_wide_of(away, w.span);
+    _pavan_wide_part(away, away, k, den);
+    _pavan_wide_of(chord, w.root_chord);
+    _pavan_wide_part(chord, chord, den - 2 * k, den);
+    _pavan_wide_of(&tip, w.tip_chord);
+    _pavan_wide_part(&tip, &tip, 2 * k, den);
+    _pavan_wide_plus(chord, chord, 1.0, &tip);
+    return _pavan_wide_twist(_pavan_field(cut, offsetof(PavanWideCut, twist)), w.twist_tip_rad, k, den);
+}
+
+# Puts at `out` the point n/d of the cut's chord back, on the side `y` of the wing, 1 or −1; on the twisted sheet, or
+# without its twist.
+fn _pavan_wide_point(out: *PavanVec3, cut: *PavanWideCut, g: *PavanLattice, y: f64, n, d, twisted): i64 {
+    var away = _pavan_field(cut, offsetof(PavanWideCut, away));
+    var back: PavanWide;
+    var way: PavanWide;
+    var slant: PavanWide;
+    _pavan_wide_part(&back, _pavan_field(cut, offsetof(PavanWideCut, chord)), n, d);
+    _pavan_wide_of(&slant, g.sweep);
+    _pavan_wide_times(&way, away, &slant);
+    _pavan_wide_plus(&way, &way, 1.0, &back);
+    out.x = _pavan_wide_f64(&way);
+    out.y = _pavan_wide_f64(away);
+    if (y < 0.0 && out.y > 0.0) { out.y = -out.y; }
+    _pavan_wide_of(&slant, g.rise);
+    _pavan_wide_times(&way, away, &slant);
+    if (twisted) {
+        _pavan_wide_times(&back, &back, _pavan_field(cut, offsetof(PavanWideCut, twist)));
+        _pavan_wide_plus(&way, &way, -1.0, &back);
+    }
+    out.z = _pavan_wide_f64(&way);
+    return 0;
+}
+
+# Puts at `p` the panel j of the strip `at` from the left tip: _pavan_wing_panel's, by _pavan_lattice_tilt's formulas.
+fn _pavan_wide_panel(p: *PavanVlmPanel, w: *PavanWingGeometry, g: *PavanLattice, at, j): i64 {
+    var inner: PavanWideCut;
+    var middle: PavanWideCut;
+    var outer: PavanWideCut;
+    var a = 2 * at + 1 - g.strips;
+    var y: f64 = 1.0;
+    var left: *PavanWideCut = &inner;
+    var right: *PavanWideCut = &outer;
+    if (a < 0) {
+        a = -a;
+        y = -1.0;
+        left = &outer;
+        right = &inner;
+    }
+    _pavan_wide_cut(&inner, w, g.den, a - 1);
+    _pavan_wide_cut(&middle, w, g.den, a);
+    _pavan_wide_cut(&outer, w, g.den, a + 1);
+    var d = 4 * g.deep;
+    var to = p;
+    _pavan_wide_point(to + offsetof(PavanVlmPanel, le_left), left, g, y, 4 * j, d, 1);
+    _pavan_wide_point(to + offsetof(PavanVlmPanel, le_right), right, g, y, 4 * j, d, 1);
+    _pavan_wide_point(to + offsetof(PavanVlmPanel, te_right), right, g, y, 4 * j + 4, d, 1);
+    _pavan_wide_point(to + offsetof(PavanVlmPanel, te_left), left, g, y, 4 * j + 4, d, 1);
+    _pavan_wide_point(to + offsetof(PavanVlmPanel, bound_left), left, g, y, 4 * j + 1, d, 0);
+    _pavan_wide_point(to + offsetof(PavanVlmPanel, bound_right), right, g, y, 4 * j + 1, d, 0);
+    _pavan_wide_point(to + offsetof(PavanVlmPanel, control_point), &middle, g, y, 4 * j + 3, d, 0);
+    # The chords' sum, the width and the area as seen from above.
+    var chords: PavanWide;
+    var width: PavanWide;
+    var area: PavanWide;
+    var ci = _pavan_field(&inner, offsetof(PavanWideCut, chord));
+    var co = _pavan_field(&outer, offsetof(PavanWideCut, chord));
+    _pavan_wide_plus(&chords, ci, 1.0, co);
+    _pavan_wide_part(&area, &chords, 1, 2 * g.deep);
+    p.chord = _pavan_wide_f64(&area);
+    _pavan_wide_of(&width, w.span);
+    _pavan_wide_part(&width, &width, 2, g.den);
+    p.dy = _pavan_wide_f64(&width);
+    p.normal.x = 0.0;
+    p.normal.y = 0.0;
+    p.normal.z = 1.0;
+    p.area = 0.0;
+    if (chords.hi == 0.0 || width.hi == 0.0) { return 0; }
+    _pavan_wide_times(&area, &area, &width);
+    # The slope, Σcs/Σc.
+    var slope: PavanWide;
+    var more: PavanWide;
+    var si = _pavan_field(&inner, offsetof(PavanWideCut, twist));
+    var so = _pavan_field(&outer, offsetof(PavanWideCut, twist));
+    _pavan_wide_times(&slope, ci, si);
+    _pavan_wide_times(&more, co, so);
+    _pavan_wide_plus(&slope, &slope, 1.0, &more);
+    _pavan_wide_over(&slope, &slope, &chords);
+    # (4j + 2) warp. The lattice's unit of length is half the width: it is c_i c_o (s_o − s_i)/Σc times (4j + 2) over
+    # 2 deep widths.
+    var one: PavanWide;
+    var warp: PavanWide;
+    _pavan_wide_of(&one, 1.0);
+    _pavan_wide_times(&more, si, so);
+    _pavan_wide_plus(&more, &more, 1.0, &one);
+    _pavan_wide_twist(&warp, w.twist_tip_rad, 2, g.den);
+    _pavan_wide_times(&warp, &warp, &more);
+    _pavan_wide_times(&warp, &warp, ci);
+    _pavan_wide_over(&warp, &warp, &chords);
+    _pavan_wide_times(&warp, &warp, co);
+    _pavan_wide_over(&warp, &warp, &width);
+    _pavan_wide_part(&warp, &warp, 4 * j + 2, 2 * g.deep);
+    # The side, slope tan Λ + tan Γ − (4j + 2) warp, and the length of all three.
+    var side: PavanWide;
+    var length: PavanWide;
+    _pavan_wide_of(&more, g.sweep);
+    _pavan_wide_times(&side, &slope, &more);
+    _pavan_wide_of(&more, g.rise);
+    _pavan_wide_plus(&side, &side, 1.0, &more);
+    _pavan_wide_plus(&side, &side, -1.0, &warp);
+    _pavan_wide_times(&length, &slope, &slope);
+    _pavan_wide_plus(&length, &length, 1.0, &one);
+    _pavan_wide_times(&more, &side, &side);
+    _pavan_wide_plus(&length, &length, 1.0, &more);
+    _pavan_wide_root(&length, &length);
+    _pavan_wide_over(&slope, &slope, &length);
+    p.normal.x = _pavan_wide_f64(&slope);
+    _pavan_wide_over(&side, &side, &length);
+    p.normal.y = -y * _pavan_wide_f64(&side);
+    _pavan_wide_over(&one, &one, &length);
+    p.normal.z = _pavan_wide_f64(&one);
+    _pavan_wide_times(&area, &area, &length);
+    p.area = _pavan_wide_f64(&area);
     return 0;
 }
 
 # Fills the buffer `out` with the PavanVlmPanels of a wing: strip by strip from the left tip, and each from its leading
-# edge back. The strips are even, and end a quarter of a strip's width inside each tip (Hough), with which ten per half
-# span have C_L and the span efficiency to about 0.2 %. PAVAN_ERR_OUT_OF_MEMORY, with none, when they cannot be had; a
-# lattice count below 1 gives none.
+# edge back. The strips are even, and end a quarter of a strip's width inside each tip (Hough).
+#
+# How many it takes was tried on wings of aspect ratios from 3 to 20 swept by −20° to 45°, with one and two panels a
+# chord, against 160 per half span. Ten have C_L to 0.8 % without twist. On straight wings from 6 to 12 whose tip is not
+# pointed it is 0.3 %, and 0.2 % in the span efficiency. A pointed tip puts that off by up to 2 %, and sweep by 45°
+# makes it 1.5 % high at an aspect ratio of 10 and 5 % at 20. Twist that takes lift away leaves the error: with 5° of
+# washout C_L is up to 1.3 % off at an angle of 5°, and at 3° 2.6 %, and the efficiency 8 %. Eighty have all of this
+# to 0.2 %. More panels a chord make it a little worse: with 16 a sweep of 45° has the efficiency 2.6 % and 6 % high.
+#
+# With dihedral the halves of the wing face each other, and what one does to the other is right only where a strip is
+# narrow beside the way between them: the steeper the wing, and the longer, the more strips it takes. At an aspect ratio
+# of 6 (of the projected span, and with one panel a chord) ten have C_L to 1 % and the span efficiency to 0.4 % up to
+# 60°; but the efficiency is 4 % above what 320 give at 70°, 14 % at 75° and 47 % at 80°, where 160 are still 0.8 %
+# above it. Beyond 60°, double the strips until the result stands still. The efficiency is on the projected span and
+# may be more than 1: a slender V-wing's is DeYoung's (NASA CR-3357, eq. A15).
+#
+# `out` is empty or holds panels: drop a buffer of solutions with pavan_vlm_solutions_drop first.
+# PAVAN_ERR_OUT_OF_MEMORY, with none, when they cannot be had; a lattice count below 1 gives none.
+#must_use
 fn pavan_vlm_generate_panels(out: *PavanBuf, wing: *PavanWingGeometry): i64 {
     out.len = 0;
     var count = pavan_wing_total_panels(wing);
@@ -241,44 +673,23 @@ fn pavan_vlm_generate_panels(out: *PavanBuf, wing: *PavanWingGeometry): i64 {
         #endif
         return PAVAN_ERR_OUT_OF_MEMORY;
     }
-    var strips = 2 * wing.n_span;
-    var parts = 4 * wing.n_chord;
-    var left: PavanWingCut;
-    var right: PavanWingCut;
-    var middle: PavanWingCut;
+    var g: PavanLattice;
+    _pavan_lattice_of(&g, wing);
+    var s: PavanWingStrip;
+    s.plain = _pavan_wing_is_plain(wing);
     var i = 0;
     while (out.len < count) {
-        _pavan_wing_cut(&left, wing, 2 * i - strips, strips);
-        _pavan_wing_cut(&middle, wing, 2 * i + 1 - strips, strips);
-        _pavan_wing_cut(&right, wing, 2 * i + 2 - strips, strips);
+        _pavan_wing_strip(&s, wing, &g, i);
         var j = 0;
-        while (j < wing.n_chord) {
+        while (j < g.deep) {
             var p: *PavanVlmPanel = pavan_vlm_panel_at(out, out.len);
-            var at = p;
-            _pavan_wing_point(at + offsetof(PavanVlmPanel, le_left), &left, 4 * j, parts);
-            _pavan_wing_point(at + offsetof(PavanVlmPanel, le_right), &right, 4 * j, parts);
-            _pavan_wing_point(at + offsetof(PavanVlmPanel, te_right), &right, 4 * j + 4, parts);
-            _pavan_wing_point(at + offsetof(PavanVlmPanel, te_left), &left, 4 * j + 4, parts);
-            _pavan_wing_point(at + offsetof(PavanVlmPanel, bound_left), &left, 4 * j + 1, parts);
-            _pavan_wing_point(at + offsetof(PavanVlmPanel, bound_right), &right, 4 * j + 1, parts);
-            _pavan_wing_point(at + offsetof(PavanVlmPanel, control_point), &middle, 4 * j + 3, parts);
-            _pavan_wing_normal(at + offsetof(PavanVlmPanel, normal), wing, &left, &right, j);
-            var length: f64 = _pavan_vec3_length(at + offsetof(PavanVlmPanel, normal));
-            if (length > 0.0) {
-                p.normal.x = p.normal.x / length;
-                p.normal.y = p.normal.y / length;
-                p.normal.z = p.normal.z / length;
-            } else {
-                #ifdef PAVAN_LOGGING
+            _pavan_wing_panel(p, &s, wing, &g, j);
+            #ifdef PAVAN_LOGGING
+            # The area of a very small panel is 0 as an f64, and the panel is sound.
+            if (!(p.area > 0.0 || (p.dy > 0.0 && p.chord > 0.0 && p.normal.z > 0.0))) {
                 _pavan_warn("degenerate VLM panel at span index {i}, chord index {i}: zero normal", i, j);
-                #endif
-                p.normal.x = 0.0;
-                p.normal.y = 0.0;
-                p.normal.z = 1.0;
             }
-            p.area = 0.5 * length;
-            p.chord = 0.5 * (left.chord + right.chord) / f64_from(wing.n_chord);
-            p.dy = 2.0 * wing.span / f64_from(2 * strips + 1);
+            #endif
             out.len = out.len + 1;
             j = j + 1;
         }
@@ -287,95 +698,417 @@ fn pavan_vlm_generate_panels(out: *PavanBuf, wing: *PavanWingGeometry): i64 {
     return PAVAN_ERR_NONE;
 }
 
+# 1 when `panels`, as many as the wing has, are what pavan_vlm_generate_panels makes of it, number for number: a zero
+# may have either sign. The solution takes its geometry from the wing: a panel that was moved or turned would count for
+# nothing.
+#must_use
+fn _pavan_wing_owns(wing: *PavanWingGeometry, panels: *PavanBuf): i64 {
+    var g: PavanLattice;
+    _pavan_lattice_of(&g, wing);
+    var s: PavanWingStrip;
+    s.plain = _pavan_wing_is_plain(wing);
+    var own: PavanVlmPanel;
+    var i = 0;
+    while (i < panels.len) {
+        if (i % g.deep == 0) { _pavan_wing_strip(&s, wing, &g, i / g.deep); }
+        _pavan_wing_panel(&own, &s, wing, &g, i % g.deep);
+        var made: *f64 = &own;
+        var given: *f64 = pavan_vlm_panel_at(panels, i);
+        var k = 0;
+        while (k < sizeof(PavanVlmPanel) / 8) {
+            if (!(made[k] == given[k])) { return 0; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
 # ── what a vortex induces ───────────────────────────────────────────────────────────────────────────────────────────
 
-# Puts at `v` 4π times the velocity (m/s) at the point `p` of a vortex segment from `a` to `b` of 1 m²/s, by Biot and
-# Savart: (r₁ × r₂)(|r₁| + |r₂|)/(|r₁||r₂|(|r₁||r₂| + r₁·r₂)), r₁ and r₂ being p − a and p − b. Nothing cancels in it
-# but the last bracket, when p is beside the segment: there it is |r₁ × r₂|²/(|r₁||r₂| − r₁·r₂). The product of any two
-# sides of the triangle p, a, b is the same vector, and the two shortest give it best. Nothing for a segment of no
-# length, or in its core.
-fn _pavan_segment(v: *PavanVec3, p: *PavanVec3, a: *PavanVec3, b: *PavanVec3): i64 {
-    var r1: PavanVec3;
-    var r2: PavanVec3;
-    var r0: PavanVec3;
-    _pavan_vec3_sub(&r1, p, a);
-    _pavan_vec3_sub(&r2, p, b);
-    _pavan_vec3_sub(&r0, b, a);
-    var s0: f64 = _pavan_vec3_dot(&r0, &r0);
-    var s1: f64 = _pavan_vec3_dot(&r1, &r1);
-    var s2: f64 = _pavan_vec3_dot(&r2, &r2);
-    if (s0 >= s1 && s0 >= s2) {
-        _pavan_vec3_cross(v, &r1, &r2);
-    } elif (s1 >= s2) {
-        _pavan_vec3_cross(v, &r0, &r2);
-    } else {
-        _pavan_vec3_cross(v, &r0, &r1);
+# e for 2^e ≤ |x| < 2^(e + 1), held to between −1022 and 1022.
+#must_use
+fn _pavan_exponent(x: f64): i64 {
+    var e = ((load64(&x) >> 52) & 0x7FF) - 1023;
+    if (e < -1022) { return -1022; }
+    if (e > 1022) { return 1022; }
+    return e;
+}
+
+# 2^e, −1022 ≤ e ≤ 1023.
+#must_use
+fn _pavan_two_to(e): f64 {
+    var bits = (1023 + e) << 52;
+    return load64(&bits);
+}
+
+# Side i of the triangle whose sides are at `sides`: three f64s each.
+#must_use
+fn _pavan_side_at(sides, i): *f64 {
+    return sides + 24 * i;
+}
+
+# Puts at `side` the one from `a` to `b`, `by` times.
+fn _pavan_side(side: *f64, a: *PavanVec3, b: *PavanVec3, by: f64): i64 {
+    var from: *f64 = a;
+    var to: *f64 = b;
+    var i = 0;
+    while (i < 3) {
+        side[i] = by * to[i] - by * from[i];
+        i = i + 1;
     }
-    var square: f64 = _pavan_vec3_dot(v, v);
-    var factor: f64 = 0.0;
-    if (s0 > 0.0 && square > _PAVAN_VORTEX_CORE * s0 * _pavan_min(s1, s2)) {
-        var l1: f64 = f64_sqrt(s1);
-        var l2: f64 = f64_sqrt(s2);
-        var both: f64 = l1 * l2;
-        var along: f64 = _pavan_vec3_dot(&r1, &r2);
-        if (along >= 0.0) {
-            factor = (l1 + l2) / (both * (both + along));
-        } else {
-            factor = (l1 + l2) * (both - along) / (both * square);
-        }
-    }
-    v.x = v.x * factor;
-    v.y = v.y * factor;
-    v.z = v.z * factor;
     return 0;
 }
 
+# Puts at `sides` those from `a` to `b`, from `b` to `p` and from `p` to `a`, `by` times. Returns 1, or 0 when one is
+# past the f64s.
+fn _pavan_triangle(sides, p: *PavanVec3, a: *PavanVec3, b: *PavanVec3, by: f64): i64 {
+    _pavan_side(_pavan_side_at(sides, 0), a, b, by);
+    _pavan_side(_pavan_side_at(sides, 1), b, p, by);
+    _pavan_side(_pavan_side_at(sides, 2), p, a, by);
+    return _pavan_all_finite(sides, 9);
+}
+
+# The length of a side as (m, e), m 2^e, and at `unit` the side over 2^e. e is 0 for a side between 2^-300 and 2^300,
+# which f64s have room for as it is; for any other 1 ≤ m < 4, or m = 0.
+#must_use
+fn _pavan_side_length(unit: *f64, side: *f64): (f64, i64) {
+    var most: f64 = _pavan_max(_pavan_max(f64_abs(side[0]), f64_abs(side[1])), f64_abs(side[2]));
+    var small: f64 = 0x2D30000000000000;                           # 2^-300
+    var great: f64 = 0x52B0000000000000;                           # 2^300
+    var e = 0;
+    var i = 0;
+    if (most > small && most < great) {
+        while (i < 3) {
+            unit[i] = side[i];
+            i = i + 1;
+        }
+    } else {
+        var m, power = _pavan_split(most);
+        e = power;
+        while (i < 3) {
+            unit[i] = _pavan_scaled(side[i], -e);
+            i = i + 1;
+        }
+    }
+    return (f64_sqrt(unit[0] * unit[0] + unit[1] * unit[1] + unit[2] * unit[2]), e);
+}
+
+# 1 when f64s have room for a b and for what rounding takes off it: it is 0, or between 2^-900 and 2^900.
+#must_use
+#pure
+fn _pavan_roomy(a: f64, b: f64): i64 {
+    var x: f64 = a * b;
+    var e = (load64(&x) >> 52) & 2047;
+    return (e > 123 && e < 1923) || a == 0.0 || b == 0.0;
+}
+
+# a b − c d as (m, e), m 2^e, right to the last bits of m however much of the two products cancels. With `plain`, e is
+# 0 where f64s have room for both.
+#must_use
+fn _pavan_part(plain, a: f64, b: f64, c: f64, d: f64): (f64, i64) {
+    if (plain && _pavan_roomy(a, b) && _pavan_roomy(c, d)) { return (_pavan_dot2(a, b, -c, d), 0); }
+    var am, ae = _pavan_split(a);
+    var bm, be = _pavan_split(b);
+    var cm, ce = _pavan_split(c);
+    var dm, de = _pavan_split(d);
+    var first = ae + be;
+    var second = ce + de;
+    if (cm * dm == 0.0) { return (am * bm, first); }
+    if (am * bm == 0.0) { return (-cm * dm, second); }
+    var most = first;
+    if (second > most) { most = second; }
+    return (_pavan_dot2(am, _pavan_scaled(bm, first - most), -cm, _pavan_scaled(dm, second - most)), most);
+}
+
 # Puts at `out` the velocity (m/s) at the point `p` of a vortex segment from `a` to `b` of circulation 1 m²/s, by Biot
-# and Savart's law; nothing for a segment of no length, or in its core. Returns PAVAN_ERR_NONE.
+# and Savart's law with r₁ = p − a and r₂ = p − b:
+#     (r₁ × r₂)(|r₁| + |r₂|)/(4π |r₁||r₂|(|r₁||r₂| + r₁·r₂)).
+# Beside the segment the last bracket cancels: there it is |r₁ × r₂|²/(|r₁||r₂| − r₁·r₂).
+#
+# The sides b − a, p − b and a − p go round the triangle: the product of each and the next is r₁ × r₂. Its
+# parts cancel too, by any amount, and which two sides they are taken from decides what is left. Each part is taken from
+# the first side and another, so that the one left out is not the smallest in both of the part's directions: then the
+# sides' own rounding moves it no more than the last bits of the points' coordinates do.
+#
+# Nothing for a segment of no length, or in its core. The segment may be of any size and the point at any distance:
+# lengths, products and the factor before them are pairs (m, e) that stand for m 2^e, and only the velocity itself may
+# leave the f64s. Returns PAVAN_ERR_NONE.
 fn pavan_biot_savart_segment(out: *PavanVec3, p: *PavanVec3, a: *PavanVec3, b: *PavanVec3): i64 {
-    var v: PavanVec3;
-    _pavan_segment(&v, p, a, b);
-    out.x = v.x * _PAVAN_INV_4PI;
-    out.y = v.y * _PAVAN_INV_4PI;
-    out.z = v.z * _PAVAN_INV_4PI;
+    var sides: f64[9];
+    var units: f64[9];
+    var l: f64[3];                                                          # the sides' lengths, l 2^size
+    var size: i64[3];
+    var up = 0;
+    if (_pavan_triangle(&sides, p, a, b, 1.0) == 0) {
+        up = 2;                                                             # a quarter of it, 4 times the velocity
+        _pavan_triangle(&sides, p, a, b, 0.25);
+    }
+    var i = 0;
+    while (i < 3) {
+        var m, e = _pavan_side_length(_pavan_side_at(&units, i), _pavan_side_at(&sides, i));
+        l[i] = m;
+        size[i] = e;
+        i = i + 1;
+    }
+    var plain = (size[0] | size[1] | size[2]) == 0;                         # every side is as it is
+    var first: *f64 = _pavan_side_at(&sides, 0);
+    var next: *f64 = _pavan_side_at(&sides, 1);
+    var last: *f64 = _pavan_side_at(&sides, 2);
+    var v: f64[3];
+    var power: i64[3];
+    i = 0;
+    while (i < 3) {
+        var j = (i + 1) % 3;
+        var k = (i + 2) % 3;
+        if (f64_abs(last[j]) < f64_abs(next[j]) && f64_abs(last[k]) < f64_abs(next[k])) {
+            var m, e = _pavan_part(plain, last[j], first[k], last[k], first[j]);
+            v[i] = m;
+            power[i] = e;
+        } else {
+            var m, e = _pavan_part(plain, first[j], next[k], first[k], next[j]);
+            v[i] = m;
+            power[i] = e;
+        }
+        i = i + 1;
+    }
+    # The greatest part's power of 2; 0 when all three are as they are, and their squares have room.
+    var most = 0;
+    var top: f64 = _pavan_max(_pavan_max(f64_abs(v[0]), f64_abs(v[1])), f64_abs(v[2]));
+    if (plain == 0 || (power[0] | power[1] | power[2]) != 0 || _pavan_roomy(top, top) == 0 || top == 0.0) {
+        most = -10000;                                                      # below every part's
+        i = 0;
+        while (i < 3) {
+            if (v[i] != 0.0) {
+                var m, e = _pavan_split(v[i]);
+                v[i] = m;
+                power[i] = power[i] + e;
+                if (power[i] > most) { most = power[i]; }
+            }
+            i = i + 1;
+        }
+    }
+    var square: f64 = 0.0;                                                  # |r₁ × r₂|² over 2^(2 most)
+    i = 0;
+    while (i < 3) {
+        var part: f64 = _pavan_scaled(v[i], power[i] - most);
+        square = square + part * part;
+        i = i + 1;
+    }
+    # The distance to the nearer end, times the segment's length and the core's 1e-4.
+    var near = 1;
+    if (l[2] < _pavan_scaled(l[1], size[1] - size[2])) { near = 2; }
+    var core: f64 = _pavan_scaled(l[0] * l[near], size[0] + size[near] - most);
+    var factor: f64 = 0.0;
+    var rest = 0;
+    if (square > _PAVAN_VORTEX_CORE * core * core) {
+        var ends, to = _pavan_plus(l[1], size[1], l[2], size[2]);
+        var r2: *f64 = _pavan_side_at(&units, 1);
+        var r1: *f64 = _pavan_side_at(&units, 2);                           # this one is −r₁
+        var both: f64 = l[1] * l[2];
+        var along: f64 = -(_pavan_dot2(r1[0], r2[0], r1[1], r2[1]) + r1[2] * r2[2]);
+        if (along >= 0.0) {
+            factor = ends / both / (both + along);
+            rest = to - 2 * (size[1] + size[2]);
+        } else {
+            factor = ends / both * ((both - along) / square);
+            rest = to - 2 * most;
+        }
+    }
+    factor = factor * _PAVAN_INV_4PI;
+    out.x = _pavan_scaled(v[0] * factor, power[0] + rest - up);
+    out.y = _pavan_scaled(v[1] * factor, power[1] + rest - up);
+    out.z = _pavan_scaled(v[2] * factor, power[2] + rest - up);
     return PAVAN_ERR_NONE;
 }
 
-# g, with 4π times the velocity at `p` of a vortex of 1 m²/s from `a` along +x to infinity being (0, −z g, y g),
-# (x, y, z) = p − a and r its length: g = (1 + x/r)/(y² + z²), which is 1/(r (r − x)). 0 in the core.
+# g, with 4π times the velocity at a point of a vortex of 1 m²/s along +x to infinity being (0, −z g, y g), where
+# (x, y, z) is the point from the vortex's end, h = y² + z² > 0 and r = √(x² + h): g = (1 + x/r)/h, which is
+# 1/(r (r − x)). All of them are pairs.
 #must_use
-fn _pavan_leg(p: *PavanVec3, a: *PavanVec3): f64 {
-    var x: f64 = p.x - a.x;
-    var y: f64 = p.y - a.y;
-    var z: f64 = p.z - a.z;
-    var h: f64 = y * y + z * z;
-    var square: f64 = x * x + h;
-    if (h <= _PAVAN_VORTEX_CORE * square) { return 0.0; }
-    var r: f64 = f64_sqrt(square);
-    if (x < 0.0) { return 1.0 / (r * (r - x)); }
-    return (1.0 + x / r) / h;
+fn _pavan_leg(x: f64, x_low: f64, h: f64, h_low: f64, r: f64, r_low: f64): (f64, f64) {
+    if (x < 0.0) {
+        var bh, bl = _pavan_lattice_sum(r, r_low, -x, -x_low);
+        bh, bl = _pavan_lattice_product(bh, bl, r, r_low);
+        return _pavan_lattice_ratio(1.0, 0.0, bh, bl);
+    }
+    var th, tl = _pavan_lattice_sum(r, r_low, x, x_low);
+    var uh, ul = _pavan_lattice_product(r, r_low, h, h_low);
+    return _pavan_lattice_ratio(th, tl, uh, ul);
 }
 
-# The normal velocity at panel i's control point of a horseshoe of 1 m²/s on panel j, in from downstream to the bound
-# vortex's left end, along it and out again.
+# (r₁ + r₂)/(r₁r₂ (r₁r₂ + d)): pavan_biot_savart_segment's factor from pairs, r₁ and r₂ being the
+# distances to the segment's ends, d the product r₁·r₂ of the vectors and `q` the square of |r₁ × r₂|.
 #must_use
-fn _pavan_horseshoe(pi: *PavanVlmPanel, pj: *PavanVlmPanel): f64 {
-    var at = _pavan_field(pi, offsetof(PavanVlmPanel, control_point));
-    var ends = _pavan_field(pj, offsetof(PavanVlmPanel, bound_left));
-    var v: PavanVec3;
-    _pavan_segment(&v, at, ends, ends + sizeof(PavanVec3));
-    var left: f64 = _pavan_leg(at, ends);
-    var right: f64 = _pavan_leg(at, ends + sizeof(PavanVec3));
-    var y: f64 = pi.control_point.y;
-    var z: f64 = pi.control_point.z;
-    v.y = v.y - _pavan_dot2(z - pj.bound_right.z, right, pj.bound_left.z - z, left);
-    v.z = v.z + _pavan_dot2(y - pj.bound_right.y, right, pj.bound_left.y - y, left);
-    return _pavan_vec3_dot(&v, _pavan_field(pi, offsetof(PavanVlmPanel, normal))) * _PAVAN_INV_4PI;
+fn _pavan_bound(r1: f64, r1_low: f64, r2: f64, r2_low: f64, d: f64, d_low: f64, q: f64, q_low: f64): (f64, f64) {
+    var th, tl = _pavan_lattice_sum(r1, r1_low, r2, r2_low);
+    var bh, bl = _pavan_lattice_product(r1, r1_low, r2, r2_low);
+    if (d >= 0.0) {
+        var ch, cl = _pavan_lattice_sum(bh, bl, d, d_low);
+        ch, cl = _pavan_lattice_product(ch, cl, bh, bl);
+        return _pavan_lattice_ratio(th, tl, ch, cl);
+    }
+    var ch, cl = _pavan_lattice_sum(bh, bl, -d, -d_low);
+    th, tl = _pavan_lattice_product(th, tl, ch, cl);
+    bh, bl = _pavan_lattice_product(bh, bl, q, q_low);
+    return _pavan_lattice_ratio(th, tl, bh, bl);
+}
+
+# ── the system ──────────────────────────────────────────────────────────────────────────────────────────────────────
+#
+# The wing and the stream are the same on both sides, and so is the flow: the unknowns are the left half's circulations,
+# each with its mirror's. In the lattice's own numbers the straight lines of bound vortices make the sums short. Panel
+# j's line is at x = |k| m + (4j + 1) c(0), m = tan Λ + 2 (4j + 1)(tip − root); a control point at the cut −a is
+# E = (4(i − j) + 2) c(a) behind it. For the segments of one side r₁ × r₂ is the same vector from the root to the
+# tip: −2E (0, tan Γ, 1) on the left, and 2(2a tan Γ, E tan Γ, −(E + 2a m)) on the right.
+
+# What the strip −a sees of an edge pair ±c, c falling by 2 from the tip, and of the strips between it and the last:
+# y² + z² to the left and the right edge, and the parts of r₁·r₂ in y and z, all as pairs.
+struct PavanEdge {
+    left: f64;
+    left_low: f64;
+    right: f64;
+    right_low: f64;
+    left_dot: f64;
+    left_dot_low: f64;
+    right_dot: f64;
+    right_dot_low: f64;
+}
+
+# Edge pair e of the list `edges`.
+#must_use
+fn _pavan_edge_at(edges, e): *PavanEdge {
+    return edges + sizeof(PavanEdge) * e;
+}
+
+# Fills in the n_span + 1 of them.
+fn _pavan_lattice_edges(edges: *PavanEdge, g: *PavanLattice, a): i64 {
+    var th, tl = _pavan_two_prod(g.rise, g.rise);
+    var oh, ol = _pavan_lattice_sum(1.0, 0.0, th, tl);
+    var e = 0;
+    var c = g.strips;
+    while (c >= 0) {
+        var one: *PavanEdge = _pavan_edge_at(edges, e);
+        var w: f64 = f64_from((a - c) * (a - c));
+        var h, l = _pavan_lattice_product(oh, ol, w, 0.0);
+        one.left = h;
+        one.left_low = l;
+        h, l = _pavan_lattice_product(th, tl, w, 0.0);
+        h, l = _pavan_lattice_sum(f64_from((a + c) * (a + c)), 0.0, h, l);
+        one.right = h;
+        one.right_low = l;
+        w = f64_from((a - c) * (a - c - 2));
+        h, l = _pavan_lattice_product(oh, ol, w, 0.0);
+        one.left_dot = h;
+        one.left_dot_low = l;
+        h, l = _pavan_lattice_product(th, tl, w, 0.0);
+        h, l = _pavan_lattice_sum(f64_from((a + c) * (a + c + 2)), 0.0, h, l);
+        one.right_dot = h;
+        one.right_dot_low = l;
+        e = e + 1;
+        c = c - 2;
+    }
+    return 0;
+}
+
+# Puts in `row` and `low`, pairs, what the vortices of the panels j of every strip and its mirror induce at the control
+# point of panel i of the strip −a, along its normal and times 4π; `t` is that strip's tilt.
+fn _pavan_lattice_row(row: *f64, low: *f64, g: *PavanLattice, edges: *PavanEdge, t: *PavanTilt, a, i, j): i64 {
+    # The normal's part in y times tan Γ, and one more and one less than that.
+    var nh, nl = _pavan_tilt_side(t, i);
+    nh, nl = _pavan_lattice_product(nh, nl, g.rise, 0.0);
+    var ph, pl = _pavan_lattice_sum(1.0, 0.0, nh, nl);
+    var qh, ql = _pavan_lattice_sum(1.0, 0.0, -nh, -nl);
+    var th, tl = _pavan_two_prod(g.rise, g.rise);
+    var ch, cl = _pavan_lattice_chord(g, a);
+    var behind, behind_low = _pavan_lattice_product(ch, cl, f64_from(4 * (i - j) + 2), 0.0);
+    var lean, lean_low = _pavan_lattice_sum(g.tip, g.tip_low, -g.root, -g.root_low);
+    lean, lean_low = _pavan_lattice_product(lean, lean_low, f64_from(8 * j + 2), 0.0);
+    lean, lean_low = _pavan_lattice_sum(lean, lean_low, g.sweep, 0.0);
+    # The left segments' product r₁ × r₂ along the normal, and its square; then the right ones'.
+    var lh, ll = _pavan_lattice_product(behind, behind_low, ph, pl);
+    lh = -2.0 * lh;
+    ll = -2.0 * ll;
+    var sh, sl = _pavan_lattice_product(behind, behind_low, behind, behind_low);
+    var uh, ul = _pavan_lattice_product(sh, sl, th, tl);                             # (E tan Γ)²
+    var left_square, left_square_low = _pavan_lattice_sum(sh, sl, uh, ul);
+    left_square = 4.0 * left_square;
+    left_square_low = 4.0 * left_square_low;
+    var ah, al = _pavan_lattice_product(lean, lean_low, f64_from(2 * a), 0.0);
+    ah, al = _pavan_lattice_sum(ah, al, behind, behind_low);                     # E + 2a m
+    sh, sl = _pavan_lattice_product(ah, al, ah, al);
+    var right_square, right_square_low = _pavan_lattice_sum(sh, sl, uh, ul);
+    sh, sl = _pavan_lattice_product(th, tl, f64_from(4 * a * a), 0.0);
+    right_square, right_square_low = _pavan_lattice_sum(right_square, right_square_low, sh, sl);
+    right_square = 4.0 * right_square;
+    right_square_low = 4.0 * right_square_low;
+    sh, sl = _pavan_two_prod(-g.rise, t.slope);
+    sh, sl = _pavan_lattice_sum(sh, sl, lean, lean_low);
+    sh, sl = _pavan_lattice_product(sh, sl, f64_from(2 * a), 0.0);
+    var rh, rl = _pavan_lattice_product(behind, behind_low, qh, ql);
+    rh, rl = _pavan_lattice_sum(rh, rl, sh, sl);
+    rh = -2.0 * rh;
+    rl = -2.0 * rl;
+    # From the tips in: x to the edges ±c, the same for both, their distances, and what their legs induce.
+    var x: f64 = 0.0;
+    var x_low: f64 = 0.0;
+    var left: f64 = 0.0;
+    var left_low: f64 = 0.0;
+    var right: f64 = 0.0;
+    var right_low: f64 = 0.0;
+    var legs: f64 = 0.0;
+    var legs_low: f64 = 0.0;
+    var e = 0;
+    while (2 * e <= g.strips) {
+        var edge: *PavanEdge = _pavan_edge_at(edges, e);
+        var c = g.strips - 2 * e;
+        var w: f64 = f64_from(a - c);
+        var xh, xl = _pavan_lattice_product(lean, lean_low, w, 0.0);
+        xh, xl = _pavan_lattice_sum(xh, xl, behind, behind_low);
+        sh, sl = _pavan_lattice_product(xh, xl, xh, xl);
+        uh, ul = _pavan_lattice_sum(sh, sl, edge.left, edge.left_low);
+        var l1, l1_low = _pavan_lattice_root(uh, ul);
+        uh, ul = _pavan_lattice_sum(sh, sl, edge.right, edge.right_low);
+        var l2, l2_low = _pavan_lattice_root(uh, ul);
+        # In at the left edge and out at the right one: −w (1 + n) of the left leg and (a + c) + w n of the right.
+        uh, ul = _pavan_leg(xh, xl, edge.left, edge.left_low, l1, l1_low);
+        sh, sl = _pavan_lattice_product(ph, pl, -w, 0.0);
+        uh, ul = _pavan_lattice_product(uh, ul, sh, sl);
+        var vh, vl = _pavan_leg(xh, xl, edge.right, edge.right_low, l2, l2_low);
+        sh, sl = _pavan_lattice_product(nh, nl, w, 0.0);
+        sh, sl = _pavan_lattice_sum(f64_from(a + c), 0.0, sh, sl);
+        vh, vl = _pavan_lattice_product(vh, vl, sh, sl);
+        uh, ul = _pavan_lattice_sum(uh, ul, vh, vl);
+        if (e > 0) {
+            var h, l = _pavan_lattice_sum(uh, ul, -legs, -legs_low);
+            var dh, dl = _pavan_lattice_product(x, x_low, xh, xl);
+            sh, sl = _pavan_lattice_sum(dh, dl, edge.left_dot, edge.left_dot_low);
+            sh, sl = _pavan_bound(left, left_low, l1, l1_low, sh, sl, left_square, left_square_low);
+            sh, sl = _pavan_lattice_product(sh, sl, lh, ll);
+            h, l = _pavan_lattice_sum(h, l, sh, sl);
+            sh, sl = _pavan_lattice_sum(dh, dl, edge.right_dot, edge.right_dot_low);
+            sh, sl = _pavan_bound(right, right_low, l2, l2_low, sh, sl, right_square, right_square_low);
+            sh, sl = _pavan_lattice_product(sh, sl, rh, rl);
+            h, l = _pavan_lattice_sum(h, l, sh, sl);
+            row[(e - 1) * g.deep + j] = h;
+            low[(e - 1) * g.deep + j] = l;
+        }
+        x = xh;
+        x_low = xl;
+        left = l1;
+        left_low = l1_low;
+        right = l2;
+        right_low = l2_low;
+        legs = uh;
+        legs_low = ul;
+        e = e + 1;
+    }
+    return 0;
 }
 
 # ── the solution ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-# Makes `s` a solution with nothing in it.
+# Makes `s` a solution with nothing in it. Its lists come from the freelist.
 fn pavan_vlm_solution_init(s: *PavanVlmSolution): i64 {
     s.cl = 0.0;
     s.cdi = 0.0;
@@ -414,137 +1147,320 @@ fn pavan_vlm_solutions_drop(solutions: *PavanBuf): i64 {
 #pure
 fn pavan_vlm_oswald_efficiency(cl: f64, cdi: f64, aspect_ratio: f64): f64 {
     if (cdi == 0.0 || aspect_ratio <= 0.0) { return 1.0; }
-    return cl * cl / (_PAVAN_PI * aspect_ratio * cdi);
+    return _pavan_product(cl, cl, 1.0, 1.0, _PAVAN_PI, aspect_ratio, cdi);
 }
 
-# Fills in the coefficients of a solution whose `circulation` holds the panels', in a stream of 1 m/s, and whose
-# `span_cl` has room for the strips'.
-fn _pavan_vlm_loads(out: *PavanVlmSolution, panels: *PavanBuf, wing: *PavanWingGeometry): i64 {
-    var strips = 2 * wing.n_span;
-    var deep = wing.n_chord;
-    var gamma: *f64 = _pavan_buf_cells(_pavan_field(out, offsetof(PavanVlmSolution, circulation)));
-    # First each strip's circulation, in the place of its lift coefficient.
-    var strip: *f64 = _pavan_buf_cells(_pavan_field(out, offsetof(PavanVlmSolution, span_cl)));
-    var lift: f64 = 0.0;
-    var lift_lost: f64 = 0.0;
-    var moment: f64 = 0.0;
-    var moment_lost: f64 = 0.0;
-    var i = 0;
-    while (i < strips) {
-        var sum: f64 = 0.0;
-        var lost: f64 = 0.0;
-        var j = 0;
-        while (j < deep) {
-            var p: *PavanVlmPanel = pavan_vlm_panel_at(panels, i * deep + j);
-            var g: f64 = gamma[i * deep + j];
-            var s, e = _pavan_two_sum(sum, g);
-            sum = s;
-            lost = lost + e;
-            # Each panel's lift is at its bound vortex.
-            s, e = _pavan_two_sum(moment, -0.5 * (p.bound_left.x + p.bound_right.x) * g * p.dy);
-            moment = s;
-            moment_lost = moment_lost + e;
-            j = j + 1;
-        }
-        strip[i] = sum + lost;
-        var one: *PavanVlmPanel = pavan_vlm_panel_at(panels, i * deep);
-        var t, f = _pavan_two_sum(lift, strip[i] * one.dy);
-        lift = t;
-        lift_lost = lift_lost + f;
-        i = i + 1;
-    }
-    # Kutta and Joukowski: a force ρVΓ per metre, over ½ρV²S.
-    var per: f64 = 2.0 / pavan_wing_reference_area(wing);
-    out.cl = (lift + lift_lost) * per;
-    out.cm = (moment + moment_lost) * per / _pavan_wing_mean_chord(wing);
+# What a solve works in, beside its system: the low halves of the matrix; the right side, its rate with the angle times
+# the angle's sine, the low halves of the unknowns, a residual, a correction and the low halves of one more row; two
+# f64s for each strip; the strips' tilts, from the left tip to the root; and the edges.
+struct PavanVlmRoom {
+    low: *f64;
+    b: *f64;
+    turn: *f64;
+    x_low: *f64;
+    rest: *f64;
+    step: *f64;
+    spare: *f64;
+    strip: *f64;
+    tilts: *PavanTilt;
+    edges: *PavanEdge;
+}
 
-    # The induced drag, from the wake where it crosses the plane of the strips' front bound vortices: a trailing vortex
-    # at each edge of a strip, as strong as the step in circulation there, washes the middle of every strip. (These are
-    # the velocities at the wing, half of those far behind it.)
-    var drag: f64 = 0.0;
-    var drag_lost: f64 = 0.0;
-    i = 0;
-    while (i < strips) {
-        var p: *PavanVlmPanel = pavan_vlm_panel_at(panels, i * deep);
-        var dy: f64 = p.bound_right.y - p.bound_left.y;
-        var dz: f64 = p.bound_right.z - p.bound_left.z;
-        var y: f64 = 0.5 * (p.bound_left.y + p.bound_right.y);
-        var z: f64 = 0.5 * (p.bound_left.z + p.bound_right.z);
-        var wash: f64 = 0.0;
-        var wash_lost: f64 = 0.0;
-        var j = 0;
-        while (j <= strips) {
-            var ry: f64 = y;
-            var rz: f64 = z;
-            var step: f64 = 0.0;
-            if (j < strips) {
-                var from: *PavanVlmPanel = pavan_vlm_panel_at(panels, j * deep);
-                ry = y - from.bound_left.y;
-                rz = z - from.bound_left.z;
-                step = strip[j];
-            } else {
-                var tip: *PavanVlmPanel = pavan_vlm_panel_at(panels, (j - 1) * deep);
-                ry = y - tip.bound_right.y;
-                rz = z - tip.bound_right.z;
-            }
-            if (j > 0) { step = step - strip[j - 1]; }
-            var square: f64 = ry * ry + rz * rz;
-            if (square > 0.0) {
-                var s, e = _pavan_two_sum(wash, step * _pavan_dot2(ry, dy, rz, dz) / square);
-                wash = s;
-                wash_lost = wash_lost + e;
-            }
-            j = j + 1;
-        }
-        var t, f = _pavan_two_sum(drag, strip[i] * (wash + wash_lost));
-        drag = t;
-        drag_lost = drag_lost + f;
-        i = i + 1;
-    }
-    out.cdi = (drag + drag_lost) * _PAVAN_INV_4PI * per;
-    out.oswald_efficiency = pavan_vlm_oswald_efficiency(out.cl, out.cdi, pavan_wing_aspect_ratio(wing));
+# The bytes it takes for `m` unknowns on `n` strips; and its places in the `m`-row system's spare bytes.
+#must_use
+#pure
+fn _pavan_vlm_room_size(m, n): i64 {
+    return 8 * m * m + 48 * m + 16 * n + sizeof(PavanTilt) * n + sizeof(PavanEdge) * (n + 1);
+}
 
-    i = 0;
-    while (i < strips) {
-        var chord: f64 = 0.0;
-        var j = 0;
-        while (j < deep) {
-            chord = chord + pavan_vlm_panel_at(panels, i * deep + j).chord;
-            j = j + 1;
-        }
-        if (chord > 0.0) {
-            strip[i] = 2.0 * strip[i] / chord;
-        } else {
-            strip[i] = 0.0;
-        }
-        i = i + 1;
-    }
-    out.span_cl.len = strips;
+fn _pavan_vlm_room_of(r: *PavanVlmRoom, s: *PavanSystem, n): i64 {
+    var m = s.n;
+    var at = _pavan_field(s.extra, 0);
+    r.low = at;
+    r.b = at + 8 * m * m;
+    r.turn = r.b + m;
+    r.x_low = r.turn + m;
+    r.rest = r.x_low + m;
+    r.step = r.rest + m;
+    r.spare = r.step + m;
+    r.strip = r.spare + m;
+    at = at + 8 * m * m + 48 * m + 16 * n;
+    r.tilts = at;
+    r.edges = at + sizeof(PavanTilt) * n;
     return 0;
 }
 
-# Puts at `out`, whose lists have room, the solution for one angle of attack, by the factored system `s`; `b` is n f64s
-# of scratch. Returns 1, or 0 when the system has no finite solution.
-#must_use
-fn _pavan_vlm_angle(out: *PavanVlmSolution, s: *PavanSystem, panels: *PavanBuf, wing: *PavanWingGeometry, alpha: f64,
-  v_inf: f64, b: *f64): i64 {
-    var n = panels.len;
-    var sin_a, cos_a = _pavan_sin_cos(alpha);
+# Fills in the system's matrix.
+fn _pavan_vlm_matrix(s: *PavanSystem, r: *PavanVlmRoom, g: *PavanLattice): i64 {
+    var m = s.n;
     var i = 0;
-    while (i < n) {
-        var p: *PavanVlmPanel = pavan_vlm_panel_at(panels, i);
-        b[i] = -_pavan_dot2(cos_a, p.normal.x, sin_a, p.normal.z);
+    while (i < m) {
+        var a = g.strips - 1 - 2 * (i / g.deep);
+        var tilt: *PavanTilt = _pavan_tilt_at(r.tilts, i / g.deep);
+        if (i % g.deep == 0) {
+            _pavan_lattice_tilt(tilt, g, a);
+            _pavan_lattice_edges(r.edges, g, a);
+        }
+        var j = 0;
+        while (j < g.deep) {
+            _pavan_lattice_row(s.cells + i * m, r.low + i * m, g, r.edges, tilt, a, i % g.deep, j);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The least that a circulation, or what it moves by with the span and the angle, may be of the greatest one, 2^−40:
+# the unknowns are right to some 100 bits of the greatest, and what is far below it has fewer.
+const _PAVAN_VLM_LEAST = 0.0000000000009094947017729282379150390625;
+
+# What a row of the pairs' matrix, `row` and `low`, leaves of its right side `b` for the unknowns x and `x_low`.
+#must_use
+fn _pavan_vlm_rest(row: *f64, low: *f64, b: f64, x: *f64, x_low: *f64, m): f64 {
+    var hi: f64 = b;
+    var lo: f64 = 0.0;
+    var j = 0;
+    while (j < m) {
+        var p, pe = _pavan_two_prod(row[j], x[j]);
+        var t, te = _pavan_two_sum(hi, -p);
+        hi = t;
+        lo = lo + (te - pe) - (row[j] * x_low[j] + low[j] * x[j]);
+        j = j + 1;
+    }
+    return hi + lo;
+}
+
+# 1 when every one of the unknowns, the greatest of which is `most`, can be told to its last bits; 0 when one cannot.
+#
+# Two things make one small. A slender wing of aspect ratio A carries A² of its leading edge's load behind it: that is
+# small whatever the wing's last bits are, and below _PAVAN_VLM_LEAST its own last bits are lost. But one that only
+# passes through zero, at some angle of a twisted wing, moves with the numbers given as the others do: half an ulp of
+# them moves it by more than the solution is off. So the span and the angle are made greater by 2^−20 of themselves,
+# and what the unknowns change by then, 2^20 times, counts as well. Both, for a slender wing's loads all turn with the
+# angle alone, and at no angle there is only the span.
+#must_use
+fn _pavan_vlm_told(s: *PavanSystem, r: *PavanVlmRoom, g: *PavanLattice, x: *f64, most: f64): i64 {
+    var m = s.n;
+    var small = 0;
+    var i = 0;
+    while (i < m) {
+        small = small | (f64_abs(x[i]) < _PAVAN_VLM_LEAST * most);
+        i = i + 1;
+    }
+    if (small == 0) { return 1; }
+    var part: f64 = 0.00000095367431640625;
+    var wider: PavanLattice;
+    memcpy(&wider, g, sizeof(PavanLattice));
+    var h, l = _pavan_lattice_sum(g.root, g.root_low, -part * g.root, -part * g.root_low);
+    wider.root = h;
+    wider.root_low = l;
+    h, l = _pavan_lattice_sum(g.tip, g.tip_low, -part * g.tip, -part * g.tip_low);
+    wider.tip = h;
+    wider.tip_low = l;
+    var rest: *f64 = r.rest;
+    var step: *f64 = r.step;
+    var b: *f64 = r.b;
+    var turn: *f64 = r.turn;
+    var tilt: PavanTilt;
+    i = 0;
+    while (i < m) {
+        var a = g.strips - 1 - 2 * (i / g.deep);
+        if (i % g.deep == 0) {
+            _pavan_lattice_tilt(&tilt, &wider, a);
+            _pavan_lattice_edges(r.edges, &wider, a);
+        }
+        var j = 0;
+        while (j < g.deep) {
+            _pavan_lattice_row(step, r.spare, &wider, r.edges, &tilt, a, i % g.deep, j);
+            j = j + 1;
+        }
+        rest[i] = _pavan_vlm_rest(step, r.spare, b[i], x, r.x_low, m) + part * turn[i];
+        i = i + 1;
+    }
+    if (_pavan_system_solve(s, rest, step) == 0) { return 0; }
+    i = 0;
+    while (i < m) {
+        if (f64_abs(x[i]) + f64_abs(step[i]) / part < _PAVAN_VLM_LEAST * most) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Puts at `x` and r.x_low the unknowns as pairs, for the right side r.b: the f64 system's solution, corrected by its
+# residual in the pairs' until each one stands still, or moves by less than counts beside the greatest. Returns 1, or 0
+# when that does not come about or one of them cannot be told.
+#must_use
+fn _pavan_vlm_unknowns(s: *PavanSystem, r: *PavanVlmRoom, g: *PavanLattice, x: *f64): i64 {
+    var m = s.n;
+    var x_low: *f64 = r.x_low;
+    var rest: *f64 = r.rest;
+    var step: *f64 = r.step;
+    var b: *f64 = r.b;
+    if (_pavan_system_solve(s, b, x) == 0) { return 0; }
+    memset(x_low, 0, 8 * m);
+    var round = 0;
+    while (round < 12) {
+        var i = 0;
+        while (i < m) {
+            rest[i] = _pavan_vlm_rest(s.cells + m * i, r.low + m * i, b[i], x, x_low, m);
+            i = i + 1;
+        }
+        if (_pavan_system_solve(s, rest, step) == 0) { return 0; }
+        var most: f64 = 0.0;
+        i = 0;
+        while (i < m) {
+            var h, l = _pavan_lattice_sum(x[i], x_low[i], step[i], 0.0);
+            x[i] = h;
+            x_low[i] = l;
+            most = _pavan_max(most, f64_abs(h));
+            i = i + 1;
+        }
+        var still = 1;
+        i = 0;
+        while (i < m) {
+            var beside: f64 = _pavan_max(f64_abs(x[i]), 16.0 * _PAVAN_VLM_LEAST * most);
+            still = still & (f64_abs(step[i]) <= 0.000000000000000001 * beside);
+            i = i + 1;
+        }
+        if (still == 1) { return _pavan_vlm_told(s, r, g, x, most); }
+        round = round + 1;
+    }
+    return 0;
+}
+
+# Fills in the coefficients and the strips' lift coefficients of a solution, whose lists have room, from the unknowns x
+# and r.x_low, the left half's circulations over 4π units of length in a stream of 1 m/s and over 2^power. Returns 1,
+# or 0 when one is past the f64s.
+fn _pavan_vlm_loads(out: *PavanVlmSolution, r: *PavanVlmRoom, g: *PavanLattice, x: *f64, sin_a: f64, cos_a: f64,
+  power): i64 {
+    var half = g.strips / 2;
+    var x_low: *f64 = r.x_low;
+    var strip: *f64 = r.strip;                                     # each strip's circulation, a pair
+    var span_cl: *f64 = _pavan_buf_cells(_pavan_field(out, offsetof(PavanVlmSolution, span_cl)));
+    var lift: f64 = 0.0;
+    var lift_low: f64 = 0.0;
+    var moment: f64 = 0.0;
+    var moment_low: f64 = 0.0;
+    # A bound vortex's middle is a tan Λ + (4j + 1) c(a) downstream of the root's leading edge and a tan Γ above it.
+    var aft: f64 = _pavan_dot2(g.sweep, cos_a, g.rise, sin_a);
+    var i = 0;
+    while (i < half) {
+        var a = g.strips - 1 - 2 * i;
+        var chord, chord_low = _pavan_lattice_chord(g, a);
+        var h: f64 = 0.0;
+        var l: f64 = 0.0;
+        var j = 0;
+        while (j < g.deep) {
+            var k = i * g.deep + j;
+            h, l = _pavan_lattice_sum(h, l, x[k], x_low[k]);
+            # The lift is normal to the stream: its arm about that edge lies along the stream.
+            var arm: f64 = _pavan_dot2(f64_from(a), aft, f64_from(4 * j + 1) * chord, cos_a);
+            var p, e = _pavan_two_prod(arm, x[k]);
+            moment, moment_low = _pavan_lattice_sum(moment, moment_low, p, e);
+            j = j + 1;
+        }
+        strip[2 * i] = h;
+        strip[2 * i + 1] = l;
+        lift, lift_low = _pavan_lattice_sum(lift, lift_low, h, l);
+        span_cl[i] = _pavan_scaled(2.0 * _PAVAN_PI * h / (f64_from(g.deep) * chord), power);
+        span_cl[g.strips - 1 - i] = span_cl[i];
+        i = i + 1;
+    }
+    # Kutta and Joukowski: a force ρVΓ per metre, over ½ρV²S.
+    var both: f64 = g.root + g.tip;
+    var aspect: f64 = 0.5 / (f64_from(g.deep) * both);
+    var den: f64 = f64_from(g.den);
+    var per: f64 = 32.0 * _PAVAN_PI * aspect / (den * den);
+    var cl: f64 = lift * per;
+    # The mean aerodynamic chord of the linear taper, ⅔ (c_r² + c_r c_t + c_t²)/(c_r + c_t), over the span: with t
+    # the shorter chord over the longer one, ⅔ (1 + t + t²)/(1 + t) of the longer.
+    var most: f64 = _pavan_max(g.root, g.tip);
+    var t: f64 = _pavan_min(g.root, g.tip) / most;
+    var mean: f64 = f64_from(8 * g.deep) * most * (1.0 + t * (1.0 + t)) / (3.0 * (1.0 + t));
+    out.cm = _pavan_scaled(-moment * per / (den * mean), power);
+
+    # The induced drag, from the wake where it crosses the plane of the strips' bound vortices: a trailing vortex at
+    # each edge of a strip, as strong as the step in circulation there, washes the middle of every strip. (These are the
+    # velocities at the wing, half of those far behind it.) The two vortices at the edges ±c, of opposite strengths,
+    # wash the middle at −a by 4c (a + c)/((c − a)((a + c)² + (c − a)² tan² Γ)).
+    var tt: f64 = g.rise * g.rise;
+    var drag: f64 = 0.0;
+    var drag_low: f64 = 0.0;
+    i = 0;
+    while (i < half) {
+        var a = g.strips - 1 - 2 * i;
+        var wash: f64 = 0.0;
+        var wash_low: f64 = 0.0;
+        var j = 0;
+        while (j < half) {
+            var c = g.strips - 2 * j;
+            var h: f64 = strip[2 * j];
+            var l: f64 = strip[2 * j + 1];
+            if (j > 0) { h, l = _pavan_lattice_sum(h, l, -strip[2 * j - 2], -strip[2 * j - 1]); }
+            var apart: f64 = f64_from((c - a) * (c - a)) * tt + f64_from((a + c) * (a + c));
+            var p, e = _pavan_two_prod(h, f64_from(4 * c * (a + c)) / (f64_from(c - a) * apart));
+            wash, wash_low = _pavan_lattice_sum(wash, wash_low, p, e);
+            j = j + 1;
+        }
+        var p, e = _pavan_two_prod(strip[2 * i], wash);
+        drag, drag_low = _pavan_lattice_sum(drag, drag_low, p, e);
+        i = i + 1;
+    }
+    var cdi: f64 = 0.5 * per * drag;
+    out.oswald_efficiency = pavan_vlm_oswald_efficiency(cl, cdi, aspect);
+    out.cl = _pavan_scaled(cl, power);
+    out.cdi = _pavan_scaled(cdi, 2 * power);
+    out.span_cl.len = g.strips;
+    return _pavan_is_finite(out.cl + out.cdi + out.cm + out.oswald_efficiency);
+}
+
+# Puts at `out`, whose lists have room, the solution for one angle of attack, by the factored system `s`. Returns 1, or
+# 0 when it has no finite solution.
+#must_use
+fn _pavan_vlm_angle(out: *PavanVlmSolution, s: *PavanSystem, r: *PavanVlmRoom, g: *PavanLattice, span: f64, alpha: f64,
+  v_inf: f64): i64 {
+    var m = s.n;
+    var sin_a, cos_a = _pavan_sin_cos(alpha);
+    var b: *f64 = r.b;
+    var turn: *f64 = r.turn;
+    var most: f64 = 0.0;
+    var fine = _pavan_lattice_fine(g.twist);
+    var sine: f64 = _pavan_scaled(sin_a, fine);
+    var i = 0;
+    while (i < m) {
+        var tilt: *PavanTilt = _pavan_tilt_at(r.tilts, i / g.deep);
+        b[i] = -_pavan_dot2(cos_a, tilt.fine, sine, 1.0);
+        most = _pavan_max(most, f64_abs(b[i]));
+        i = i + 1;
+    }
+    # At a size of about 1, where the squares of the loads are f64s however small the angle and the twist.
+    var power = _pavan_exponent(most);
+    var up: f64 = _pavan_two_to(-power);
+    power = power - fine;
+    i = 0;
+    while (i < m) {
+        var tilt: *PavanTilt = _pavan_tilt_at(r.tilts, i / g.deep);
+        b[i] = b[i] * up;
+        turn[i] = sine * (sin_a * tilt.slope - cos_a) * up;
         i = i + 1;
     }
     var gamma: *f64 = _pavan_buf_cells(_pavan_field(out, offsetof(PavanVlmSolution, circulation)));
-    if (_pavan_system_solve(s, b, gamma) == 0) { return 0; }
-    out.circulation.len = n;
-    _pavan_vlm_loads(out, panels, wing);
+    if (_pavan_vlm_unknowns(s, r, g, gamma) == 0) { return 0; }
+    if (_pavan_vlm_loads(out, r, g, gamma, sin_a, cos_a, power) == 0) { return 0; }
+    # Times 4π units of length and the speed.
+    var unit, size = _pavan_split(span);
+    unit = unit / f64_from(g.den) * _PAVAN_PI;
+    power = power + size + 2;
     i = 0;
-    while (i < n) {
-        gamma[i] = gamma[i] * v_inf;
+    while (i < m) {
+        var h, e = _pavan_split(gamma[i]);
+        h, e = _pavan_times(h * unit, e, v_inf);
+        gamma[i] = _pavan_scaled(h, e + power);
+        gamma[(g.strips - 1 - i / g.deep) * g.deep + i % g.deep] = gamma[i];
         i = i + 1;
     }
+    out.circulation.len = 2 * m;
     return 1;
 }
 
@@ -563,18 +1479,28 @@ fn _pavan_vlm_check(panels: *PavanBuf, wing: *PavanWingGeometry, v_inf: f64, err
         return _pavan_fail(err, PAVAN_ERR_INVALID_VELOCITY, "freestream velocity must be positive and finite, got {}",
           load64(&v_inf), 0, 0, 0);
     }
-    return _pavan_wing_check(wing, n, err);
+    var e = _pavan_wing_check(wing, n, err);
+    if (e == PAVAN_ERR_NONE && _pavan_wing_owns(wing, panels) == 0) {
+        return _pavan_refuse(err, PAVAN_ERR_INVALID_GEOMETRY, "the panels are not this wing's; generate them again");
+    }
+    return e;
 }
 
 # Fills the buffer `out` with the PavanVlmSolutions of `count` angles of attack (rad), f64s at `alphas`, in a stream of
-# `v_inf` m/s: the matrix is factored once for all. `panels` are pavan_vlm_generate_panels' for this wing.
-# pavan_vlm_solutions_drop frees them.
+# `v_inf` m/s: the matrix is factored once for all. `panels` are pavan_vlm_generate_panels' for this wing, as it made
+# them. pavan_vlm_solutions_drop frees them. `out` is empty or holds an earlier call's solutions, which are freed: drop
+# a buffer that held anything else with pavan_buf_drop first. The list comes from its owner, the solutions' own lists
+# from the freelist.
 #
 # PAVAN_ERR_INVALID_GEOMETRY for fewer than 2 panels or more than PAVAN_MAX_VLM_PANELS, panels that are not the wing's,
-# or a wing with a value that is not finite, a span or root chord that is not positive, a negative tip chord, or a sweep
-# or dihedral of a right angle or more; PAVAN_ERR_INVALID_VELOCITY for a speed that is not positive and finite;
-# PAVAN_ERR_INVALID_ANGLE for an angle that is not finite; PAVAN_ERR_COMPUTATION for a singular system;
-# PAVAN_ERR_OUT_OF_MEMORY. `out` is as it was then.
+# or a wing with a value that is not finite, a span or root chord that is not positive, a negative tip chord, or a
+# sweep, dihedral or twist of a right angle or more; PAVAN_ERR_INVALID_VELOCITY for a speed that is not positive and
+# finite; PAVAN_ERR_INVALID_ANGLE for an angle that is not finite; PAVAN_ERR_COMPUTATION for a singular system, a chord
+# of more than some 2^240 spans, a span of more than some 2^500 chords, a coefficient past the f64s, or a circulation
+# that is below 2^−40 of the greatest for the wing's slenderness: that is so under an aspect ratio of about 1e-6 with
+# 2 panels per chord, and of 1e-4 with 256; PAVAN_ERR_OUT_OF_MEMORY. `out` is as it was then. The wing itself may be of
+# any size. A circulation past the f64s, of a speed near the greatest of them, is no error: it is infinite.
+#must_use
 fn pavan_vlm_solve_multi(out: *PavanBuf, panels: *PavanBuf, wing: *PavanWingGeometry, alphas: *f64, count, v_inf: f64,
   err: *PavanError): i64 {
     var e = _pavan_vlm_check(panels, wing, v_inf, err);
@@ -589,31 +1515,32 @@ fn pavan_vlm_solve_multi(out: *PavanBuf, panels: *PavanBuf, wing: *PavanWingGeom
         k = k + 1;
     }
     var n = panels.len;
+    var why = "the wing's system is singular, or a circulation lost in its rounding";
     var made: PavanBuf;
     pavan_buf_init(&made, out.owner);
     var s: PavanSystem;
-    e = _pavan_system_init(&s, n, 8 * n);
+    e = _pavan_system_init(&s, n / 2, _pavan_vlm_room_size(n / 2, wing.n_span));
     if (e == PAVAN_ERR_NONE) { e = _pavan_buf_reserve(&made, count, sizeof(PavanVlmSolution)); }
     if (e == PAVAN_ERR_NONE) {
-        var a: *f64 = s.cells;
-        var i = 0;
-        while (i < n) {
-            var j = 0;
-            while (j < n) {
-                a[i * n + j] = _pavan_horseshoe(pavan_vlm_panel_at(panels, i), pavan_vlm_panel_at(panels, j));
-                j = j + 1;
-            }
-            i = i + 1;
+        var r: PavanVlmRoom;
+        _pavan_vlm_room_of(&r, &s, wing.n_span);
+        var g: PavanLattice;
+        _pavan_lattice_of(&g, wing);
+        if (g.far) {
+            e = PAVAN_ERR_COMPUTATION;
+            why = "the wing's span and its chord are too far apart";
+        } else {
+            _pavan_vlm_matrix(&s, &r, &g);
+            if (_pavan_system_factor(&s) == 0) { e = PAVAN_ERR_COMPUTATION; }
         }
-        if (_pavan_system_factor(&s) == 0) { e = PAVAN_ERR_COMPUTATION; }
         while (made.len < count && e == PAVAN_ERR_NONE) {
             var one: *PavanVlmSolution = pavan_vlm_solution_at(&made, made.len);
             pavan_vlm_solution_init(one);
             made.len = made.len + 1;
             var lists = _pavan_field(one, offsetof(PavanVlmSolution, span_cl));
-            e = _pavan_buf_reserve(lists, 2 * wing.n_span, 8) | _pavan_buf_reserve(lists + sizeof(PavanBuf), n, 8);
+            e = _pavan_buf_reserve(lists, g.strips, 8) | _pavan_buf_reserve(lists + sizeof(PavanBuf), n, 8);
             if (e == PAVAN_ERR_NONE
-              && _pavan_vlm_angle(one, &s, panels, wing, alphas[made.len - 1], v_inf, s.extra) == 0) {
+              && _pavan_vlm_angle(one, &s, &r, &g, wing.span, alphas[made.len - 1], v_inf) == 0) {
                 e = PAVAN_ERR_COMPUTATION;
             }
         }
@@ -621,10 +1548,8 @@ fn pavan_vlm_solve_multi(out: *PavanBuf, panels: *PavanBuf, wing: *PavanWingGeom
     _pavan_system_drop(&s);
     if (e != PAVAN_ERR_NONE) {
         pavan_vlm_solutions_drop(&made);
-        if (e == PAVAN_ERR_COMPUTATION) {
-            return _pavan_refuse(err, e, "the influence system of the wing is singular");
-        }
-        return _pavan_refuse(err, e, "no memory for the vortex lattice");
+        if (e != PAVAN_ERR_COMPUTATION) { why = "no memory for the vortex lattice"; }
+        return _pavan_refuse(err, e, why);
     }
     pavan_vlm_solutions_drop(out);
     memcpy(out, &made, sizeof(PavanBuf));
@@ -632,7 +1557,9 @@ fn pavan_vlm_solve_multi(out: *PavanBuf, panels: *PavanBuf, wing: *PavanWingGeom
 }
 
 # Puts at `out`, an initialised solution, the flow at one angle of attack (rad) in a stream of `v_inf` m/s, and frees
-# what it held. The errors are pavan_vlm_solve_multi's, and leave it as it was.
+# what it held. Its lists come from the freelist then, whatever owner they had. The errors are pavan_vlm_solve_multi's,
+# and leave it as it was.
+#must_use
 fn pavan_vlm_solve(out: *PavanVlmSolution, panels: *PavanBuf, wing: *PavanWingGeometry, alpha_rad: f64, v_inf: f64,
   err: *PavanError): i64 {
     var one: PavanBuf;
@@ -649,6 +1576,7 @@ fn pavan_vlm_solve(out: *PavanVlmSolution, panels: *PavanBuf, wing: *PavanWingGe
 # ── JSON, as serde_json writes 1.1.1's types ────────────────────────────────────────────────────────────────────────
 
 # Appends a wing's JSON.
+#must_use
 fn pavan_wing_to_json(w: *PavanWingGeometry, out: *PavanBuf): i64 {
     var before = out.len;
     var e = _pavan_json_put_record(out, w,
@@ -663,6 +1591,7 @@ fn pavan_wing_to_json(w: *PavanWingGeometry, out: *PavanBuf): i64 {
 }
 
 # Reads one from the `n` bytes at `p`.
+#must_use
 fn pavan_wing_from_json(wing: *PavanWingGeometry, p, n, err: *PavanError): i64 {
     var read: PavanWingGeometry;
     var r: PavanJson;
@@ -681,6 +1610,7 @@ fn pavan_wing_from_json(wing: *PavanWingGeometry, p, n, err: *PavanError): i64 {
 }
 
 # Appends a solution's JSON.
+#must_use
 fn pavan_vlm_solution_to_json(s: *PavanVlmSolution, out: *PavanBuf): i64 {
     var before = out.len;
     var span_cl = _pavan_field(s, offsetof(PavanVlmSolution, span_cl));
@@ -696,6 +1626,7 @@ fn pavan_vlm_solution_to_json(s: *PavanVlmSolution, out: *PavanBuf): i64 {
 }
 
 # Reads one from the `n` bytes at `p` into an initialised solution, and frees what it held.
+#must_use
 fn pavan_vlm_solution_from_json(solution: *PavanVlmSolution, p, n, err: *PavanError): i64 {
     var read: PavanVlmSolution;
     pavan_vlm_solution_init(&read);

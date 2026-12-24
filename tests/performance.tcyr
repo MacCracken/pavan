@@ -5,6 +5,75 @@ include "tests/lib.cyr"
 
 const P150 = 150000.0;                         # the propeller's shaft power (W): 201 hp, on a disc 2 m across
 
+# Numbers too large or too small to write out, by their bits.
+const E_M20 = 0x3BC79CA10C924223;               # 1e-20
+const E_M100 = 0x2B2BFF2EE48E0530;              # 1e-100
+const E_M160 = 0x1EB67E9C127B6E74;              # 1e-160
+const E_M170 = 0x1CA3529BA7D19EAF;              # 1e-170
+const E_M180 = 0x1A90991A9BFA58C8;              # 1e-180
+const E_M200 = 0x16687E92154EF7AC;              # 1e-200
+const E_120 = 0x58D8C8DAC6A0342A;               # 1e120
+const E_150 = 0x5F138D352E5096AF;               # 1e150
+const E_155 = 0x601DD55745CBB7ED;               # 1e155
+const E_160 = 0x6126C2D4256FFCC3;               # 1e160
+const E_230 = 0x6FB07D457124123D;               # 1e230
+const E_300 = 0x7E37E43C8800759C;               # 1e300
+const E_308 = 0x7FE1CCF385EBC8A0;               # 1e308
+const FAST = 0x555AC9ECA20CEA5C;                # 1.5e103
+const LARGEST = 0x7FEFFFFFFFFFFFFF;             # the greatest finite f64
+const DEEP = 0xD08AFCEF51F0FB5F;                # −1e80: under −1e77 m the ISA's density is past the f64s
+const DEEPER = 0xD29F6B0F092959C7;              # −1e90
+const CBRT2 = 1.2599210498948732;
+
+# `got` is `want` within a share `room` of it, whatever its size.
+fn about(got: f64, want: f64, room: f64, name): i64 {
+    return near(got / want, 1.0, room, name);
+}
+
+# a/b, which for a constant given by its bits is not to be written so.
+#must_use
+fn over(a: f64, b: f64): f64 {
+    return a / b;
+}
+
+# 10^k, rounded.
+#must_use
+fn ten(k): f64 {
+    return _pavan_pow(10.0, f64_from(k));
+}
+
+# The f64 of these bits.
+#must_use
+fn of_bits(bits): f64 {
+    return load64(&bits);
+}
+
+# The parts that results are put together from where a number on the way leaves the f64s.
+fn test_parts() {
+    test_group("numbers as m 2^e");
+    var three: f64 = of_bits(3);                                   # three times the smallest f64, 2^−1074
+    var m, e = _pavan_split(-6.5);
+    same(m, -1.625, "−6.5 is −1.625");
+    assert_eq(e, 2, "times 2²");
+    m, e = _pavan_split(three);
+    same(m, 1.5, "three times the smallest f64 is 1.5");
+    assert_eq(e, -1073, "times 2^−1073");
+    m, e = _pavan_split(LARGEST);
+    same(_pavan_scaled(m, e), LARGEST, "the greatest comes back");
+    m, e = _pavan_split(0.0);
+    same(_pavan_scaled(m, e), 0.0, "and 0");
+    m, e = _pavan_split(NEG_INFINITY);
+    same(_pavan_scaled(m, e), NEG_INFINITY, "and −∞");
+    same(_pavan_scaled(1.5, -1073), three, "down in two steps");
+    same(_pavan_scaled(three, 1073), 1.5, "and up");
+    same(_pavan_scaled(1.0, 1024), INFINITY, "past the greatest");
+    same(_pavan_scaled(-1.0, 1023), of_bits(0xFFE0000000000000), "just below it");
+    assert_eq(_pavan_is_normal(of_bits(0x0010000000000000)), 1, "2^−1022 has all its digits");
+    assert_eq(_pavan_is_normal(of_bits(0x000FFFFFFFFFFFFF)), 0, "the f64 below it has not");
+    assert_eq(_pavan_is_normal(NAN) + _pavan_is_normal(INFINITY) + _pavan_is_normal(0.0), 0, "nor have these");
+    return 0;
+}
+
 # rust src/propulsion.rs: the pieces
 fn test_engines() {
     test_group("jets");
@@ -13,11 +82,57 @@ fn test_engines() {
     assert(pavan_jet_thrust_at_altitude(50000.0, 10000.0, 0.7) > pavan_jet_thrust_at_altitude(50000.0, 10000.0, 1.0),
       "a turbofan loses less");
     assert(pavan_jet_thrust_at_altitude(50000.0, 100000.0, 1.0) > 0.0, "a little is left at 100 km");
+    # exact.py's values; the first is sixty times the rounding of σ off when σ is rounded before the power is taken
+    near(pavan_jet_thrust_at_altitude(1.0, 0.000000001, 60.0), 0.99999999999423983, 0.0000000000000002,
+      "σ^60 at 1 nm");
+    near(pavan_jet_thrust_at_altitude(50000.0, 10000.0, 0.7), 23346.58720683662, 0.000000000008, "23.3 kN at 10 km");
+    same(pavan_jet_thrust_at_altitude(50000.0, 0.0, INFINITY), 50000.0, "1 to any power is 1");
+    same(pavan_jet_thrust_at_altitude(50000.0, 0.0, NAN), 50000.0, "to a NaN too");
+    same(pavan_jet_thrust_at_altitude(50000.0, NEG_INFINITY, 0.0), 50000.0, "and so is any σ to 0");
+    is_nan(pavan_jet_thrust_at_altitude(50000.0, NAN, 0.7), "a NaN altitude");
+    is_nan(pavan_jet_thrust_at_altitude(50000.0, 5000.0, NAN), "or exponent");
+    # σ is e^−910.2913 at 5000 km by the layers' closed forms, too small for an f64 where σ^0.1 is not. The values
+    # are those of the f64s 0.1 and 0.7, whose distance from the decimals counts 910 times.
+    about(over(pavan_jet_thrust_at_altitude(1.0, 5000000.0, 0.1), ten(-40)), 2.9278661257419049, 0.00000000000002,
+      "σ^0.1 at 5000 km");
+    about(over(pavan_jet_thrust_at_altitude(50000.0, 5000000.0, 0.7), ten(-273)), 9.2220720283913419, 0.0000000000002,
+      "a turbofan there");
+    about(over(pavan_jet_thrust_at_altitude(1.0, 4000000.0, 0.1), ten(-32)), 2.5293716319222246, 0.00000000000001,
+      "σ^0.1 at 4000 km, where a few digits of σ are left");
+    same(pavan_jet_thrust_at_altitude(1.0, 5000000.0, 0.0), 1.0, "σ^0 is 1 there");
+    same(pavan_jet_thrust_at_altitude(1.0, 1000000000.0, 0.0), 1.0, "and wherever σ is more than 0");
+    # σ = 0 at no end of height: no air, no thrust, whatever the exponent (rust src/propulsion.rs: sigma <= 0.0)
+    same(pavan_jet_thrust_at_altitude(1.0, INFINITY, 0.7), 0.0, "no thrust without air");
+    same(pavan_jet_thrust_at_altitude(1.0, INFINITY, 0.0), 0.0, "for an exponent of 0");
+    same(pavan_jet_thrust_at_altitude(1.0, INFINITY, -1.0), 0.0, "or a negative one");
+    same(pavan_jet_thrust_at_altitude(1000.0, 10000000.0, 0.7), 0.0, "nor for an f64 at 10 000 km, 1000 e^−1277");
+    same(pavan_jet_thrust_at_altitude(0.0, 5000.0, -E_308), 0.0, "nor from an engine without any");
+    same(pavan_jet_thrust_at_altitude(0.0, 30000.0, -E_308), 0.0, "higher up");
+    same(pavan_jet_thrust_at_altitude(0.0, NEG_INFINITY, 0.7), 0.0, "or in the endless air of −∞ m");
+    is_nan(pavan_jet_thrust_at_altitude(0.0, NEG_INFINITY, NAN), "but for a NaN exponent");
+    # By exact.py: (1 + x)^(0.7 d) at −1e90 m, some 3e254, and at a height too small for all its digits
+    about(over(pavan_jet_thrust_at_altitude(E_M180, DEEPER, 0.7), ten(74)), 1.8938699589154108, 0.0000000000002,
+      "a thrust deep under the sea");
+    near(pavan_jet_thrust_at_altitude(1.0, 0x0105F1CA820511C3, E_308), 0.000067709505877410536, 0.000000000000000001,
+      "at 1e-303 m, for an exponent of 1e308 whose product with d is past the f64s");
+    near(pavan_jet_thrust_at_altitude(1.0, 0x009C16C5C5253575, E_308), 0.90846143625146600, 0.000000000000001,
+      "at 1e-305 m");
+    same(pavan_jet_thrust_at_altitude(1.0, of_bits(2024), E_308), 0.9999999999999999, "and at 1e-320 m");
+    about(over(pavan_jet_thrust_at_altitude(E_300, 5000.0, 1500.0), ten(-32)), 1.6400199477022962, 0.000000000001,
+      "σ^1500 at 5 km is too small, but not 1e300 of it");
+    about(over(pavan_jet_thrust_at_altitude(E_300, 30000.0, 175.0), ten(-21)), 1.990862427748455, 0.000000000001,
+      "nor of σ^175 at 30 km");
     near(pavan_jet_fuel_flow(0.00002, 40000.0), 0.8, 0.0000000000000003, "TSFC · T");
     near(pavan_jet_specific_range(250.0, 0.00002, 40000.0), 312.5, 0.0000000000002, "V over that");
     same(pavan_jet_specific_range(250.0, 0.00002, 0.0), 0.0, "0 without thrust");
+    about(over(pavan_jet_specific_range(E_M180, E_M200, E_M160), ten(180)), 1.0, 0.000000000000001,
+      "a flow too small for an f64, but not 0");
+    about(over(pavan_jet_specific_range(ten(200), ten(160), ten(180)), ten(-140)), 1.0, 0.000000000000001,
+      "or past them");
+    same(pavan_jet_specific_range(250.0, -E_M200, E_M200), 0.0, "0 for a flow that is negative and too small");
+    is_nan(pavan_jet_specific_range(250.0, NAN, 40000.0), "a NaN TSFC's");
 
-    test_group("piston engines, by Gagg and Ferrar");
+    test_group("piston engines, by Gagg and Farrar");
     same(pavan_piston_power_at_altitude(1.0, 0.0), 1.0, "all of it at sea level");
     near(pavan_piston_power_at_altitude(1.0, 1524.0), 0.843349, 0.0000005, "84.3 % at 5000 ft");
     near(pavan_piston_power_at_altitude(1.0, 3048.0), 0.703841, 0.0000005, "70.4 % at 10 000 ft");
@@ -26,19 +141,35 @@ fn test_engines() {
     assert(pavan_piston_power_at_altitude(1.0, 16800.0) > 0.0, "something at 16.8 km");
     same(pavan_piston_power_at_altitude(1.0, 17000.0), 0.0, "nothing at 17");
     is_nan(pavan_piston_power_at_altitude(1.0, NAN), "a NaN altitude");
+    # By exact.py: σ is some 5e320 at −1e80 m, and σ − (1 − σ)/7.55 of 1e-100 W an f64
+    about(over(pavan_piston_power_at_altitude(E_M100, DEEP), ten(220)), 5.6050459610340523, 0.00000000000001,
+      "a power where σ is past the f64s");
+    same(pavan_piston_power_at_altitude(0.0, NEG_INFINITY), 0.0, "none from an engine without any, at −∞ m too");
+    same(pavan_piston_power_at_altitude(1.0, NEG_INFINITY), INFINITY, "and no end of it from another");
 
     test_group("propellers");
     same(pavan_advance_ratio(50.0, 40.0, 2.0), 0.625, "V/(nD)");
     same(pavan_advance_ratio(0.0, 40.0, 2.0), 0.0, "0 at rest");
     same(pavan_advance_ratio(50.0, 40.0, 0.0), 0.0, "and without a diameter");
+    about(over(pavan_advance_ratio(E_M200, E_M160, E_M180), ten(140)), 1.0, 0.000000000000001,
+      "1e140 where nD is too small for an f64");
+    about(over(pavan_advance_ratio(E_300, E_160, E_230), ten(-90)), 1.0, 0.000000000000001,
+      "1e-90 where it is too large");
     near(pavan_propeller_efficiency(0.2, 0.85, 5.0), 0.5373, 0.00005, "0.85 (1 − 1/e)");
     assert(pavan_propeller_efficiency(1.0, 0.85, 5.0) > pavan_propeller_efficiency(0.5, 0.85, 5.0), "it grows with J");
     near(pavan_propeller_efficiency(10.0, 0.85, 5.0), 0.85, 0.0000000000000002, "to the greatest");
     same(pavan_propeller_efficiency(0.0, 0.85, 5.0), 0.0, "0 at rest");
     same(pavan_propeller_efficiency(-1.0, 0.85, 5.0), 0.0, "or backwards");
+    about(over(pavan_propeller_efficiency(E_M200, E_300, E_M200), E_M100), 1.0, 0.000000000000001,
+      "η_max kJ for a kJ of 1e-400");
+    about(over(pavan_propeller_efficiency(800.0, E_M200, -1.0), ten(147)), -2.7263745721125666, 0.0000000000005,
+      "1 − e^800 where η_max brings it back");
     near(pavan_propeller_thrust(P150, 0.8, 50.0), 2400.0, 0.0000000000005, "ηP/V");
     same(pavan_propeller_thrust(P150, 0.0, 50.0), 0.0, "0 without efficiency");
     same(pavan_propeller_thrust(P150, 0.8, 0.0), 0.0, "and at rest");
+    about(over(pavan_propeller_thrust(E_M200, E_M160, ten(-150)), ten(-210)), 1.0, 0.000000000000001,
+      "where ηP is too small for an f64");
+    about(over(pavan_propeller_thrust(E_300, E_160, E_230), E_230), 1.0, 0.000000000000001, "or too large");
     return 0;
 }
 
@@ -72,10 +203,28 @@ fn test_momentum_theory() {
     assert(pavan_ideal_propeller_thrust(0.000000000000000000000000000001, 0.0, PI, 1.225) > 0.0, "a very small one");
     same(pavan_ideal_propeller_thrust(0.0, 10.0, PI, 1.225), 0.0, "0 without power");
     same(pavan_ideal_propeller_thrust(-1.0, 10.0, PI, 1.225), 0.0, "with a negative one");
+    same(pavan_ideal_propeller_thrust(0.0, 0.0, PI, 1.225), 0.0, "at rest too, where the formula is 0/0");
+    same(pavan_ideal_propeller_thrust(P150, 10.0, -PI, 1.225), 0.0, "with a negative disc");
     same(pavan_ideal_propeller_thrust(P150, 10.0, 0.0, 1.225), 0.0, "without a disc");
     same(pavan_ideal_propeller_thrust(P150, 10.0, PI, 0.0), 0.0, "or air");
     is_nan(pavan_ideal_propeller_thrust(NAN, 10.0, PI, 1.225), "a NaN power");
     is_nan(pavan_ideal_propeller_thrust(P150, NAN, PI, 1.225), "or speed");
+
+    test_group("the ideal propeller, where V³ or P/(4ρA) is no f64");
+    about(pavan_ideal_propeller_thrust(P150, FAST, PI, 1.225), over(P150, FAST), 0.000000000000001,
+      "P/V at 1.5e103 m/s");
+    # (2ρA P²)^⅓: 2^⅓ of 1e-120 and of 1e120, and (2.45e-250)^⅓
+    about(pavan_ideal_propeller_thrust(E_M20, 0.0, E_M160, E_M160), over(CBRT2, E_120), 0.000000000000001,
+      "ρA is too small");
+    about(over(pavan_ideal_propeller_thrust(E_230, 0.0, E_M100, 1.0), E_120), CBRT2, 0.000000000000001,
+      "P/(4ρA) too large");
+    about(pavan_ideal_propeller_thrust(E_M200, 0.0, E_150, 1.225), 0x2EA84FD373EBEDF9, 0.000000000000001,
+      "and too small: 6.257324745675974e-84 N");
+    # With P/(ρA) = 1e300 = w³, u = 4w answers V = 3.96875 w: u³ − V u² = w³/2.
+    about(over(pavan_ideal_propeller_thrust(E_M20, over(3.96875, E_M100), E_M160, E_M160), E_M100),
+      0.0000000000000000000025, 0.000000000000001, "and moving, at P/(V + v_i) = P/(4w)");
+    is_nan(pavan_ideal_propeller_thrust(NAN, 0.0, E_M160, E_M160), "a NaN power there");
+    is_nan(pavan_ideal_propeller_thrust(E_M20, NAN, E_M160, E_M160), "or speed");
     test_group("the Froude efficiency");
     near(pavan_froude_efficiency(2400.0, 50.0, PI), 0.89916, 0.000005, "2/(1 + √(1 + T/qA))");
     near(pavan_froude_efficiency_at_density(2400.0, 50.0, PI, pavan_standard_density(10000.0)), 0.77668, 0.000005,
@@ -83,6 +232,28 @@ fn test_momentum_theory() {
     same(pavan_froude_efficiency(2400.0, 50.0, 0.0), 0.0, "0 without a disc");
     same(pavan_froude_efficiency(2400.0, 0.0, PI), 0.0, "at rest");
     same(pavan_froude_efficiency_at_density(2400.0, 50.0, 1.0, 0.0), 0.0, "or without air");
+    same(pavan_froude_efficiency(-2400.0, 50.0, PI), 0.0, "or for a drag");
+    same(pavan_froude_efficiency(2400.0, -50.0, PI), 0.0, "backwards");
+    same(pavan_froude_efficiency(-2400.0, 50.0, -PI), 0.0, "for a negative disc, where the load is not");
+    same(pavan_froude_efficiency_at_density(-2400.0, 50.0, PI, -1.225), 0.0, "or a negative density");
+    same(pavan_froude_efficiency(0.0, 0.0, PI), 0.0, "0 at rest without a thrust either");
+    same(pavan_froude_efficiency(0.0, 50.0, 0.0), 0.0, "without a disc");
+    same(pavan_froude_efficiency_at_density(0.0, 50.0, PI, 0.0), 0.0, "or without air");
+    same(pavan_froude_efficiency(0.0, 50.0, PI), 1.0, "1 for no thrust");
+    same(pavan_froude_efficiency(0.0, E_M170, PI), 1.0, "however slow");
+    # 2/(1 + √(1 + T/q)): √2 V for 1 N on 1 m² in air of 1 kg/m³ when V is small, and T/q = 0.02 when both are
+    # large
+    about(over(pavan_froude_efficiency_at_density(1.0, E_M170, 1.0, 1.0), E_M170), 1.4142135623730951,
+      0.000000000000002, "½ρV²A is too small for an f64");
+    about(pavan_froude_efficiency_at_density(E_308, E_155, 1.0, 1.0), 0.99504938362077954, 0.000000000000001,
+      "too large");
+    about(over(pavan_froude_efficiency_at_density(E_300, 0.00001, 1.0, 1.0), over(1.0, E_155)), 1.4142135623730951,
+      0.000000000000002, "or its load is");
+    about(over(pavan_froude_efficiency_at_density(E_300, 0.0000000001, over(1.0, E_300), 1.0), ten(-310)),
+      1.4142135623730951, 0.0000000000001, "and so is the root of that");
+    is_nan(pavan_froude_efficiency(0.0, NAN, PI), "a NaN speed");
+    is_nan(pavan_froude_efficiency(-1.0, NAN, PI), "with a drag too");
+    is_nan(pavan_froude_efficiency(NAN, E_M170, PI), "a NaN thrust");
     return 0;
 }
 
@@ -98,35 +269,213 @@ fn test_systems() {
     same(r.thrust, pavan_jet_thrust_at_altitude(50000.0, 10000.0, 0.7), "a turbofan's thrust");
     same(r.fuel_flow, pavan_jet_fuel_flow(0.00002, r.thrust), "its fuel flow");
     same(r.efficiency, 1.0, "and no efficiency modelled");
+    pavan_propulsion_jet(&jet, E_M200, ten(200));
+    assert_eq(pavan_compute_thrust(&r, &jet, 250.0, 5000000.0, 0), 0, "1e-200 N at 5000 km");
+    same(r.thrust, 0.0, "a thrust of 1.8e-477 N");
+    about(over(r.fuel_flow, ten(-277)), 1.8444144056781938, 0.000000000001, "of which 1e200 kg/(N s) is a flow");
+    # By exact.py, T_sl σ^0.7: σ = (1 − 0.0065 h/288.15)^4.26 is some 1e247 at −1e60 m, and past the f64s at
+    # −1e90 m
+    pavan_propulsion_jet(&jet, 50000.0, 0.00002);
+    assert_eq(pavan_compute_thrust(&r, &jet, 250.0, 0xCC63E9E4E4C2F344, 0), 0, "at −1e60 m");
+    about(over(r.thrust, ten(169)), 4.0072434296877720, 0.00000000000001, "a thrust of 4.0e169 N");
+    about(over(r.fuel_flow, ten(164)), 8.0144868593755440, 0.00000000000001, "and 8.0e164 kg/s");
+    pavan_propulsion_jet(&jet, E_M100, 0.00001);
+    assert_eq(pavan_compute_thrust(&r, &jet, 250.0, DEEPER, 0), 0, "1e-100 N at −1e90 m");
+    about(over(r.thrust, ten(154)), 1.8938699589154813, 0.00000000000001, "is 1.9e154 N");
+    # By exact.py: 2 N σ^0.7 where the power itself is an f64, and its eighth root would lose a digit
+    pavan_propulsion_jet(&jet, 2.0, 0.1);
+    assert_eq(pavan_compute_thrust(&r, &jet, 250.0, -208506.70668385038, 0), 0, "2 N at −208.5 km");
+    near(r.thrust, 357.80569102745744, 0.00000000000012, "are 358 N, to the last bits");
+    pavan_propulsion_jet(&jet, 50000.0, 0.00002);
 
     test_group("a propeller, slow");
-    pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0));
     near(r.thrust, 5573.989655, 0.0005, "the ideal thrust at rest");
     same(r.efficiency, 0.0, "does no work");
     var rest: f64 = r.thrust;
-    pavan_compute_thrust(&r, &prop, 0.000001, 0.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 0.000001, 0.0, 0));
     near(r.thrust, rest, 0.001, "nor does it jump when it moves off");
-    pavan_compute_thrust(&r, &prop, -3.0, 0.0, 0);
+    # A speed that decays step by step comes to 5e-324 times 5, where J is 0.
+    var slow: f64 = 1.0;
+    var step = 0;
+    while (step < 20000) {
+        slow = slow * 0.9;
+        step = step + 1;
+    }
+    assert(slow > 0.0, "a decayed speed is not 0");
+    done(pavan_compute_thrust(&r, &prop, slow, 0.0, 0));
+    same(r.thrust, rest, "and its thrust is that at rest");
+    done(pavan_compute_thrust(&r, &prop, -3.0, 0.0, 0));
     same(r.thrust, rest, "backwards is at rest");
-    pavan_compute_thrust(&r, &prop, 20.0, 0.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 20.0, 0.0, 0));
     near(r.thrust, 4227.649735, 0.0005, "the ideal thrust bounds it at 20 m/s");
     var rho: f64 = pavan_standard_density(0.0);
     near(r.efficiency, pavan_froude_efficiency_at_density(r.thrust, 20.0, PI, rho), 0.000000000000001, "by Froude's");
 
     test_group("a propeller, cruising");
     # J = 50/(2500/60 · 2) = 0.6
-    pavan_compute_thrust(&r, &prop, 50.0, 0.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 50.0, 0.0, 0));
     near(r.efficiency, 0.807681, 0.0000005, "0.85 (1 − e⁻³)");
-    near(r.thrust, 2423.043448, 0.0005, "ηP/V");
+    near(r.thrust, 2423.042976, 0.000001, "ηP/V = 2550 (1 − e⁻³)");
     near(r.fuel_flow, 0.01275, 0.00000000000000001, "8.5e-8 kg/(W·s)");
-    pavan_compute_thrust(&r, &prop, 50.0, 3000.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 50.0, 3000.0, 0));
     near(pavan_piston_power_at_altitude(P150, 3000.0) / P150, 0.707987, 0.0000005, "70.8 % of the power at 3 km");
     near(r.thrust, 1715.4825, 0.005, "and of the thrust");
     near(r.fuel_flow, 0.000000085 * pavan_piston_power_at_altitude(P150, 3000.0), 0.00000000000000001, "and fuel");
-    pavan_compute_thrust(&r, &prop, 0.0, 3000.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 3000.0, 0));
     near(r.thrust, 4008.774, 0.0005, "at rest there");
-    pavan_compute_thrust(&r, &prop, 50.0, 10000.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 50.0, 10000.0, 0));
     near(r.thrust, 603.521, 0.005, "at 10 km");
+
+    done(pavan_compute_thrust(&r, &prop, FAST, 0.0, 0));
+    about(r.thrust, over(0.85 * P150, FAST), 0.000000000000001, "at 1.5e103 m/s");
+    near(r.efficiency, 0.85, 0.0000000000000002, "η_max");
+
+    test_group("a weak engine on a large disc");
+    # ηP/V at rest is η_max · 5 · 60 P/(2500 D): 2880/1.9, 4365/1.83 and 91290/3.5 N, all below the ideal.
+    pavan_propulsion_propeller(&prop, 30000.0, 0.8, 1.9);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0));
+    near(r.thrust, 1515.7894736842106, 0.000000000001, "30 kW on 1.9 m");
+    same(r.efficiency, 0.0, "does no work at rest");
+    near(r.fuel_flow, 0.00255, 0.000000000000000001, "but burns fuel");
+    done(pavan_compute_thrust(&r, &prop, 0.000001, 0.0, 0));
+    near(r.thrust, 1515.7894736842106, 0.0001, "and does not jump when it moves off");
+    pavan_propulsion_propeller(&prop, 48500.0, 0.75, 1.83);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0));
+    near(r.thrust, 2385.2459016393443, 0.000000000002, "48.5 kW on 1.83 m");
+    pavan_propulsion_propeller(&prop, 895000.0, 0.85, 3.5);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0));
+    near(r.thrust, 26082.857142857143, 0.00000000002, "895 kW on 3.5 m");
+    var jumps = 0;
+    var watts: f64 = 5000.0;
+    while (watts < 3000000.0) {
+        var across: f64 = 1.0;
+        while (across <= 4.5) {
+            pavan_propulsion_propeller(&prop, watts, 0.8, across);
+            done(pavan_compute_thrust(&r, &prop, 0.0, 1000.0, 0));
+            var still: f64 = r.thrust;
+            done(pavan_compute_thrust(&r, &prop, 0.000001, 1000.0, 0));
+            jumps = jumps + (f64_abs(r.thrust - still) > 0.0000001 * still);
+            across = across + 0.5;
+        }
+        watts = watts * 1.3;
+    }
+    assert_eq(jumps, 0, "none from 5 kW to 3 MW on 1 to 4.5 m jumps by 1e-7 of it");
+    # The ideal's (2ρA P²)^⅓ goes as D^⅔ when it is what counts: 1e-120 of 1 m's on 1e-180 m, whose area is no
+    # f64.
+    pavan_propulsion_propeller(&prop, 1000000.0, 0.8, 1.0);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0));
+    var metre: f64 = r.thrust;
+    pavan_propulsion_propeller(&prop, 1000000.0, 0.8, E_M180);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0));
+    about(r.thrust, over(metre, E_120), 0.000000000000002, "a propeller as small as you like");
+
+    test_group("a propeller where a number on the way leaves the f64s");
+    # Slow, η = V u⁻¹ = V (2ρA/P)^⅓: the ideal's T V/P, with ρ = 1.225, A = π/4 D² and T = P/u.
+    pavan_propulsion_propeller(&prop, ten(-140), 0.8, ten(-140));
+    done(pavan_compute_thrust(&r, &prop, ten(-140), 0.0, 0));
+    about(over(r.thrust, ten(-187)), 2.679694728503602, 0.000000000000002, "a thrust of 2.7e-187 N");
+    about(over(r.efficiency, ten(-187)), 2.679694728503602, 0.000000000000002, "with the efficiency 2.7e-187");
+    pavan_propulsion_propeller(&prop, ten(-150), 0.85, ten(-150));
+    done(pavan_compute_thrust(&r, &prop, ten(-120), 0.0, 0));
+    about(over(r.efficiency, ten(-170)), 1.2438041129313347, 0.000000000000002, "1.24e-170 where T V loses digits");
+    pavan_propulsion_propeller(&prop, ten(-300), 0.8, ten(-300));
+    done(pavan_compute_thrust(&r, &prop, ten(30), 0.0, 0));
+    same(r.thrust, 0.0, "1e-300 W at 1e30 m/s is no thrust");
+    about(over(r.efficiency, ten(-70)), 1.2438041129313347, 0.000000000000002, "but an efficiency of 1.2e-70, not 0.8");
+    pavan_propulsion_propeller(&prop, ten(-250), 0.8, ten(-223));
+    done(pavan_compute_thrust(&r, &prop, ten(60), 0.0, 0));
+    about(over(r.efficiency, 0.000001), 5.773216171732648, 0.000000000000002, "5.8e-6 where T alone has few digits");
+    # ηP/V is the less: 0.12 η_max P/D
+    pavan_propulsion_propeller(&prop, ten(-300), 0.8, ten(-50));
+    done(pavan_compute_thrust(&r, &prop, ten(-65) * 4.0, 0.0, 0));
+    about(over(r.thrust, ten(-252)), 9.6, 0.000000000000002, "ηP is too small for an f64");
+    pavan_propulsion_propeller(&prop, E_300, E_M200, 0.0000000001);
+    done(pavan_compute_thrust(&r, &prop, 0.0, 0.0, 0));
+    about(over(r.thrust, ten(109)), 1.2, 0.000000000000002, "or P/D too large, at rest");
+    # u³ − V u² = P/(2ρA) with D = 1.2e-162 m, η = V/u: just under η_max, where 2ρA has no digits left to tell
+    # it by
+    pavan_propulsion_propeller(&prop, E_M100, 0.8, ten(-162) * 1.2);
+    done(pavan_compute_thrust(&r, &prop, ten(74) * 4.4, 0.0, 0));
+    about(r.efficiency, 0.7906222282390998, 0.00000000000001, "the ideal's efficiency, just below η_max");
+    about(over(r.thrust, ten(-175)), 1.7968687005434084, 0.00000000000001, "and its thrust");
+    # J = 0.024 V/D is 24, and 1.0013908205841447
+    pavan_propulsion_propeller(&prop, ten(25), 0.8, ten(305));
+    assert_eq(pavan_compute_thrust(&r, &prop, E_308, 0.0, 0), 0, "60 V and 2500 D are too large");
+    about(over(r.thrust, ten(-284)), 8.0, 0.000000000000002, "ηP/V");
+    near(r.efficiency, 0.8, 0.0000000000000002, "η_max");
+    done(pavan_compute_thrust(&r, &prop, ten(306), 0.0, 0));
+    about(r.efficiency, 0.55904463047023838, 0.000000000000001, "0.8 (1 − e^−1.2) where 2500 D alone is");
+    # By exact.py: an engine of 2^−1070 W, whose power aloft has two digits, or none, where the thrust and the
+    # efficiency have all of theirs
+    pavan_propulsion_propeller(&prop, of_bits(16), 0.8, ten(-66));
+    assert_eq(pavan_compute_thrust(&r, &prop, ten(-64), 10000.0, 0), 0, "the weakest of engines at 10 km");
+    about(over(r.thrust, ten(-260)), 5.6393190981713156, 0.000000000000002, "the ideal thrust, 5.6e-260 N");
+    near(r.efficiency, 0.28641180002471194, 0.0000000000000004, "and its efficiency");
+    same(r.fuel_flow, 0.0, "for less fuel than an f64 can tell");
+    done(pavan_compute_thrust(&r, &prop, ten(-65), 16900.0, 0));
+    about(over(r.thrust, ten(-262)), 3.9856545982416525, 0.0000000000002, "and just under its ceiling");
+    near(r.efficiency, 0.21123242781179173, 0.00000000000002, "where σ − (1 − σ)/7.55 is some 4e-4");
+    pavan_propulsion_propeller(&prop, ten(25), 0.8, ten(304) * 7.19);
+    done(pavan_compute_thrust(&r, &prop, ten(306) * 3.0, 0.0, 0));
+    about(r.efficiency, 0.79464699746623205, 0.000000000000001, "or 60 V: 0.8 (1 − e^(−5J))");
+
+    # By exact.py under −1e77 m, where ρ is past the f64s: P = 1e-100 W on 1e-150 m at 10 m/s, where the ideal is the
+    # less, and at −1e73 m, where 2ρA is and P is not, 0.01 W on 0.1 m at 1 m/s
+    pavan_propulsion_propeller(&prop, E_M100, 0.8, ten(-150));
+    assert_eq(pavan_compute_thrust(&r, &prop, 10.0, DEEP, 0), 0, "at −1e80 m");
+    about(over(r.thrust, ten(154)), 1.4409805284018977, 0.00000000000001, "the ideal thrust, 1.4e154 N");
+    about(over(r.fuel_flow, ten(213)), 4.7642890668789445, 0.00000000000001, "the fuel flow");
+    about(over(r.efficiency, ten(-66)), 2.5708630016943822, 0.00000000000001, "and the efficiency 2.6e-66");
+    pavan_propulsion_propeller(&prop, 0.01, 0.85, 0.1);
+    assert_eq(pavan_compute_thrust(&r, &prop, 1.0, 0xCF16A3A275D49491, 0), 0, "at −1e73 m");
+    about(over(r.thrust, ten(288)), 5.3851332340064949, 0.00000000000001, "ηP/V, 5.4e288 N");
+    # And at −4.5e77 m, where 2ρA is past them but P is not: 0.002 W on 0.045 m at 1 m/s. η is less than the slip's
+    # 0.7909
+    pavan_propulsion_propeller(&prop, 0.002, 0.85, 0.045);
+    assert_eq(pavan_compute_thrust(&r, &prop, 1.0, 0xD00F1717CAF0BF47, 0), 0, "at −4.5e77 m");
+    near(r.efficiency, 0.75241036074817327, 0.00000000000001, "the ideal's efficiency");
+
+    test_group("the thrust is the lesser of ηP/V and the ideal, to the bit");
+    var watts_at: f64 = 0.0;
+    var tried = 0;
+    var other = 0;
+    var ideals = 0;
+    var height: f64 = 0.0;
+    while (height < 16000.0) {
+        var across: f64 = 1.0;
+        while (across <= 4.0) {
+            var air: f64 = pavan_standard_density(height);
+            var disc: f64 = PI / 4.0 * across * across;
+            var speed: f64 = 0.001;
+            while (speed < 400.0) {
+                watts = 5000.0;
+                while (watts < 3000000.0) {
+                    pavan_propulsion_propeller(&prop, watts, 0.85, across);
+                    done(pavan_compute_thrust(&r, &prop, speed, height, 0));
+                    watts_at = pavan_piston_power_at_altitude(watts, height);
+                    var eta: f64 = pavan_propeller_efficiency(speed * 60.0 / (2500.0 * across), 0.85, 5.0);
+                    var most: f64 = pavan_ideal_propeller_thrust(watts_at, speed, disc, air);
+                    var want: f64 = pavan_propeller_thrust(watts_at, eta, speed);
+                    if (want > most) {
+                        want = most;
+                        eta = most * speed / watts_at;
+                        ideals = ideals + 1;
+                    }
+                    tried = tried + 1;
+                    other = other + (r.thrust != want || r.efficiency != eta);
+                    watts = watts * 3.0;
+                }
+                speed = speed * 1.7;
+            }
+            across = across + 0.75;
+        }
+        height = height + 3000.0;
+    }
+    assert_eq(other, 0, "whatever the power, diameter, height and speed");
+    assert_eq(tried, 4500, "4500 of them");
+    assert(ideals > 1000 && ideals < 3500, "some with the one and some with the other");
+    pavan_propulsion_propeller(&prop, P150, 0.85, 2.0);
 
     test_group("a propeller falls with speed, under momentum theory");
     var h: f64 = 0.0;
@@ -137,7 +486,7 @@ fn test_systems() {
         var bounded = 1;
         var v: f64 = 0.0;
         while (v <= 100.0) {
-            pavan_compute_thrust(&r, &prop, v, h, 0);
+            done(pavan_compute_thrust(&r, &prop, v, h, 0));
             falls = falls & (r.thrust < last);
             bounded = bounded & (r.thrust <= pavan_ideal_propeller_thrust(p, v, PI, pavan_standard_density(h)))
             & (r.efficiency >= 0.0) & (r.efficiency <= 0.85);
@@ -148,18 +497,49 @@ fn test_systems() {
         assert_eq(bounded, 1, "and stays under it");
         h = h + 4000.0;
     }
-    pavan_compute_thrust(&r, &prop, 50.0, 17000.0, 0);
+    done(pavan_compute_thrust(&r, &prop, 50.0, 17000.0, 0));
     same(r.thrust + r.fuel_flow + r.efficiency, 0.0, "nothing at 17 km");
-    pavan_compute_thrust(&r, &prop, 50.0, INFINITY, 0);
+    done(pavan_compute_thrust(&r, &prop, 50.0, INFINITY, 0));
     same(r.thrust + r.fuel_flow + r.efficiency, 0.0, "or anywhere above");
     return 0;
 }
 
-# The code that a system's thrust at this speed and altitude gives.
+# The code that a system's thrust at this speed and altitude gives; −1 when a refusal changed the result.
 #must_use
 fn thrust_code(p: *PavanPropulsion, v: f64, h: f64): i64 {
     var r: PavanThrustResult;
-    return pavan_compute_thrust(&r, p, v, h, 0);
+    r.thrust = 1.0;
+    r.fuel_flow = 2.0;
+    r.efficiency = 3.0;
+    var e = pavan_compute_thrust(&r, p, v, h, 0);
+    if (e != 0 && !(r.thrust == 1.0 && r.fuel_flow == 2.0 && r.efficiency == 3.0)) { return -1; }
+    return e;
+}
+
+# The same for a system of this kind and these numbers at sea level: a jet at any speed, a propeller at 50 m/s.
+#must_use
+fn system_code(kind, a: f64, b: f64, c: f64): i64 {
+    var p: PavanPropulsion;
+    p.kind = kind;
+    p.a = a;
+    p.b = b;
+    p.c = c;
+    return thrust_code(&p, 50.0, 0.0);
+}
+
+# What a system that is refused says at 50 m/s and sea level.
+fn system_says(kind, a: f64, b: f64, c: f64, want, name): i64 {
+    var p: PavanPropulsion;
+    var r: PavanThrustResult;
+    var err: PavanError;
+    p.kind = kind;
+    p.a = a;
+    p.b = b;
+    p.c = c;
+    pavan_error_init(&err, 0);
+    told(pavan_compute_thrust(&r, &p, 50.0, 0.0, &err), &err);
+    refused(&err, PAVAN_ERR_INVALID_GEOMETRY, want, name);
+    return pavan_error_drop(&err);
 }
 
 fn test_refused_systems() {
@@ -182,6 +562,67 @@ fn test_refused_systems() {
     assert_eq(thrust_code(&p, NAN, 0.0), PAVAN_ERR_INVALID_VELOCITY, "at a NaN speed");
     assert_eq(thrust_code(&p, INFINITY, 0.0), PAVAN_ERR_INVALID_VELOCITY, "an endless one");
     assert_eq(thrust_code(&p, NEG_INFINITY, 0.0), PAVAN_ERR_INVALID_VELOCITY, "or that backwards");
+    assert_eq(system_code(7, 1.0, 0.8, 2.0), PAVAN_ERR_INVALID_GEOMETRY, "a kind there is not");
+    assert_eq(system_code(PAVAN_PROPULSION_JET, INFINITY, 0.00002, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "an endless jet");
+    assert_eq(system_code(PAVAN_PROPULSION_JET, NAN, 0.00002, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "a NaN one");
+    assert_eq(system_code(PAVAN_PROPULSION_JET, 50000.0, INFINITY, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "an endless TSFC");
+    assert_eq(system_code(PAVAN_PROPULSION_JET, 50000.0, NAN, 0.0), PAVAN_ERR_INVALID_GEOMETRY, "a NaN TSFC");
+    assert_eq(system_code(PAVAN_PROPULSION_JET, 50000.0, 0.0, 0.0), 0, "a TSFC of 0 is taken");
+    var propeller = PAVAN_PROPULSION_PROPELLER;
+    assert_eq(system_code(propeller, INFINITY, 0.8, 2.0), PAVAN_ERR_INVALID_GEOMETRY, "an endless power");
+    assert_eq(system_code(propeller, NAN, 0.8, 2.0), PAVAN_ERR_INVALID_GEOMETRY, "a NaN power");
+    assert_eq(system_code(propeller, P150, 0.8, INFINITY), PAVAN_ERR_INVALID_GEOMETRY, "an endless diameter");
+    assert_eq(system_code(propeller, P150, 0.8, NAN), PAVAN_ERR_INVALID_GEOMETRY, "a NaN diameter");
+    assert_eq(system_code(propeller, P150, 0.0, 2.0), PAVAN_ERR_INVALID_GEOMETRY, "an η_max of 0");
+    assert_eq(system_code(propeller, P150, NAN, 2.0), PAVAN_ERR_INVALID_GEOMETRY, "of NaN");
+    assert_eq(system_code(propeller, P150, 1.0, 2.0), 0, "of 1 is taken");
+    system_says(PAVAN_PROPULSION_JET, INFINITY, 0.00002, 0.0, "sea-level thrust must be positive and finite",
+      "an endless jet in words");
+    system_says(propeller, INFINITY, 0.8, 2.0, "shaft power must be positive and finite", "an endless power");
+    system_says(propeller, P150, 0.8, INFINITY, "propeller diameter must be positive and finite",
+      "an endless diameter");
+
+    test_group("results past the finite numbers, which are refused");
+    pavan_propulsion_jet(&p, LARGEST, 2.0);
+    assert_eq(thrust_code(&p, 200.0, 0.0), PAVAN_ERR_COMPUTATION, "a jet's fuel flow");
+    pavan_propulsion_jet(&p, 50000.0, 0.00002);
+    assert_eq(thrust_code(&p, 200.0, NEG_INFINITY), PAVAN_ERR_COMPUTATION, "its thrust at −∞ m");
+    var err: PavanError;
+    var r: PavanThrustResult;
+    pavan_error_init(&err, 0);
+    told(pavan_compute_thrust(&r, &p, 200.0, NEG_INFINITY, &err), &err);
+    refused(&err, PAVAN_ERR_COMPUTATION, "the thrust or the fuel flow is past the finite numbers", "in words");
+    pavan_propulsion_propeller(&p, P150, 0.85, 2.0);
+    assert_eq(thrust_code(&p, 50.0, NEG_INFINITY), PAVAN_ERR_COMPUTATION, "a propeller's there");
+    assert_eq(thrust_code(&p, 0.0, NEG_INFINITY), PAVAN_ERR_COMPUTATION, "at rest too");
+    told(pavan_compute_thrust(&r, &p, 50.0, NEG_INFINITY, &err), &err);
+    refused(&err, PAVAN_ERR_COMPUTATION, "the thrust or the power is past the finite numbers", "in words");
+    pavan_propulsion_propeller(&p, LARGEST, 0.85, 2.0);
+    assert_eq(thrust_code(&p, 50.0, -1000.0), PAVAN_ERR_COMPUTATION, "a power that is finite at sea level only");
+    pavan_error_drop(&err);
+
+    test_group("a system's JSON");
+    var text: PavanBuf;
+    pavan_buf_init(&text, 0);
+    p.kind = 7;
+    assert_eq(pavan_propulsion_to_json(&p, &text), PAVAN_ERR_INVALID_GEOMETRY, "none for a kind there is not");
+    assert_eq(text.len, 0, "and nothing written");
+    pavan_buf_drop(&text);
+    var both = "{\"Jet\":[5e4,2e-5],\"Propeller\":[1,1,1]}";
+    assert_eq(pavan_propulsion_from_json(&p, both, strlen(both), 0), PAVAN_ERR_DESERIALIZE, "two at once");
+    assert_eq(p.kind, 7, "leave the system as it was");
+    pavan_propulsion_propeller(&p, 1.0, 1.0, 9.0);
+    var one = "{\"Jet\":[5e4,2e-5]}";
+    assert_eq(pavan_propulsion_from_json(&p, one, strlen(one), 0), 0, "a jet read over a propeller");
+    assert_eq(p.kind, PAVAN_PROPULSION_JET, "is a jet");
+    same(p.c, 0.0, "without the diameter");
+    memset(&p, 0xFF, sizeof(PavanPropulsion));
+    pavan_propulsion_jet(&p, 1000.0, 0.00001);
+    assert_eq(p.kind, PAVAN_PROPULSION_JET, "a jet, whatever was there");
+    same(p.c, 0.0, "whose third number is 0");
+    memset(&p, 0xFF, sizeof(PavanPropulsion));
+    assert_eq(pavan_propulsion_from_json(&p, one, strlen(one), 0), 0, "one from JSON");
+    same(p.c, 0.0, "has it 0 too");
     return 0;
 }
 
@@ -196,11 +637,21 @@ fn test_stability() {
     # 5 (0.30 − 0.25) − 0.9 · 0.7 · 4 (1 − 0.4)
     near(pavan_cm_alpha(5.0, 0.25, 0.3, 0.7, 4.0, 0.9, 0.4), -1.262, 0.0000000000000005, "a wing and a tail");
     near(pavan_cm_alpha(5.0, 0.25, 0.3, 0.0, 0.0, 0.0, 0.0), 0.25, 0.0000000000000003, "a wing alone is unstable");
+    # The neutral point is where the lifts of a wing and a tail balance: slopes 5 at 0.25 and 0.9 · 0.2 · 4 · 0.6 =
+    # 0.432 at 3.8, so (5 · 0.25 + 0.432 · 3.8)/5.432. V_H = 0.2 (3.8 − x_cg) is measured from the centre of
+    # gravity.
+    var at: f64 = 0.2;
+    while (at < 0.45) {
+        var about_it: f64 = pavan_cm_alpha(5.0, 0.25, at, 0.2 * (3.8 - at), 4.0, 0.9, 0.4);
+        near(pavan_neutral_point(5.432, about_it, at), 0.5323269513991163, 0.0000000000000005,
+          "the neutral point, wherever the centre of gravity is");
+        at = at + 0.1;
+    }
     var x: f64 = 0.2;
     while (x < 0.36) {
-        # 0.25 + 0.9 · 0.7 · 4/5 · 0.6, wherever the centre of gravity is
+        # The textbook approximation, the wing's slope and a fixed V_H: 0.25 + 0.9 · 0.7 · 4/5 · 0.6
         var np: f64 = pavan_neutral_point(5.0, pavan_cm_alpha(5.0, 0.25, x, 0.7, 4.0, 0.9, 0.4), x);
-        near(np, 0.5524, 0.0000000000000005, "the neutral point stays");
+        near(np, 0.5524, 0.0000000000000005, "the textbook's stays too");
         near(pavan_static_margin(np, x), 0.5524 - x, 0.0000000000000005, "and the margin moves");
         x = x + 0.05;
     }
@@ -213,12 +664,44 @@ fn test_stability() {
     pavan_longitudinal_stability_new(&s, 0.0, -0.5, 0.3);
     same(s.neutral_point, 0.3, "the centre of gravity without lift");
     same(s.static_margin, 0.0, "and no margin");
+    # Powers of 2, exact by their exponents
+    var vast: f64 = 0x6570000000000000;                            # 2^600
+    var small: f64 = 0x0170000000000000;                           # 2^-1000
+    var most: f64 = 0x7FE0000000000000;                            # 2^1023
+    same(pavan_cm_alpha(0.0, 0.0, 0.0, vast, small, vast, 0.0), of_bits(0xCC70000000000000),
+      "−2^200 for a tail whose η V_H is past the f64s");
+    same(pavan_cm_alpha(small, most, -most, 0.0, 1.0, 1.0, 0.0), -16777216.0, "−2^24, for an arm of 2^1024");
+    # 1.1 · 2^−40 by way of 1.1 · 2^−1040, which has 34 bits: η V_H, and η V_H a_t
+    var huge: f64 = 0x7E70000000000000;                            # 2^1000
+    var brief: f64 = of_bits(0x0000000400000000);                  # 2^−1040
+    var digits: f64 = of_bits(0x3D7199999999999A);                 # 1.1 · 2^−40
+    same(pavan_cm_alpha(0.0, 0.0, 0.0, brief, huge, 1.1, 0.0), -digits, "a tail whose η V_H has few digits");
+    same(pavan_cm_alpha(0.0, 0.0, 0.0, 1.0, brief, 1.1, -huge), -digits, "or whose η V_H a_t has");
+    # 2^1000 · 2^30 and 2^1000 (2^30 − 2^10)
+    same(pavan_cm_alpha(huge, 0.0, 1073741824.0, 1.0, huge, 1.0, -1073740799.0), of_bits(0x7F10000000000000),
+      "2^1010, of two parts past them");
+    var none: f64 = pavan_cm_alpha(0.0, 0.25, 0.3, 0.0, 4.0, 0.9, 0.4);
+    assert_eq(load64(&none), 0, "0, not −0, without a wing's slope or a tail");
+    same(pavan_elevator_effectiveness(small, 1.0, vast, vast), of_bits(0xCC70000000000000), "an elevator's −2^200");
+    same(pavan_neutral_point(0.5, most, most), -most, "2^1023 − 2^1024");
 
     test_group("flaps, by thin-airfoil theory");
     near(pavan_flap_effectiveness(0.25), 1.0 / 3.0 + 0.27566444771089604, 0.0000000000000002, "for a quarter");
     near(pavan_flap_effectiveness(0.5), 0.5 + 0.3183098861837907, 0.0000000000000002, "½ + 1/π for a half");
     same(pavan_flap_effectiveness(0.0), 0.0, "none");
     same(pavan_flap_effectiveness(1.0), 1.0, "all");
+    same(pavan_flap_effectiveness(-0.5), 0.0, "held to 0");
+    same(pavan_flap_effectiveness(1.005), 1.0, "and to 1");
+    # θ_f = π/3: 1 − ⅓ + sin(π/3)/π
+    near(pavan_flap_effectiveness(0.75), 2.0 / 3.0 + 0.27566444771089604, 0.0000000000000003, "for three quarters");
+    var above = 0;
+    var k = 1;
+    while (k <= 3000) {
+        above = above + !(pavan_flap_effectiveness(1.0 - f64_from(k) * 0.00000000000000011102230246251565) <= 1.0);
+        k = k + 1;
+    }
+    assert_eq(above, 0, "never more than all, for the 3000 f64s below 1");
+    is_nan(pavan_flap_effectiveness(NAN), "a NaN stays one");
     assert(pavan_flap_effectiveness(0.3) > pavan_flap_effectiveness(0.1), "more for more");
     near(pavan_elevator_effectiveness(4.0, 0.25, 0.7, 0.9), -1.534674, 0.0000005, "−η V_H C_Lα τ");
     return 0;
@@ -231,6 +714,68 @@ fn surface_code(chord: f64, start: f64, end: f64, most: f64): i64 {
     return pavan_control_surface_new(&s, chord, start, end, most, 0);
 }
 
+# Puts five numbers in a trim, and says whether they are there still.
+fn trim_mark(t: *PavanTrimSolution): i64 {
+    t.alpha_rad = 1.0;
+    t.elevator_rad = 2.0;
+    t.cl = 3.0;
+    t.cd = 4.0;
+    t.cm_residual = 5.0;
+    return 0;
+}
+
+#must_use
+fn trim_marked(t: *PavanTrimSolution): i64 {
+    return t.alpha_rad == 1.0 && t.elevator_rad == 2.0 && t.cl == 3.0 && t.cd == 4.0 && t.cm_residual == 5.0;
+}
+
+# A trim's code; −1 when a refusal changed the result.
+#must_use
+fn trim_code(cl: f64, cm_0: f64, cm_alpha: f64, cm_delta_e: f64, cl_alpha: f64): i64 {
+    var t: PavanTrimSolution;
+    trim_mark(&t);
+    var e = pavan_trim(&t, cl, cm_0, cm_alpha, cm_delta_e, cl_alpha, 0);
+    if (e != 0 && !trim_marked(&t)) { return -1; }
+    return e;
+}
+
+# The same for a trim at a speed.
+#must_use
+fn speed_code(weight: f64, v: f64, h: f64, area: f64): i64 {
+    var t: PavanTrimSolution;
+    trim_mark(&t);
+    var e = pavan_trim_at_speed(&t, weight, v, h, area, 0.05, -1.0, -1.5, 5.0, 0);
+    if (e != 0 && !trim_marked(&t)) { return -1; }
+    return e;
+}
+
+# What a trim that is refused says.
+fn trim_says(cl: f64, cm_0: f64, cm_alpha: f64, want, name): i64 {
+    var t: PavanTrimSolution;
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    told(pavan_trim(&t, cl, cm_0, cm_alpha, -1.5, 5.0, &err), &err);
+    refused(&err, PAVAN_ERR_COMPUTATION, want, name);
+    return pavan_error_drop(&err);
+}
+
+# The same for a trim at a speed.
+fn speed_says(weight: f64, v: f64, h: f64, area: f64, want, name): i64 {
+    var t: PavanTrimSolution;
+    var err: PavanError;
+    pavan_error_init(&err, 0);
+    told(pavan_trim_at_speed(&t, weight, v, h, area, 0.05, -1.0, -1.5, 5.0, &err), &err);
+    refused(&err, PAVAN_ERR_COMPUTATION, want, name);
+    return pavan_error_drop(&err);
+}
+
+# A trim whose C_mα α is past the finite numbers: C_L and C_m0, and the elevator's angle and the moment left over that
+# exact fractions give for C_mα = 1.6 and C_mδe = C_Lα = 1.
+const HUGE_CL = 0x7FE55C576D815726;             # 1.2e308
+const HUGE_CM0 = 0xFFEE42D130773B76;            # −1.7e308
+const HUGE_ELEVATOR = 0xFFBF543BF5F0E63B;       # −2.2000000000000007e307
+const HUGE_LEFT = 0xFC54FBA0ECBBA480;           # −8.179407434231367e290
+
 # rust src/stability.rs: control surfaces and trim
 fn test_control() {
     test_group("control surfaces");
@@ -240,6 +785,11 @@ fn test_control() {
     same(s.span_start, 0.3, "start");
     same(s.span_end, 0.9, "end");
     same(s.max_deflection_rad, rad(25.0), "and travel");
+    assert_eq(pavan_control_surface_new(&s, 0.5, 0.9, 0.3, 0.1, 0), PAVAN_ERR_INVALID_GEOMETRY, "a refused one");
+    same(s.chord_fraction, 0.25, "changes no chord");
+    same(s.span_start, 0.3, "or span");
+    same(s.max_deflection_rad, rad(25.0), "or travel");
+    assert_eq(surface_code(0.25, 0.3, 0.9, 1.5707963267948966), 0, "90° is taken");
     assert_eq(surface_code(1.0, 0.0, 1.0, 0.0), 0, "a flying tail");
     assert_eq(surface_code(0.0, 0.3, 0.9, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "no chord");
     assert_eq(surface_code(1.2, 0.3, 0.9, 0.3), PAVAN_ERR_INVALID_GEOMETRY, "too much");
@@ -261,6 +811,39 @@ fn test_control() {
     near(t.elevator_rad, -1.0 / 30.0, 0.00000000000000002, "δ = −(0.05 − 0.1)/−1.5");
     same(t.cl, 0.5, "its C_L");
     near(t.cm_residual, 0.0, 0.00000000000000002, "no moment left");
+    same(t.cd, 0.0, "nor a drag given");
+    # The moment left over is C_m0 + C_mα α + C_mδe δ_e of the two rounded angles, here by exact fractions.
+    done(pavan_trim(&t, 0.057617349734678136, -0.19019631779447935, -2.278233466724966, -0.5061788683553137,
+        6.910307872397717, 0));
+    same(t.cm_residual, -0.000000000000000000015702976228593287, "the moment left is exact");
+    # C_mα α alone overflows in these, 1.92e308 and 2.25e308; the angles and what is left do not.
+    assert_eq(pavan_trim(&t, HUGE_CL, HUGE_CM0, 1.6, 1.0, 1.0, 0), 0, "a finite trim");
+    about(t.elevator_rad, HUGE_ELEVATOR, 0.0000000000000002, "δ = −2.2e307");
+    about(t.cm_residual, HUGE_LEFT, 0.0000000000000002, "leaves −8.179407434231367e290");
+    # δ = −C_mα C_L/(C_Lα C_mδe), by the exponents: α and then C_mα α are too small for an f64
+    done(pavan_trim(&t, E_M200, 0.0, ten(200), -1.0, E_150, 0));
+    about(over(t.elevator_rad, ten(-150)), 1.0, 0.000000000000001, "an elevator's 1e-150 from an α of 1e-350");
+    done(pavan_trim(&t, E_M200, 0.0, E_M200, over(1.0, E_300), 1.0, 0));
+    about(over(t.elevator_rad, E_M100), -1.0, 0.000000000000001, "and −1e-100 from a moment of 1e-400");
+    done(pavan_trim(&t, E_M200, E_M170, ten(200), -1.0, E_150, 0));
+    about(over(t.elevator_rad, ten(-150)), 1.0, 0.000000000000001, "beside a C_m0 that is nothing to it");
+    done(pavan_trim(&t, E_M200, E_M100, ten(200), -1.0, E_150, 0));
+    about(over(t.elevator_rad, E_M100), 1.0, 0.000000000000001, "or that is all of it");
+    done(pavan_trim(&t, 0.0, ten(-310), E_300, over(-1.0, ten(200)), 1.0, 0));
+    about(over(t.elevator_rad, ten(-110)), 1.0, 0.00000000000001, "a C_m0 alone, as small, without lift");
+    done(pavan_trim(&t, E_150, ten(-310), 0.0, over(-1.0, ten(200)), 1.0, 0));
+    about(over(t.elevator_rad, ten(-110)), 1.0, 0.00000000000001, "or without C_mα");
+    assert_eq(pavan_trim(&t, over(1.0, E_300), ten(-320), E_300, -1.0, 1.0, 0), 0, "a C_mα α far above C_m0");
+    about(t.elevator_rad, 1.0, 0.000000000000001, "is what counts");
+    assert_eq(pavan_trim(&t, E_M200, 0.05, E_M200, -1.5, 5.0, 0), 0, "and far below it");
+    near(t.elevator_rad, 1.0 / 30.0, 0.00000000000000002, "leaves C_m0 alone");
+    # C_L = W/(½ρV²S) at sea level, 2/1.225 of a power of 10
+    assert_eq(pavan_trim_at_speed(&t, ten(200), ten(100), 0.0, ten(200), 0.05, -1.0, -1.5, 5.0, 0), 0, "q S too large");
+    about(over(t.cl, ten(-200)), 1.6326530612244898, 0.000000000000002, "for an f64, and C_L not");
+    about(over(t.alpha_rad, ten(-201)), 3.2653061224489797, 0.000000000000002, "nor α");
+    done(pavan_trim_at_speed(&t, E_M200, ten(50), 0.0, 100000000000000000000.0, 0.0, 1.0, -1.0, E_M200, 0));
+    about(over(t.alpha_rad, ten(-120)), 1.6326530612244898, 0.000000000000002,
+      "an α of 1.6e-120 from a C_L of 1.6e-320");
     assert_eq(pavan_trim_at_speed(&t, 10000.0, 60.0, 0.0, 16.2, 0.05, -1.0, -1.5, 5.0, 0), 0, "at 60 m/s");
     near(t.cl, 0.279947, 0.0000005, "W/(q S)");
     near(t.alpha_rad, 0.05598947, 0.000000005, "α");
@@ -274,17 +857,77 @@ fn test_control() {
       "without a wing");
     assert(pavan_trim_at_speed(&t, 10000.0, 50.0, NAN, 16.0, 0.05, -0.5, -1.0, 5.0, 0) != 0, "at a NaN altitude");
     near(t.alpha_rad, 0.05598947, 0.000000005, "and the last trim stands");
+
+    test_group("trims that are refused");
+    assert_eq(trim_code(0.5, NAN, -1.0, -1.5, 5.0), PAVAN_ERR_COMPUTATION, "a NaN C_m0");
+    assert_eq(trim_code(0.5, 0.05, NAN, -1.5, 5.0), PAVAN_ERR_COMPUTATION, "a NaN C_mα");
+    assert_eq(trim_code(0.5, 0.05, -1.0, NAN, 5.0), PAVAN_ERR_COMPUTATION, "a NaN C_mδe");
+    assert_eq(trim_code(0.5, INFINITY, -1.0, -1.5, 5.0), PAVAN_ERR_COMPUTATION, "an endless C_m0");
+    assert_eq(trim_code(0.5, 0.05, INFINITY, -1.5, 5.0), PAVAN_ERR_COMPUTATION, "an endless C_mα");
+    assert_eq(trim_code(0.5, 0.05, -1.0, INFINITY, 5.0), PAVAN_ERR_COMPUTATION, "an endless C_mδe");
+    assert_eq(trim_code(0.5, 0.05, -1.0, -1.5, INFINITY), PAVAN_ERR_COMPUTATION, "an endless lift slope");
+    assert_eq(trim_code(E_300, 0.0, 0.0, -1.0, 0.0000000001), PAVAN_ERR_COMPUTATION, "an α past the finite numbers");
+    assert_eq(trim_code(0.5, E_300, 0.0, 0.0000000001, 5.0), PAVAN_ERR_COMPUTATION, "a δ past them");
+    var wing: f64 = 16.2;
+    assert_eq(speed_code(10000.0, -60.0, 0.0, wing), PAVAN_ERR_INVALID_VELOCITY, "backwards");
+    assert_eq(speed_code(10000.0, 60.0, 0.0, -16.2), PAVAN_ERR_INVALID_GEOMETRY, "a negative wing");
+    assert_eq(speed_code(NAN, 60.0, 0.0, wing), PAVAN_ERR_COMPUTATION, "a NaN weight");
+    assert_eq(speed_code(10000.0, NAN, 0.0, wing), PAVAN_ERR_COMPUTATION, "a NaN speed");
+    assert_eq(speed_code(10000.0, INFINITY, 0.0, wing), PAVAN_ERR_COMPUTATION, "an endless one");
+    assert_eq(speed_code(10000.0, 60.0, INFINITY, wing), PAVAN_ERR_COMPUTATION, "an endless altitude");
+    assert_eq(speed_code(10000.0, 60.0, 0.0, INFINITY), PAVAN_ERR_COMPUTATION, "an endless wing");
+    assert_eq(speed_code(10000.0, 60.0, 0.0, NAN), PAVAN_ERR_COMPUTATION, "a NaN wing");
+    assert_eq(speed_code(10000.0, E_160, 0.0, wing), PAVAN_ERR_COMPUTATION, "½ρV² past the finite numbers");
+    assert_eq(speed_code(10000.0, E_M180, 0.0, wing), PAVAN_ERR_COMPUTATION, "or 0");
+    assert_eq(speed_code(E_M20, ten(-155), 0.0, wing), PAVAN_ERR_COMPUTATION, "or too small for all its digits");
+    assert_eq(speed_code(10000.0, ten(100), 4000000.0, wing), PAVAN_ERR_COMPUTATION, "as the air is at 4000 km");
+    var inputs = "trim inputs must be finite";
+    trim_says(NAN, 0.05, -1.0, inputs, "a NaN C_L in words");
+    trim_says(0.5, NAN, -1.0, inputs, "C_m0");
+    trim_says(0.5, 0.05, NAN, inputs, "C_mα");
+    var flight = "weight, velocity, altitude and wing area must be finite";
+    speed_says(NAN, 60.0, 0.0, wing, flight, "a NaN weight in words");
+    speed_says(10000.0, INFINITY, 0.0, wing, flight, "an endless speed");
+    speed_says(10000.0, 60.0, NAN, wing, flight, "a NaN altitude");
+    speed_says(10000.0, 60.0, 0.0, INFINITY, flight, "an endless wing");
+    var pressure = "the dynamic pressure is too small or past the finite numbers";
+    speed_says(10000.0, E_160, 0.0, wing, pressure, "½ρV² past them in words");
+    speed_says(10000.0, E_M180, 0.0, wing, pressure, "or 0");
+    speed_says(E_300, 1.0, 0.0, E_M20, "the lift coefficient W/(q S) is past the finite numbers", "and C_L past them");
+    speed_says(10000.0, NAN, 0.0, wing, flight, "a NaN speed");
+    speed_says(10000.0, 60.0, 0.0, NAN, flight, "and a NaN wing");
+    return 0;
+}
+
+# rust src/vehicle.rs: the presets' numbers
+fn test_presets() {
+    test_group("the light aircraft and the glider");
+    var b: PavanAeroBody;
+    pavan_aero_body_light_aircraft(&b);
+    same(b.reference_area, 16.2, "S");
+    same(b.cd0, 0.027, "C_D0");
+    same(b.aspect_ratio, 7.5, "A");
+    same(b.oswald_efficiency, 0.8, "e");
+    same(b.chord, 1.5, "c");
+    pavan_aero_body_glider(&b);
+    same(b.reference_area, 9.5, "the glider's S");
+    same(b.cd0, 0.01, "C_D0");
+    same(b.aspect_ratio, 23.0, "A");
+    same(b.oswald_efficiency, 0.9, "e");
+    same(b.chord, 0.8, "c");
     return 0;
 }
 
 fn main(): i64 {
     alloc_init();
+    test_parts();
     test_engines();
     test_momentum_theory();
     test_systems();
     test_refused_systems();
     test_stability();
     test_control();
+    test_presets();
     return assert_summary();
 }
 

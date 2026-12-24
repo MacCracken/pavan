@@ -31,39 +31,48 @@ fn shock(m: f64, g: f64): i64 {
 
 # The loops that free what they made, as Rust's drop does.
 fn surfaces(n): i64 {
-    pavan_naca_surface_coordinates(&SECTION, n, &UPPER, &LOWER);
+    done(pavan_naca_surface_coordinates(&SECTION, n, &UPPER, &LOWER));
     return pavan_buf_drop(&UPPER) | pavan_buf_drop(&LOWER);
 }
 
 fn panel_solve(alpha: f64): i64 {
-    pavan_panel_solve(&FLOW, &PANELS, alpha, 0);
+    done(pavan_panel_solve(&FLOW, &PANELS, alpha, 0));
     return pavan_panel_solution_drop(&FLOW);
 }
 
 fn panel_solve_multi(): i64 {
-    pavan_panel_solve_multi(&MANY, &PANELS, &ALPHAS, 5, 0);
+    done(pavan_panel_solve_multi(&MANY, &PANELS, &ALPHAS, 5, 0));
     return pavan_panel_solutions_drop(&MANY);
 }
 
 fn vlm_solve(alpha: f64): i64 {
-    pavan_vlm_solve(&LIFT, &PANELS, &WING, alpha, 1.0, 0);
+    done(pavan_vlm_solve(&LIFT, &PANELS, &WING, alpha, 1.0, 0));
     return pavan_vlm_solution_drop(&LIFT);
 }
 
 fn vlm_solve_multi(): i64 {
-    pavan_vlm_solve_multi(&MANY, &PANELS, &WING, &ALPHAS, 5, 1.0, 0);
+    done(pavan_vlm_solve_multi(&MANY, &PANELS, &WING, &ALPHAS, 5, 1.0, 0));
     return pavan_vlm_solutions_drop(&MANY);
 }
 
 fn lattice(): i64 {
-    pavan_vlm_generate_panels(&PANELS, &WING);
+    done(pavan_vlm_generate_panels(&PANELS, &WING));
     return pavan_buf_drop(&PANELS);
 }
 
 # PANELS of SECTION with n points a side.
 fn panels(n): i64 {
-    pavan_naca_surface_coordinates(&SECTION, n, &UPPER, &LOWER);
+    done(pavan_naca_surface_coordinates(&SECTION, n, &UPPER, &LOWER));
     return pavan_panels_from_surface(&PANELS, &UPPER, &LOWER);
+}
+
+var SA = PavanVec3 { 0.0, 0.0, 0.0 };
+var SB = PavanVec3 { 1.0, 0.5, 0.25 };
+var SP = PavanVec3 { 0.3, 0.7, -0.2 };
+var SV = PavanVec3 { 0.0, 0.0, 0.0 };
+
+fn segment(): i64 {
+    return pavan_biot_savart_segment(&SV, &SP, &SA, &SB);
 }
 
 fn solvers(): i64 {
@@ -83,20 +92,29 @@ fn solvers(): i64 {
     panels(60);
     measure("panel/naca2412_solve_100panels", &panel_solve, 2);
     pavan_wing_rectangular(&WING, 6.0, 1.0, 5, 2);
-    pavan_vlm_generate_panels(&PANELS, &WING);
+    done(pavan_vlm_generate_panels(&PANELS, &WING));
     measure("vlm/rect_10x2_solve", &vlm_solve, 64);
     pavan_wing_rectangular(&WING, 6.0, 1.0, 10, 2);
-    pavan_vlm_generate_panels(&PANELS, &WING);
+    done(pavan_vlm_generate_panels(&PANELS, &WING));
     measure("vlm/rect_20x2_solve", &vlm_solve, 16);
     measure("vlm/solve_multi_5_alphas_20x2", &vlm_solve_multi, 16);
     pavan_wing_rectangular(&WING, 6.0, 1.0, 20, 2);
-    pavan_vlm_generate_panels(&PANELS, &WING);
+    done(pavan_vlm_generate_panels(&PANELS, &WING));
     measure("vlm/rect_40x2_solve", &vlm_solve, 4);
     pavan_wing_tapered(&WING, 6.0, 1.5, 0.5, 10, 2);
-    pavan_vlm_generate_panels(&PANELS, &WING);
+    done(pavan_vlm_generate_panels(&PANELS, &WING));
     measure("vlm/tapered_20x2_solve", &vlm_solve, 16);
     pavan_wing_rectangular(&WING, 6.0, 1.0, 20, 4);
     measure("vlm/generate_panels_40x4", &lattice, 256);
+    WING.sweep_le_rad = 0.4;
+    WING.dihedral_rad = 0.08;
+    WING.twist_tip_rad = -0.05;
+    measure("vlm/generate_panels_40x4_swept", &lattice, 256);
+    measure("vlm/biot_savart_segment", &segment, 4096);
+    pavan_naca0012(&SECTION);
+    panels(100);
+    arg(0, 0.0);
+    measure("panel/naca0012_solve_198panels_0deg", &panel_solve, 1);
     return 0;
 }
 
@@ -235,7 +253,7 @@ fn main(): i64 {
     solvers();
     gas_dynamics();
     performance();
-    return 0;
+    return verdict(_assert_fail);              # a call that was refused is no call to time
 }
 
 var r = main();

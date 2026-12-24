@@ -1,9 +1,16 @@
-# error.cyr — pavan's errors: a code for the program, and the text of Rust 1.1.1's `PavanError`.
+# error.cyr — pavan's errors: a code for the program, and a text in the words of Rust 1.1.1's `PavanError`.
 #
-# A fallible function returns a code, PAVAN_ERR_NONE when it succeeded, and takes an `err: *PavanError`, which may be 0,
-# for the text: `var e = pavan_oblique_shock_angle(&beta, 2.0, 0.17, 1.4, 0, &err);`. It writes to `err`, and leaves its
-# output as it was, when it fails; a success is always finite numbers (ADR 001). Codes 1 to 5 are 1.1.1's variants in
-# order; the rest are the port's own. They are append-only and never renumbered.
+# A fallible function returns a code, PAVAN_ERR_NONE when it succeeded, and most take an `err: *PavanError`, which may
+# be 0, for the text: `var e = pavan_oblique_shock_angle(&beta, 2.0, 0.17, 1.4, 0, &err);`. Those that only run out of
+# memory, which fill a list or add to one, take none, nor does a `_to_json`: the code says it all. One that fails writes
+# to `err` and leaves its output as it was. The exceptions are some that fill a list of points or panels or a flow
+# field, which leave it empty, and those that make or run a simulation: the comment of each says what is left.
+#
+# A success is not a promise of finite numbers. A function whose comment has PAVAN_ERR_COMPUTATION for a result past the
+# f64s refuses one; from every other the formula's own infinity or NaN comes back with PAVAN_ERR_NONE, as a section's
+# points do for a NaN thickness and a wing's circulations at a speed near the greatest f64.
+#
+# Codes 1 to 5 are 1.1.1's variants in order; the rest are the port's own. They are append-only and never renumbered.
 
 enum PavanErrorCode {
     PAVAN_ERR_NONE = 0;
@@ -47,8 +54,9 @@ fn _pavan_error_msg(err: *PavanError): *PavanBuf {
 }
 
 # Makes `err` the error `code` with the `n` bytes at `p` as its message, as `PavanError::ComputationError(text)` does in
-# Rust. Returns `code`, so a function can end `return pavan_error_set(err, …);`. `err` may be 0. A message that cannot
-# be allocated is left empty: the code, which is what a program acts on, stands.
+# Rust. Returns `code`, so a function can end `return pavan_error_set(err, …);`. `err` may be 0, and the bytes may be
+# part of the message it has. A message that cannot be allocated is left empty: the code, which is what a program acts
+# on, stands.
 fn pavan_error_set(err: *PavanError, code, p, n): i64 {
     if (err == 0) { return code; }
     var m: *PavanBuf = _pavan_error_msg(err);
@@ -95,18 +103,21 @@ fn _pavan_error_kind(code): cstring {
 }
 
 # Appends the error's text to `out`, as Rust's `{}` writes it: "invalid angle: " and the message. The port's own codes
-# leave out the colon when there is no message. Returns PAVAN_ERR_OUT_OF_MEMORY, with `out` as it was, if the text does
-# not fit.
+# leave out the colon when there is no message. `out` may be the error's own message. Returns PAVAN_ERR_OUT_OF_MEMORY,
+# with `out` as it was, if the text does not fit.
 #must_use
 fn pavan_error_display(err: *PavanError, out: *PavanBuf): i64 {
     var m: *PavanBuf = _pavan_error_msg(err);
-    var before = out.len;
     var code = err.code;
-    var e = _pavan_buf_cstr(out, _pavan_error_kind(code));
-    if (m.len > 0 || (code > PAVAN_ERR_NONE && code <= PAVAN_ERR_COMPUTATION)) {
-        e = e | _pavan_buf_cstr(out, ": ") | _pavan_buf_append(out, m.ptr, m.len, 1);
+    var kind = _pavan_error_kind(code);
+    var n = m.len;
+    # Room for all of it first: growing moves the message when `out` is the message, and nothing below grows.
+    var e = _pavan_buf_reserve(out, out.len + strlen(kind) + 2 + n, 1);
+    if (e != PAVAN_ERR_NONE) { return e; }
+    e = _pavan_buf_cstr(out, kind);
+    if (n > 0 || (code > PAVAN_ERR_NONE && code <= PAVAN_ERR_COMPUTATION)) {
+        e = e | _pavan_buf_cstr(out, ": ") | _pavan_buf_append(out, m.ptr, n, 1);
     }
-    if (e != PAVAN_ERR_NONE) { out.len = before; }
     return e;
 }
 

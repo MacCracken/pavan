@@ -1,9 +1,11 @@
 # boundary.cyr — flat-plate boundary layers: thickness, skin friction and transition (boundary.rs).
 #
 # The laminar constants are those of Blasius' equation f''' + ½ f f'' = 0 itself, solved in scripts/oracle/sources.py.
-# The turbulent ones are published fits of the 1/7-power profile, kept as they are published.
+# The turbulent ones are published fits of the 1/7-power profile, kept as they are published, and not of one family: the
+# thickness that goes with this friction is 0.16 x/Re_x^(1/7), 8 % under the one here at Re_x = 5e5 and 9 % over it at
+# 1e7.
 
-# The Reynolds number of transition on a flat plate.
+# The Reynolds number of transition on a flat plate: the upper end of the 3e5 to 5e5 of NACA TM 1218, p. 74.
 const PAVAN_TRANSITION_REYNOLDS = 500000.0;
 
 # Laminar thickness δ₉₉ = 4.90999 x/√Re_x (m), where the speed is 0.99 of the stream's; 0 for a Reynolds number that is
@@ -13,15 +15,16 @@ const PAVAN_TRANSITION_REYNOLDS = 500000.0;
 fn pavan_blasius_thickness(x: f64, reynolds_x: f64): f64 {
     if (reynolds_x <= 0.0) { return 0.0; }
     var root: f64 = f64_sqrt(reynolds_x);
-    return _PAVAN_BLASIUS_ETA99 * x / root;
+    return _pavan_product(_PAVAN_BLASIUS_ETA99, x, 1.0, 1.0, root, 1.0, 1.0);
 }
 
-# Turbulent thickness δ = 0.37 x/Re_x^(1/5) (m), Prandtl's; 0 for a Reynolds number that is not positive.
+# Turbulent thickness δ = 0.37 x/Re_x^(1/5) (m), Prandtl's (NACA TM 1218, eq. 17.9); 0 for a Reynolds number that is
+# not positive.
 #must_use
 fn pavan_turbulent_thickness(x: f64, reynolds_x: f64): f64 {
     if (reynolds_x <= 0.0) { return 0.0; }
     var root, rest = _pavan_pow_ratio(reynolds_x, 1, 5);
-    return 0.37 * x / root;
+    return _pavan_product(0.37, x, 1.0, 1.0, root, 1.0, 1.0);
 }
 
 # true when a flow at this Reynolds number is turbulent.
@@ -40,7 +43,8 @@ fn pavan_skin_friction_laminar(reynolds_x: f64): f64 {
     return _PAVAN_BLASIUS_CF / root;
 }
 
-# Turbulent skin friction C_f = 0.027/Re_x^(1/7) (White); 0 for a Reynolds number that is not positive.
+# Turbulent skin friction C_f = 0.027/Re_x^(1/7) (White; University of Iowa, fluid mechanics notes, chapter 7.5, p. 7);
+# 0 for a Reynolds number that is not positive.
 #must_use
 fn pavan_skin_friction_turbulent(reynolds_x: f64): f64 {
     if (reynolds_x <= 0.0) { return 0.0; }
