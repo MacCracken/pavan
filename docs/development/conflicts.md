@@ -468,7 +468,7 @@ A wing so small that a panel's area is 0 as an f64 has its normals, and no warni
 
 ## Not changed
 
-- **Models that 1.1.1 documents as simplified** are as they were, but for the CFD's; [the roadmap](roadmap.md#better-models) has better ones.
+- **Models that 1.1.1 documents as simplified** are as they were, but for the CFD's; [the roadmap](roadmap.md) has better ones.
 
 ## Every function, measured
 

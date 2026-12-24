@@ -135,7 +135,7 @@ modules = ["dist/pravash.cyr"]
 
 [deps.pavan]
 git = "https://github.com/MacCracken/pavan.git"
-tag = "2.1.0"
+tag = "2.1.1"
 modules = ["dist/pavan.cyr", "dist/pavan-cfd.cyr"]
 ```
 
@@ -189,7 +189,7 @@ Every function is within the error limit of its own formula. How well the formul
 | Model | Holds for | Elsewhere |
 |---|---|---|
 | Atmosphere | −5 to 84.852 km: the standards' own values | Below, the same gradient; above, isothermal at 186.946 K |
-| Thin airfoil, `PavanAeroBody` | Angles below the stall | No stall: C_L goes on as sin α, to 4.83 at 90° for the light aircraft |
+| Thin airfoil, `PavanAeroBody` | Angles below the stall. The lift slope is above the converged lattice's: by 4.4 to 7.6 % for rectangular wings with aspect ratios from 2 to 23, and by 1.7 to 5.7 % for a taper of 0.4 to 0.5 | No stall: C_L goes on as sin α, to 4.83 at 90° for the light aircraft |
 | `PavanAeroBody` | Wings. An aspect ratio of 0 means no finite-span correction, 2π sin α | A body without a wing: `pavan_drag` |
 | Panel method, vortex lattice | Attached flow without viscosity, far below the speed of sound | No stall and no friction |
 | Boundary layer | A flat plate. `pavan_is_turbulent` changes over at Re = 500,000 | |

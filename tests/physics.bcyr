@@ -1,12 +1,13 @@
-# physics.bcyr — the bridge to impetus: the force on one surface; the forces of an aircraft of three, a wing, a
-# tailplane and a fin, handed to impetus; and a step of a world with one such aircraft, beside impetus's step alone.
+# physics.bcyr — the bridge to impetus: the force on one surface, and on one for which only the exact way will do; the
+# forces of an aircraft of three, a wing, a tailplane and a fin, handed to impetus; and a step of a world with one such
+# aircraft, beside impetus's step alone.
 
 include "tests/lib.cyr"
 include "lib/impetus-3d.cyr"
 include "src/physics.cyr"
 include "tests/lib_bench.cyr"
 
-var SURFACES: i64[33];
+var SURFACES: i64[44];
 var AIR: i64[6];
 var STATE: i64[15];
 var FORCE: i64[3];
@@ -71,6 +72,18 @@ fn main(): i64 {
     A[5] = &gravity;
     A[6] = 0;
     measure("physics/force", &pavan_physics_force, 4096);
+    # A place straight ahead in the stream, turned any way: r × u is nothing but for the rounding of these numbers.
+    var turned: ImBodyState;
+    memcpy(&turned, &STATE, sizeof(ImBodyState));
+    turned.rotation = ImQuat_new(0.36, 0.48, 0.0, 0.8);
+    var u: ImVec3 = ImVec3_new(wind.x - 25.0, wind.y + 1.0, wind.z);
+    var ahead: ImVec3 = ImQuat_mul_vec3(ImQuat_new(-0.36, -0.48, 0.0, 0.8), u);
+    e = a_surface(3, 1.0, 5.0, 0.0, 0.0, &side);
+    memcpy(&SURFACES + 3 * sizeof(PavanSurface) + offsetof(PavanSurface, point), &ahead, 24);
+    A[2] = &SURFACES + 3 * sizeof(PavanSurface);
+    A[4] = &turned;
+    measure("physics/force_exactly", &pavan_physics_force, 1024);
+    A[4] = &STATE;
     A[0] = &WORLD;
     A[1] = body;
     A[2] = &SURFACES;

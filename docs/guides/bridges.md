@@ -25,7 +25,7 @@ modules = ["dist/impetus-3d.cyr"]
 
 [deps.pavan]
 git = "https://github.com/MacCracken/pavan.git"
-tag = "2.1.0"
+tag = "2.1.1"
 modules = ["dist/pavan.cyr", "dist/pavan-physics.cyr"]
 ```
 
@@ -92,8 +92,9 @@ An aircraft is a list of `PavanSurface` one after the other: a wing in two halve
   fall asleep and goes on sleeping. In a wind it is awake.
 - **A refusal** gives no force to any body, and the world does not move. Only what is not finite, a density below 0, a quaternion of zeros and a handle that
   is not live are refused, and a call for which there is no memory.
-- **Time and memory.** A force is worked out in whole numbers of as many digits as it takes, so that it is right whatever cancels in it. An aircraft of three
-  surfaces takes some 80 µs a step in flight. The memory is the freelist's, and is given back before the call returns.
+- **Time and memory.** A force is right whatever cancels in it. An aircraft of three surfaces takes some 30 µs a step in flight, and no memory. Where a
+  sum cancels nearly all of its digits, as the stream across the fin does in a flight without any sideslip, the force on that surface is worked out in whole
+  numbers of as many digits as it takes. That is three times as long, in memory of the freelist that is given back before the call returns.
 
 `pavan_physics_apply` gives the forces of one body and leaves the step to the program, for one that has forces of its own to add. `pavan_physics_force`
 answers for one surface and a state, and moves nothing.

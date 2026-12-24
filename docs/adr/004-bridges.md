@@ -1,8 +1,9 @@
 # 004 — Bridges: plain numbers in the core, a bundle where another library's types are needed
 
-## Status: Accepted
+## Status: Accepted (2026-12-23), amended on 2026-12-24
 
-2026-12-23. The maintainer chose the four bridges of 2.1.0.
+The maintainer chose the four bridges of 2.1.0. The amendment, for 2.1.1: the force on a rigid body is worked out exactly only where 100 bits are not enough.
+Its results are as they were.
 
 ## Context
 
@@ -47,9 +48,11 @@ aircraft is a wing, a tailplane and a fin; a ball is one surface that faces nowh
 - The force is worked out where the step begins, and impetus holds it through the step, as it does every force. The step is of the first order, as impetus's
   own is.
 - The density is one number for the whole world, or the standard atmosphere's at the body's height.
-- **The force is worked out exactly**, all of it that is sums and products, in whole numbers of as many digits as it takes; only the roots, π and the quotients
-  are rounded, to some 100 bits. In a turned or a spinning body terms cancel that no fixed number of digits holds: with 100 bits throughout, 37 of 18,900 values
-  were past the error limit, all for components many powers of 10 apart. The answer to that is a better sum and not a wider limit.
+- **The force is right whatever cancels in it.** All of it that is sums and products is first worked out with 100 bits, and each number carries a bound on
+  its error. Where one of them is not known to 2^−60 of itself, all are worked out again without any error, in whole numbers of as many digits as it takes.
+  The roots, π and the quotients follow, with 100 bits. In a turned or a spinning body terms cancel that no fixed number of digits holds: with 100 bits and
+  no bound, 37 of 18,900 values were past the error limit, all for components many powers of 10 apart. The answer to that is a better sum and not a wider
+  limit.
 - impetus wakes a sleeping body with any force. So a body that is as good as at rest in still air, all of its surfaces slower than 1 cm/s, is given none.
 - All the forces of a step are found before impetus is given the first. What can be refused, memory too, is refused before that, and nothing has changed.
 
@@ -59,12 +62,15 @@ aircraft is a wing, a tailplane and a fin; a ball is one surface that faces nowh
 - `cyrius distlib --all` ends with status 1, as it did for the CFD: it compiles each bundle alone, and a bridge's needs the core's.
 - A partner's new release reaches pavan when its tag is moved here.
 - A surface has the model of `PavanAeroBody`: it does not stall, and one surface knows nothing of another's wake.
-- Exact arithmetic takes time and memory: some 80 µs a step for an aircraft of three surfaces in flight, where 100 bits throughout took 21 µs.
+- A step takes some 30 µs for an aircraft of three surfaces in flight, where 2.1.0, which worked all of it out exactly, took 77, and no memory. A
+  flight without a sideslip, in still air and on a heading between the axes, needs the exact way for the fin and the tailplane, and takes as long as in
+  2.1.0: what is left of the stream across the fin there is the rounding of the numbers given.
+- There are two ways to the same number, and the bounds have to be right. By the sizes of their roundings a sum or a product of pairs is off by less than
+  2^−101, and 2^−98 is charged for it. In 119,620 numbers held against exact fractions no error was more than 0.004 of its bound.
 
 ## Alternatives considered
 
-- **100 bits with a bound on their error, and the exact way only where that is not enough.** It gives the same answers in some 35 µs a step. It was written and
-  measured, and left out: 180 more lines, and a second way to the same number, for a time that is small beside a frame's 16 ms.
+- **The exact way alone**, as 2.1.0 had it: 270 lines less, for a step of an aircraft that takes 2.6 times as long.
 - **An allowance in the accuracy gate** for the terms that cancel. That is a wider limit by another name.
 - **Bundles for badal, ushma and dravya too.** Everything they exchange with pavan is a number. A bundle would tie each release to a tag of theirs for the
   sake of one line in a program.

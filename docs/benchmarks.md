@@ -97,10 +97,17 @@ These have no twin in Rust. Those of 2.1.0's functions, from `atmosphere/density
 | `stability/trim_at_speed_in_air` | 187 ns | |
 | `loads/span_load_20x2_root` | 1.1 µs | The loads at the root of a wing of 20 × 2 panels a side |
 | `loads/span_load_20x2_tip` | 222 ns | Those in the strip at its tip |
-| `physics/force` | 8.3 µs | The force on one surface, for numbers of few digits |
-| `physics/apply_three_surfaces` | 20.9 µs | The same for three, handed to impetus |
-| `physics/step_one_aircraft` | 76.6 µs | A step of a world with an aircraft of three surfaces in flight: its numbers have all 53 bits, and the exact sums are longer |
-| `physics/impetus_step_alone` | 3.9 µs | impetus's own part of that step |
+
+The force on a rigid body, in 2.1.0 and 2.1.1: the least of ten runs of each, in turns, while other programs kept the machine busy (load 22). With a load of 4.6
+2.1.0's step took 76.6 µs and impetus's 3.9, so that 2.1.1's takes some 30.
+
+| Bench | 2.1.0 | 2.1.1 | What it is |
+|---|---:|---:|---|
+| `physics/step_one_aircraft` | 94.1 µs | 36.3 µs | A step of a world with an aircraft of three surfaces in flight |
+| `physics/impetus_step_alone` | 4.8 µs | 4.8 µs | impetus's own part of that step |
+| `physics/force` | 10.3 µs | 10.9 µs | The force on one surface, for numbers of few digits, whose exact products are short |
+| `physics/apply_three_surfaces` | 25.8 µs | 26.7 µs | The same for three, handed to impetus |
+| `physics/force_exactly` | 24.7 µs | 34.1 µs | A force that needs the exact way: its place lies along the stream, but for the rounding of the numbers |
 
     cyrius bench                    # all of them, once
     bash scripts/bench-history.sh   # the least of five runs, appended to bench-history.csv

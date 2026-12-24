@@ -30,7 +30,7 @@ Rust tree stays in `rust-old/`, unchanged, until the maintainer removes it.
 - `soorat-compat` is always built. `logging` is `-D PAVAN_LOGGING`. `cfd` is a bundle of its own, `dist/pavan-cfd.cyr`, which needs pravash 2.0.1 for the grid
   that a flow is shown in; the core needs the stdlib only.
 
-**Models that 1.1.1 documents as simplified are ported as they are.** The [roadmap](../development/roadmap.md#better-models) lists better ones. The CFD is the
+**Models that 1.1.1 documents as simplified are ported as they are.** The [roadmap](../development/roadmap.md) lists better ones. The CFD is the
 exception: the grid that it stood on could not be made accurate, and it has a solver of pavan's own ([ADR 003](003-a-laminar-solver-for-the-cfd.md)).
 
 **The bits are the same on x86-64, aarch64 and Windows**, but for the sign and payload of a NaN, which are the processor's. Only operations that round once and

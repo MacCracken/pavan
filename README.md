@@ -39,7 +39,7 @@ In `cyrius.cyml`:
 ```toml
 [deps.pavan]
 git = "https://github.com/MacCracken/pavan.git"
-tag = "2.1.0"
+tag = "2.1.1"
 modules = ["dist/pavan.cyr"]
 ```
 

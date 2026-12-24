@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-24
+
+The force on a rigid body in 61 % less time. No public name, argument, JSON document or result changes: the force and the torque are those of 2.1.0 to
+the bit in all of 469,800 values that were compared, 453,600 of them from rows that the accuracy gate does not send. Move the tag.
+
+### Added
+- **physics** — tests of the bounds: 40,000 numbers of 2,000 bodies against the exact way, whatever cancels in them, and sums and products of numbers with
+  errors that are known. 14 faults put into the source on purpose are all found. A bench of a force that needs the exact way, `physics/force_exactly`.
+
+### Changed
+- **physics** — `pavan_physics_force`, `_apply` and `_step` work a force out with 100 bits and a bound on the error of each number. Only where one is not
+  known to 2^−60 of itself are all worked out exactly, as 2.1.0 did for every force ([ADR 004](docs/adr/004-bridges.md)).
+- **physics** — a force takes memory only where the exact way is needed, so that `PAVAN_ERR_OUT_OF_MEMORY` comes for fewer calls.
+- **roadmap** — [the roadmap](docs/development/roadmap.md) has only what is left to do, by release from 2.2.x on. What was done is here, and how the lift
+  slope of the whole aircraft compares with the lattice's is in [the guide](docs/guides/getting-started.md#what-each-model-covers).
+
+### Performance
+- 2.1.0 and 2.1.1 in turns, the least of ten runs of each, on a 16-core x86-64 machine that other programs kept busy (load 22):
+  - `physics/step_one_aircraft`, an aircraft of three surfaces in flight: 94.1 → 36.3 µs (−61 %), of which impetus's own step is 4.8. On a quiet machine 2.1.0's
+    is 76.6 µs, and by the same ratio 2.1.1's is some 30.
+  - `physics/force` and `physics/apply_three_surfaces`, for round numbers, whose exact products are short: 10.3 → 10.9 µs (+6 %) and 25.8 → 26.7 µs (+4 %).
+  - `physics/force_exactly`, a force that needs the exact way, after the 100 bits were tried: 24.7 → 34.1 µs (+38 %).
+- `bench-history.csv` has a block for 2.1.1 from the same busy machine, on which the benches that did not change took 1.36 times as long as in 2.1.0's block.
+  The two blocks are not to be compared.
+
 ## [2.1.0] - 2026-12-24
 
 What pavan answers beside impetus, badal, ushma and dravya ([ADR 004](docs/adr/004-bridges.md), [the guide](docs/guides/bridges.md)). No public name, no

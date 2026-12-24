@@ -87,7 +87,7 @@ docs/ (required):
     overview.md      — module map, data flow, consumers, dependency stack
     math.md          — (if applicable) mathematical reference for algorithms/formulas
   development/
-    roadmap.md       — completed items, backlog, future features (demand-gated), v1.0 criteria
+    roadmap.md       — what is left to do, by release (2.2.x and on); what is done is in the CHANGELOG
 
 docs/ (when earned — not scaffolded empty):
   adr/

@@ -101,8 +101,9 @@ Mach, θ, γ ──> compressible
 - **Span loads** — a strip whose circulations add up to Γ lifts ρVΓ per metre of the span. The sums over the strips outboard of the station are in pairs of
   f64s, in units of a power of 2 that the greatest circulation gives, for the circulations of a twisted wing cancel.
 - **Forces on a rigid body** — the stream at a surface is the wind less v + ω × r. What is a sum or a product of the numbers given, the turned normal and
-  arm, the stream, their dot and cross products, is worked out exactly, as whole numbers times a power of 2 with as many digits as it takes; roots, π and
-  quotients follow in pairs of f64s with a power of 2 apart ([ADR 004](../adr/004-bridges.md)). The force and the torque are rounded once.
+  arm, the stream, their dot and cross products, is worked out in pairs of f64s with a power of 2 apart and a bound on the error of each. Where one is not known
+  to 2^−60 of itself, all are worked out again exactly, as whole numbers times a power of 2 with as many digits as it takes. Roots, π and quotients follow in
+  such pairs ([ADR 004](../adr/004-bridges.md)). The force and the torque are rounded once.
 - **CFD** — the laminar, incompressible Navier-Stokes equations at the stream's Reynolds number, on a grid of the solver's own that the section cuts
   ([ADR 003](../adr/003-a-laminar-solver-for-the-cfd.md)):
   - Its cells are a quarter of the caller's beside the section and grow by a fifth each outward. Velocities are at the middle of the open part of each face.

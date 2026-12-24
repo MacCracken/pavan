@@ -129,7 +129,7 @@ steps on half as many cells to the chord; the second, how much less each halving
 - Every number of a simulation differs from 1.1.1's and 2.0.0's ([both values](../development/conflicts.md#cfd)).
 - **At a Reynolds number of flight it gives a picture and no design numbers.** The boundary layer is thinner than a cell and does not turn turbulent. At 20 m/s,
   Re 1.4 million, and 5° C_l settles at 0.50 and C_d at 0.011, and on a grid twice as fine at 0.54 and 0.0065. At 10° the flow separates, and C_l swings between
-  0.7 and 1.9. [The roadmap](../development/roadmap.md#better-models) has what it would take.
+  0.7 and 1.9. [The roadmap](../development/roadmap.md#27x--the-cfd) has what it would take.
 - A settled flow does not depend on the timestep. One that changes has an error of the second order in the solver's own step: at Re 1000 and 10°, where
   vortices are shed, the mean C_l is 0.409, 0.402 with half that step and about 0.400 with none; at Re 5000 and 5° it is 0.186, and 0.173 with half. The
   automatic timestep is two of the solver's there, so half a step of the solver's is a quarter of the automatic one, and `dt` of half of it changes nothing.

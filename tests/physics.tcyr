@@ -333,6 +333,167 @@ fn test_refusals() {
     return 0;
 }
 
+# ── how far off a number says it is ─────────────────────────────────────────────────────────────────────────────────
+
+var SEED = 7;
+
+# A whole number from 0 to n − 1.
+#must_use
+fn below(n): i64 {
+    SEED = SEED * 6364136223846793005 + 1442695040888963407;
+    return (SEED >> 33) % n;
+}
+
+# 0, or ±m 2^e, with m from 1 to 2 and |e| < `most`.
+#must_use
+fn any_size(most): f64 {
+    if (below(8) == 0) { return 0.0; }
+    var m: f64 = 1.0 + (f64_from(below(1048576)) * 1048576.0 + f64_from(below(1048576))) / 1099511627776.0;
+    if (below(2) == 0) { m = -m; }
+    return _pavan_scaled(m, below(2 * most + 1) - most);
+}
+
+# Whether the number k of the PavanFlow at `f` is that of the one at `g`, which has no error but its last rounding, to
+# what it says that it may be off. That rounding, and the difference taken here, are below 2^−98 of it.
+#must_use
+fn as_said(f, g, k): i64 {
+    var a: *PavanClose = _pavan_close_at(f, k);
+    var apart: PavanWide;
+    _pavan_wide_plus(&apart, _pavan_flow_at(f, k), -1.0, _pavan_flow_at(g, k));
+    if (a.off == 0.0) { return apart.hi == 0.0; }
+    var gap: f64 = f64_abs(_pavan_scaled(apart.hi, apart.e - a.e));
+    var size: f64 = _pavan_close_step();
+    if (gap <= a.off) { return 1; }
+    return a.hi != 0.0 && gap <= a.off + size;
+}
+
+# Puts at `out` a number that is `off` beside x, and says so.
+fn beside(out: *PavanClose, x: f64, off: f64): i64 {
+    _pavan_close_of(out, x + off);
+    out.off = _pavan_scaled(f64_abs(off), 0 - out.e);
+    return 0;
+}
+
+# 1 when `a` is no farther from x than it says.
+#must_use
+fn holds(a: *PavanClose, x: f64): i64 {
+    var apart: PavanWide;
+    var true_one: PavanWide;
+    _pavan_wide_of(&true_one, x);
+    _pavan_wide_plus(&apart, _pavan_wide_in(a), -1.0, &true_one);
+    return f64_abs(_pavan_scaled(apart.hi, apart.e - a.e)) <= a.off;
+}
+
+# Sums and products of whole numbers a few thousandths beside what they are to be: each result is as far off as it
+# says, and says at the most an eighth more than what the worst signs of the errors would make it.
+fn test_carried() {
+    test_group("an error is carried on");
+    var a: PavanClose;
+    var b: PavanClose;
+    var c: PavanClose;
+    var short = 0;
+    var wide = 0;
+    var row = 0;
+    while (row < 4000) {
+        var x: f64 = f64_from(below(4001) - 2000);
+        var y: f64 = f64_from(below(4001) - 2000);
+        var dx: f64 = f64_from(below(3) - 1) / 256.0;
+        var dy: f64 = f64_from(below(3) - 1) / 256.0;
+        beside(&a, x, dx);
+        beside(&b, y, dy);
+        _pavan_close_times(&c, &a, &b);
+        if (holds(&c, x * y) == 0) { short = short + 1; }
+        var most: f64 = f64_abs(x + dx) * f64_abs(dy) + f64_abs(y + dy) * f64_abs(dx) + f64_abs(dx * dy);
+        if (_pavan_scaled(c.off, c.e) > 1.125 * most + 0.000001) { wide = wide + 1; }
+        _pavan_close_plus(&c, &a, 1.0, &b);
+        if (holds(&c, x + y) == 0) { short = short + 1; }
+        if (_pavan_scaled(c.off, c.e) > 1.125 * (f64_abs(dx) + f64_abs(dy)) + 0.000001) { wide = wide + 1; }
+        _pavan_close_plus(&c, &a, -1.0, &b);
+        if (holds(&c, x - y) == 0) { short = short + 1; }
+        row = row + 1;
+    }
+    assert_eq(short, 0, "no sum or product is farther off than it says");
+    assert_eq(wide, 0, "nor says far more than it is");
+    # What a pair has no room for.
+    _pavan_close_of(&a, 1.0);
+    _pavan_close_of(&b, _pavan_scaled(1.0, -150));
+    _pavan_close_plus(&c, &a, 1.0, &b);
+    assert(c.hi == 1.0 && c.off >= _pavan_scaled(1.0, -150), "1 + 2^-150 is not quite 1");
+    _pavan_close_of(&b, 0.0);
+    _pavan_close_plus(&c, &a, 1.0, &b);
+    assert(c.hi == 1.0 && c.off == 0.0, "and 1 + 0 is");
+    _pavan_close_times(&c, &a, &b);
+    assert(c.hi == 0.0 && c.off == 0.0 && _pavan_close_enough(&c) == 1, "1 times 0 is 0, for sure");
+    return 0;
+}
+
+# The numbers of a force are within the bounds that they have, whatever cancels in them, and those of a force that is
+# taken as known are known to 2^−60.
+fn test_bounds() {
+    test_group("a number is as near as it says");
+    var x: f64[19];                                                # the turn, speed, spin, wind, normal and point
+    var state: ImBodyState = moving(0.0, 0.0, 0.0);
+    var air: PavanPhysicsAir;
+    var stream: PavanPhysicsStream;
+    var f: PavanClose[20];
+    var g: PavanClose[20];
+    var wrong = 0;
+    var misjudged = 0;
+    var known = 0;
+    var row = 0;
+    while (row < 2000) {
+        var kind = row % 4;
+        var most = 3;
+        if (kind == 3) { most = 90; }
+        var k = 0;
+        while (k < 19) {
+            x[k] = any_size(most);
+            k = k + 1;
+        }
+        x[3] = x[3] + 1.0;                                         # a turn, whatever the others are
+        k = 0;
+        while (k < 3) {
+            if (kind == 1) { x[10 + k] = x[4 + k] + _pavan_scaled(x[10 + k], 0 - 8 * below(8)); }     # with the wind
+            if (kind == 2) {                                       # not turning, and r along the stream
+                x[k] = 0.0;
+                x[7 + k] = 0.0;
+                x[16 + k] = 3.0 * (x[10 + k] - x[4 + k]);
+            }
+            k = k + 1;
+        }
+        memcpy(&state + offsetof(ImBodyState, rotation), &x, 80);
+        an_air(&air, RHO, x[10], x[11], x[12]);
+        done(_pavan_physics_stream(&stream, &air, &state, 0, 0));
+        var enough = _pavan_physics_near(&f, &stream, &x + 104, &x + 128);
+        assert(_pavan_physics_exactly(&g, &stream, &x + 104, &x + 128) == 1, "there is memory");
+        if (row == 0) {
+            var mem: *PavanRegion = _pavan_physics_mem(&stream);
+            var used = mem.at;
+            var again = _pavan_physics_exactly(&g, &stream, &x + 104, &x + 128);
+            assert(again == 1 && mem.at == used, "the body's motion is worked out once for all of its surfaces");
+            mem.refused = 1;
+            again = _pavan_physics_exactly(&g, &stream, &x + 104, &x + 128);
+            assert_eq(again, 0, "and where there was no memory for it there is no force");
+        }
+        _pavan_region_drop(_pavan_physics_mem(&stream));
+        var fine = 1;
+        k = 0;
+        while (k < 20) {
+            var a: *PavanClose = _pavan_close_at(&f, k);
+            if (as_said(&f, &g, k) == 0) { wrong = wrong + 1; }
+            if (a.off != 0.0 && (a.hi == 0.0 || !(_pavan_scaled(a.off, 60) <= 1.0))) { fine = 0; }
+            k = k + 1;
+        }
+        if (enough != fine) { misjudged = misjudged + 1; }
+        known = known + enough;
+        row = row + 1;
+    }
+    assert_eq(wrong, 0, "of 40,000 numbers none is farther off than it says");
+    assert_eq(misjudged, 0, "and no force is taken as known with one that may be 2^-60 off");
+    assert(known > 800 && known < 1800, "some are known well enough, and some are not");
+    return 0;
+}
+
 # ── the world ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # Makes `out` a craft of one body and `count` surfaces at `surfaces`.
@@ -737,7 +898,30 @@ fn test_many() {
         alike(&one, &two, bodies[k], "the same flight");
         k = k + 1;
     }
-    # And 40 on one body, wherever the memory ends: no force is given until there is enough for all.
+    # What a flight takes is known well enough without any memory, for as many surfaces as the stack has room for.
+    fl_fail_after(0);
+    var none = pavan_physics_apply(&one, bodies[1], &list, 16, &air, 0);
+    var more = pavan_physics_apply(&one, bodies[1], &list, 17, &air, 0);
+    fl_fail_after(-1);
+    assert_eq(none, PAVAN_ERR_NONE, "16 surfaces in flight take no memory");
+    assert_eq(more, PAVAN_ERR_OUT_OF_MEMORY, "and 17 a list of their own");
+    k = 0;
+    while (k < 16) {
+        done(pavan_physics_apply(&two, bodies[1], &list + k * sizeof(PavanSurface), 1, &air, 0));
+        k = k + 1;
+    }
+    # And 40 on a body at rest whose arms lie along the wind, so that r × u is nothing and only the exact way can tell.
+    # Wherever the memory ends, no force is given until there is enough for all.
+    k = 0;
+    while (k < 40) {
+        var far: f64 = f64_from(k - 20);
+        a_surface(&list + k * sizeof(PavanSurface), 0.1, 0.02, 6.0, 0.9, vec(0.1, 1.0, 0.02 * far),
+          vec(-3.0 * far, 0.5 * far, far));
+        k = k + 1;
+    }
+    var rest: ImVec3 = ImVec3_new(0.0, 0.0, 90.0);
+    bodies[0] = a_body(&one, ImColliderShape_ball(1.0), 50.0, rest, ImVec3_zero());
+    assert_eq(a_body(&two, ImColliderShape_ball(1.0), 50.0, rest, ImVec3_zero()), bodies[0], "a pair at rest");
     var enough = 0;
     k = 0;
     while (enough == 0 && k < 5000) {
@@ -760,6 +944,7 @@ fn test_many() {
     }
     two.step();
     alike(&one, &two, bodies[0], "40 surfaces on one");
+    alike(&one, &two, bodies[1], "and 16 on another");
     # What pavan takes it gives back, refused or not. A static body's forces are found, and not given to impetus.
     var d: ImBodyDesc = ImBodyDesc_default();
     d.body_type = IM_BODY_STATIC;
@@ -863,6 +1048,8 @@ fn main(): i64 {
     test_symmetry();
     test_height();
     test_refusals();
+    test_carried();
+    test_bounds();
     test_group("a force through a step");
     a_push(1);
     a_push(4);
